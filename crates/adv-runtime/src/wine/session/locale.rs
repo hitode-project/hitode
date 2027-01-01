@@ -26,6 +26,11 @@ const TIME_ZONE_INFO_KEY: &str =
 
 const NT_VERSION_KEY: &str = r"\Registry\Machine\Software\Microsoft\Windows NT\CurrentVersion";
 const VERSION_KEY: &str = r"\Registry\Machine\Software\Microsoft\Windows\CurrentVersion";
+/// Those of 32-bit programs.
+const NT_VERSION_KEY32: &str =
+    r"\Registry\Machine\Software\Wow6432Node\Microsoft\Windows NT\CurrentVersion";
+const VERSION_KEY32: &str =
+    r"\Registry\Machine\Software\Wow6432Node\Microsoft\Windows\CurrentVersion";
 
 const REG_SZ: i32 = 1;
 const REG_DWORD: i32 = 4;
@@ -90,10 +95,10 @@ impl RegionalProfile {
     }
 }
 
-struct SavedSetting {
-    key: String,
-    name: String,
-    value: Option<(u32, Vec<u8>)>,
+pub(super) struct SavedSetting {
+    pub key: String,
+    pub name: String,
+    pub value: Option<(u32, Vec<u8>)>,
 }
 
 /// Per-session registry overrides, restored when the session drops.
@@ -102,7 +107,7 @@ pub(super) struct SystemState {
     /// The user's region and interface language.
     region: RegionalProfile,
     windows: Windows,
-    saved: Vec<SavedSetting>,
+    pub(super) saved: Vec<SavedSetting>,
 }
 
 impl SystemState {
@@ -116,120 +121,127 @@ impl SystemState {
     }
 
     pub(super) fn apply(&mut self, machine: &mut Machine<Cpu>) -> Result<(), String> {
+        machine
+            .visit_context(None, |env| self.apply_caller(env))
+            .map_err(|e| e.to_string())?
+    }
+
+    pub(super) fn apply_caller(
+        &mut self,
+        env: &mut impl adv_nt::host::Caller,
+    ) -> Result<(), String> {
         let (profile, region) = (self.system, self.region);
         let windows = self.windows;
         let saved = &mut self.saved;
-        machine
-            .visit_context(None, |env| {
-                set_string(env, saved, NLS_LANGUAGE_KEY, "Default", region.lang_hex)?;
-                set_string(
-                    env,
-                    saved,
-                    NLS_LANGUAGE_KEY,
-                    "InstallLanguage",
-                    region.lang_hex,
-                )?;
-                set_string(env, saved, NLS_LOCALE_KEY, "", profile.locale_hex)?;
-                set_string(
-                    env,
-                    saved,
-                    NLS_CODEPAGE_KEY,
-                    "ACP",
-                    &profile.acp.to_string(),
-                )?;
-                set_string(
-                    env,
-                    saved,
-                    NLS_CODEPAGE_KEY,
-                    "OEMCP",
-                    &profile.oemcp.to_string(),
-                )?;
-                set_string(
-                    env,
-                    saved,
-                    NLS_CODEPAGE_KEY,
-                    "MACCP",
-                    &profile.maccp.to_string(),
-                )?;
+        (|| {
+            set_string(env, saved, NLS_LANGUAGE_KEY, "Default", region.lang_hex)?;
+            set_string(
+                env,
+                saved,
+                NLS_LANGUAGE_KEY,
+                "InstallLanguage",
+                region.lang_hex,
+            )?;
+            set_string(env, saved, NLS_LOCALE_KEY, "", profile.locale_hex)?;
+            set_string(
+                env,
+                saved,
+                NLS_CODEPAGE_KEY,
+                "ACP",
+                &profile.acp.to_string(),
+            )?;
+            set_string(
+                env,
+                saved,
+                NLS_CODEPAGE_KEY,
+                "OEMCP",
+                &profile.oemcp.to_string(),
+            )?;
+            set_string(
+                env,
+                saved,
+                NLS_CODEPAGE_KEY,
+                "MACCP",
+                &profile.maccp.to_string(),
+            )?;
 
-                let zone = adv_nt::timezone::current(env)?;
-                let active_bias = adv_nt::timezone::active_bias_minutes(env);
-                set_dword(env, saved, TIME_ZONE_INFO_KEY, "Bias", zone.bias())?;
-                set_dword(
+            let zone = adv_nt::timezone::current(env)?;
+            let active_bias = adv_nt::timezone::active_bias_minutes(env);
+            set_dword(env, saved, TIME_ZONE_INFO_KEY, "Bias", zone.bias())?;
+            set_dword(
+                env,
+                saved,
+                TIME_ZONE_INFO_KEY,
+                "ActiveTimeBias",
+                active_bias,
+            )?;
+            set_dword(
+                env,
+                saved,
+                TIME_ZONE_INFO_KEY,
+                "StandardBias",
+                zone.standard_bias(),
+            )?;
+            set_dword(
+                env,
+                saved,
+                TIME_ZONE_INFO_KEY,
+                "DaylightBias",
+                zone.daylight_bias(),
+            )?;
+            let key_name = zone.key_name();
+            if !key_name.is_empty() {
+                set_string(env, saved, TIME_ZONE_INFO_KEY, "TimeZoneKeyName", &key_name)?;
+            }
+            let standard_name = zone.plain_standard_name();
+            if !standard_name.is_empty() {
+                set_string(
                     env,
                     saved,
                     TIME_ZONE_INFO_KEY,
-                    "ActiveTimeBias",
-                    active_bias,
+                    "StandardName",
+                    &standard_name,
                 )?;
-                set_dword(
+            }
+            let daylight_name = zone.plain_daylight_name();
+            if !daylight_name.is_empty() {
+                set_string(
                     env,
                     saved,
                     TIME_ZONE_INFO_KEY,
-                    "StandardBias",
-                    zone.standard_bias(),
+                    "DaylightName",
+                    &daylight_name,
                 )?;
-                set_dword(
-                    env,
-                    saved,
-                    TIME_ZONE_INFO_KEY,
-                    "DaylightBias",
-                    zone.daylight_bias(),
-                )?;
-                let key_name = zone.key_name();
-                if !key_name.is_empty() {
-                    set_string(env, saved, TIME_ZONE_INFO_KEY, "TimeZoneKeyName", &key_name)?;
-                }
-                let standard_name = zone.plain_standard_name();
-                if !standard_name.is_empty() {
-                    set_string(
-                        env,
-                        saved,
-                        TIME_ZONE_INFO_KEY,
-                        "StandardName",
-                        &standard_name,
-                    )?;
-                }
-                let daylight_name = zone.plain_daylight_name();
-                if !daylight_name.is_empty() {
-                    set_string(
-                        env,
-                        saved,
-                        TIME_ZONE_INFO_KEY,
-                        "DaylightName",
-                        &daylight_name,
-                    )?;
-                }
+            }
 
-                set_version(env, saved, windows)?;
+            set_version(env, saved, windows)?;
 
-                let user = adv_nt::environment::user_key(env)?;
-                let preload_key = format!(r"{user}\Keyboard Layout\Preload");
-                set_string(env, saved, &preload_key, "1", region.locale_hex)?;
+            let user = adv_nt::environment::user_key(env)?;
+            let preload_key = format!(r"{user}\Keyboard Layout\Preload");
+            set_string(env, saved, &preload_key, "1", region.locale_hex)?;
 
-                // If International\Locale or Geo\Nation / Geo\Name drifted
-                // under a reused LocaleName, clear LocaleName so Wine's
-                // kernelbase!init_locale refreshes International and Geo
-                // cleanly from locale.nls.
-                let intl_key = format!(r"{user}\Control Panel\International");
-                let geo_key = format!(r"{intl_key}\Geo");
-                let locale_ok = matches_reg_sz(env, &intl_key, "Locale", region.locale_hex)?;
-                let nation_ok = matches_reg_sz(env, &geo_key, "Nation", region.geo_nation)?;
-                let name_ok = matches_reg_sz(env, &geo_key, "Name", region.geo_name)?;
-                if !locale_ok || !nation_ok || !name_ok {
-                    match adv_nt::registry::delete_platform_value(env, &intl_key, "LocaleName") {
-                        Ok(())
-                        | Err(adv_nt::status::Error::Status(
-                            adv_nt::status::OBJECT_NAME_NOT_FOUND
-                            | adv_nt::status::OBJECT_PATH_NOT_FOUND,
-                        )) => {}
-                        Err(error) => return Err(error),
-                    }
+            // If International\Locale or Geo\Nation / Geo\Name drifted
+            // under a reused LocaleName, clear LocaleName so Wine's
+            // kernelbase!init_locale refreshes International and Geo
+            // cleanly from locale.nls.
+            let intl_key = format!(r"{user}\Control Panel\International");
+            let geo_key = format!(r"{intl_key}\Geo");
+            let locale_ok = matches_reg_sz(env, &intl_key, "Locale", region.locale_hex)?;
+            let nation_ok = matches_reg_sz(env, &geo_key, "Nation", region.geo_nation)?;
+            let name_ok = matches_reg_sz(env, &geo_key, "Name", region.geo_name)?;
+            if !locale_ok || !nation_ok || !name_ok {
+                match adv_nt::registry::delete_platform_value(env, &intl_key, "LocaleName") {
+                    Ok(())
+                    | Err(adv_nt::status::Error::Status(
+                        adv_nt::status::OBJECT_NAME_NOT_FOUND
+                        | adv_nt::status::OBJECT_PATH_NOT_FOUND,
+                    )) => {}
+                    Err(error) => return Err(error),
                 }
-                Ok::<_, adv_nt::status::Error>(())
-            })
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("regional state: {e:?}"))
+            }
+            Ok::<_, adv_nt::status::Error>(())
+        })()
+        .map_err(|e| format!("regional state: {e:?}"))
     }
 
     /// Gives a process about to start the session's Windows version, which
@@ -242,16 +254,27 @@ impl SystemState {
         if self.windows == Windows::default() {
             return Ok(());
         }
+        machine
+            .visit_context(None, |env| self.apply_process_caller(env, image))
+            .map_err(|e| e.to_string())?
+    }
+
+    pub(super) fn apply_process_caller(
+        &mut self,
+        env: &mut impl adv_nt::host::Caller,
+        image: &str,
+    ) -> Result<(), String> {
+        if self.windows == Windows::default() {
+            return Ok(());
+        }
         let name = image.rsplit(['\\', '/']).next().unwrap_or(image);
         let (windows, saved) = (self.windows, &mut self.saved);
-        machine
-            .visit_context(None, |env| {
-                let user = adv_nt::environment::user_key(env)?;
-                let key = format!(r"{user}\Software\Wine\AppDefaults\{name}");
-                set_string(env, saved, &key, "Version", windows.wine_name())
-            })
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("Windows version: {e:?}"))
+        (|| {
+            let user = adv_nt::environment::user_key(env)?;
+            let key = format!(r"{user}\Software\Wine\AppDefaults\{name}");
+            set_string(env, saved, &key, "Version", windows.wine_name())
+        })()
+        .map_err(|e| format!("Windows version: {e:?}"))
     }
 
     pub(super) fn restore(
@@ -291,7 +314,7 @@ impl SystemState {
 
 /// Writes the version values programs read themselves, where they differ.
 fn set_version(
-    env: &mut adv_machine::Env<'_>,
+    env: &mut impl adv_nt::host::Caller,
     saved: &mut Vec<SavedSetting>,
     windows: Windows,
 ) -> Result<(), adv_nt::status::Error> {
@@ -303,7 +326,7 @@ fn set_version(
     // Windows 10 still names itself 6.3 here.
     let version = if modern { (6, 3) } else { (major, minor) };
     let build = build.to_string();
-    for (key, name, value) in [
+    let values = [
         (
             NT_VERSION_KEY,
             "CurrentVersion",
@@ -354,7 +377,16 @@ fn set_version(
                 .then(|| windows.product_name().to_owned())
                 .and_then(text),
         ),
-    ] {
+    ];
+    let narrow = values.clone().map(|(key, name, value)| {
+        let key = if key == NT_VERSION_KEY {
+            NT_VERSION_KEY32
+        } else {
+            VERSION_KEY32
+        };
+        (key, name, value)
+    });
+    for (key, name, value) in values.into_iter().chain(narrow) {
         let present = adv_nt::registry::platform_value(env, key, name)?;
         let same = match (&present, &value) {
             (Some((kind, data)), Some((wanted, bytes))) => *kind as i32 == *wanted && data == bytes,
@@ -387,7 +419,7 @@ fn utf16(text: &str) -> Vec<u8> {
 }
 
 fn set_string(
-    env: &mut adv_machine::Env<'_>,
+    env: &mut impl adv_nt::host::Caller,
     saved: &mut Vec<SavedSetting>,
     key: &str,
     name: &str,
@@ -402,7 +434,7 @@ fn set_string(
 }
 
 fn set_dword(
-    env: &mut adv_machine::Env<'_>,
+    env: &mut impl adv_nt::host::Caller,
     saved: &mut Vec<SavedSetting>,
     key: &str,
     name: &str,
@@ -417,7 +449,7 @@ fn set_dword(
 }
 
 fn matches_reg_sz(
-    env: &mut adv_machine::Env<'_>,
+    env: &mut impl adv_nt::host::Caller,
     key: &str,
     name: &str,
     expected: &str,

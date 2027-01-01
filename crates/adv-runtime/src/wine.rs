@@ -3,28 +3,30 @@
 //! and DXGI surfaces use memory DCs that Wine's GDI draws into.
 //!
 //! A surface's DC comes from `D3DKMTCreateDCFromMemory` over the surface's
-//! own pixels, called through the IAT of the front's image so that a guest
-//! hook sees it. Window geometry comes from the user driver in `adv_drv`.
+//! own pixels. Win32 fronts import GDI through their IAT. Win64 fronts call
+//! the guest's GDI exports. Window geometry comes from the user driver in `adv_drv`.
 use std::collections::HashMap;
 use std::path::Path;
 
 use adv_abi::Registry;
 use adv_abi::dll::{Export, Import, ModuleImage};
-use adv_cpu::backend::{Backend, GuestExt};
+use adv_cpu::GuestMemExt;
+use adv_cpu::backend::{Backend, Prot};
 use adv_device::surface::PixelFormat;
-use adv_drv::{free_slot, slot, write_words};
 use adv_dx::interop::{DcCreated, DcFinished, DcSurface, MemoryDc};
-use adv_machine::{Env, Machine, Outcome};
+use adv_machine::{Env, Ext, Machine, Outcome, ServiceEnv, ServiceOutcome, Services};
 use adv_pe::{ImportModule, ImportName};
 
 #[cfg(feature = "gpu")]
 use crate::graphics::{Snapshot, Surfaces};
-use crate::graphics::{guest_memory, install_store};
+use crate::graphics::{guest_memory, install_store, install_store64};
 
 pub use adv_drv::codec::vorbisfile;
 pub use video::media_diagnostics;
 
+mod bcrypt;
 mod class;
+mod dc64;
 mod dmsynth;
 mod fonts;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
@@ -94,6 +96,7 @@ pub fn register(registry: &mut Registry) {
     adv_dx::ddraw::register(registry);
     #[cfg(feature = "gpu")]
     adv_dx::ddraw::d3d::register(registry);
+    bcrypt::register(registry);
     class::register(registry);
     dmsynth::register(registry);
     sound::register(registry);
@@ -125,7 +128,6 @@ pub fn install<B: Backend>(
         machine,
         adv_dx::ddraw::Provider {
             dc: memory_dc::<DDRAW>(),
-            memory: guest_memory,
             window: |ext, objects, hwnd| {
                 let hwnd = if hwnd == 0 {
                     adv_drv::user::input::presented_window(ext)?
@@ -134,7 +136,7 @@ pub fn install<B: Backend>(
                 };
                 geometry(ext, objects, hwnd)
             },
-            completed: frame_completed,
+            completed: frame_completed_service,
             submitted: |ext, hwnd, surface, shared| {
                 if shared {
                     adv_drv::user::input::shared_front_frame(ext, hwnd, surface);
@@ -152,7 +154,7 @@ pub fn install<B: Backend>(
     machine
         .ext
         .get_mut::<adv_dx::ddraw::front::State>()
-        .set_window_rect_provider(adv_drv::user::set_window_rect);
+        .set_window_rect_provider(adv_drv::user::set_window_rect_service);
     #[cfg(feature = "gpu")]
     {
         adv_dx::ddraw::d3d::install(machine)?;
@@ -164,6 +166,7 @@ pub fn install<B: Backend>(
                     .then(|| !adv_drv::user::project::minimized(ext))
             });
     }
+    bcrypt::install(machine)?;
     class::install(machine)?;
     let ddraw: Vec<_> = DDRAW_EXPORTS.into_iter().chain(class::EXPORTS).collect();
     install_image(machine, drive, DDRAW, &ddraw)?;
@@ -173,7 +176,7 @@ pub fn install<B: Backend>(
         .create(&mut machine.cpu, &mut machine.sys.vm)
         .map_err(|e| e.to_string())?;
     machine.ext.insert(Heap(heap));
-    sound::install(machine, drive, allocator())?;
+    sound::install(machine, drive, service_allocator())?;
     dmsynth::install(machine, drive, allocator())?;
     version::install(machine, drive)?;
     video::install(machine, drive)?;
@@ -192,8 +195,7 @@ pub fn install<B: Backend>(
         install_modern_graphics(machine, drive)?;
     }
     let provider = adv_drv::Provider {
-        memory: guest_memory,
-        completed: crate::graphics::frame_completed,
+        completed: crate::graphics::frame_completed_service,
     };
     adv_drv::media::install(machine)?;
     adv_drv::install(machine, drive, provider)?;
@@ -201,6 +203,115 @@ pub fn install<B: Backend>(
         .ext
         .get2_installed_mut::<adv_device::surface::SurfaceStore, adv_nt::native::UserServices>();
     user.set_frame_flush(store.flush_pending());
+    Ok(())
+}
+
+/// Install the surface store and DirectX/audio host state for a pure 64-bit
+/// process, without constructing a 32-bit [`Machine`].
+pub fn install64(
+    services: &mut Services,
+    ext: &mut Ext,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    install_store64(ext, width, height)?;
+    adv_dx::ddraw::install64(
+        ext,
+        adv_dx::ddraw::Provider {
+            dc: memory_dc::<DDRAW>(),
+            window: |ext, objects, hwnd| {
+                let hwnd = if hwnd == 0 {
+                    adv_drv::user::input::presented_window(ext)?
+                } else {
+                    hwnd
+                };
+                geometry(ext, objects, hwnd)
+            },
+            completed: frame_completed_service,
+            submitted: |ext, hwnd, surface, shared| {
+                if shared {
+                    adv_drv::user::input::shared_front_frame(ext, hwnd, surface);
+                } else {
+                    adv_drv::user::input::front_frame(ext, hwnd, surface);
+                }
+            },
+            released: adv_drv::user::input::front_released,
+            vsync: |ext| {
+                ext.try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
+                    .and_then(|vsync| vsync.phase(std::time::Instant::now()))
+            },
+        },
+    )?;
+    ext.get_mut::<adv_dx::ddraw::front::State>()
+        .set_window_rect_provider(adv_drv::user::set_window_rect_service);
+    #[cfg(feature = "gpu")]
+    {
+        adv_dx::ddraw::d3d::install64(ext)?;
+        ext.get_mut::<adv_dx::ddraw::front::State>()
+            .set_activation_provider(|ext, hwnd| {
+                (adv_drv::user::input::presented_window(ext) == Some(hwnd))
+                    .then(|| !adv_drv::user::project::minimized(ext))
+            });
+    }
+    sound::install64(services, ext, service_allocator())?;
+    #[cfg(feature = "gpu")]
+    {
+        adv_dx::d3d9::install64(services, ext, d3d9_provider())?;
+        install_modern_graphics64(services, ext)?;
+    }
+    ext.insert(adv_drv::Provider {
+        completed: crate::graphics::frame_completed_service,
+    });
+    ext.get_or_default::<adv_nt::native::UserServices>();
+    let (store, user) =
+        ext.get2_installed_mut::<adv_device::surface::SurfaceStore, adv_nt::native::UserServices>();
+    user.set_frame_flush(store.flush_pending());
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
+fn install_modern_graphics64(services: &mut Services, ext: &mut Ext) -> Result<(), String> {
+    adv_dx::dxgi::install64(
+        services,
+        ext,
+        adv_dx::dxgi::Provider {
+            adapter: Default::default(),
+            display: adv_dx::dxgi::shared_display,
+            window_exists: |ext, _, hwnd| adv_drv::user::window(ext, hwnd).is_some(),
+            next_vblank: |ext| {
+                let vsync = ext.try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()?;
+                let (phase, period) = vsync.phase(std::time::Instant::now())?;
+                Some(period - phase)
+            },
+            devices: None,
+        },
+    )?;
+    adv_dx::d3d11::install_children64(services, ext)?;
+    adv_dx::d3d11::configure_swap_chains_ext(
+        ext,
+        adv_nt::kuser::BUILD_NUMBER,
+        |ext, _, hwnd| {
+            let window = adv_drv::user::window(ext, hwnd)?;
+            let [left, top, right, bottom] = window.client;
+            Some(adv_dx::dxgi::swap::Window {
+                client: [(right - left).max(0) as u32, (bottom - top).max(0) as u32],
+                minimized: window.minimized(),
+            })
+        },
+        |env, hwnd, mode, then| {
+            adv_drv::user::resize_client_service(env, hwnd, [mode.Width, mode.Height], then)
+        },
+        Some(|env, hwnd, serial| {
+            if let Some(id) = env.ext.get::<Surfaces<Snapshot>>().base_source() {
+                adv_drv::user::input::front_frame(env.ext, hwnd, id);
+            }
+            frame_completed_service(env, serial)
+        }),
+    );
+    adv_dx::d3d11::configure_surface_dc_ext(ext, memory_dc::<D3D11>());
+    adv_dx::d3d11::configure_event_signal_ext(ext, |env, event| {
+        adv_nt::sync::signal(env, event, 1).is_ok()
+    });
     Ok(())
 }
 
@@ -236,21 +347,18 @@ fn install_modern_graphics<B: Backend>(
             })
         },
         |env, hwnd, mode, then| {
-            adv_drv::user::resize_client(env, hwnd, [mode.Width, mode.Height], then)
+            adv_drv::user::resize_client_service(env, hwnd, [mode.Width, mode.Height], then)
         },
         Some(|env, hwnd, serial| {
             if let Some(id) = env.ext.get::<Surfaces<Snapshot>>().base_source() {
                 adv_drv::user::input::front_frame(env.ext, hwnd, id);
             }
-            frame_completed(env, serial)
+            frame_completed_service(env, serial)
         }),
     );
     adv_dx::d3d11::configure_surface_dc(machine, memory_dc::<D3D11>());
     adv_dx::d3d11::configure_event_signal(machine, |env, event| {
-        matches!(
-            adv_nt::sync::set_event(env, &[event, 0]),
-            Outcome::Return(0)
-        )
+        adv_nt::sync::signal(env, event, 1).is_ok()
     });
     static EXPORTS: std::sync::OnceLock<Vec<Vec<(String, u16)>>> = std::sync::OnceLock::new();
     let exports = EXPORTS.get_or_init(|| {
@@ -327,6 +435,11 @@ fn flush_on_wait(env: &mut Env<'_>) -> Option<Outcome> {
 fn frame_completed(env: &mut Env<'_>, serial: u64) -> Option<Outcome> {
     adv_drv::user::input::presented(env.ext);
     crate::graphics::frame_completed(env, serial)
+}
+
+fn frame_completed_service(env: &mut ServiceEnv<'_>, serial: u64) -> Option<ServiceOutcome> {
+    adv_drv::user::input::presented(env.ext);
+    crate::graphics::frame_completed_service(env, serial)
 }
 
 /// The geometry DirectDraw sees for `hwnd`: its client area, as the user
@@ -426,72 +539,104 @@ fn zero_guest(cpu: &mut dyn adv_cpu::backend::Guest, addr: u32, len: u32) -> boo
     true
 }
 
+fn allocate_win32(
+    cpu: &mut dyn adv_cpu::backend::Guest,
+    vm: &mut adv_machine::vm::Vm,
+    ext: &mut adv_machine::Ext,
+    length: u32,
+) -> Option<u32> {
+    let heap = ext.get::<Heap>().0;
+    if length >= LARGE_POOL_MIN {
+        let max_cap = length.saturating_add(length / 4).max(length + 0x1_0000);
+        let pool = ext.get_or_default::<LargePool>();
+        if let Some((index, _)) = pool
+            .free
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, cap))| *cap >= length && *cap <= max_cap)
+            .min_by_key(|(_, (_, cap))| *cap)
+        {
+            let (addr, cap) = pool.free.remove(index);
+            pool.free_bytes -= cap as usize;
+            if zero_guest(cpu, addr, length) {
+                pool.live.insert(addr, cap);
+                return Some(addr);
+            }
+            let heaps = ext.get_mut::<adv_os::Heaps>();
+            heaps.free(cpu, vm, heap, addr);
+        }
+    }
+    let heaps = ext.get_mut::<adv_os::Heaps>();
+    let addr = heaps.alloc(cpu, vm, heap, length, true)?;
+    if length >= LARGE_POOL_MIN {
+        ext.get_or_default::<LargePool>().live.insert(addr, length);
+    }
+    Some(addr)
+}
+
+fn free_win32(
+    cpu: &mut dyn adv_cpu::backend::Guest,
+    vm: &mut adv_machine::vm::Vm,
+    ext: &mut adv_machine::Ext,
+    pointer: u32,
+) {
+    let heap = ext.get::<Heap>().0;
+    if let Some(cap) = ext.get_or_default::<LargePool>().live.remove(&pointer) {
+        let mut evicted = Vec::new();
+        {
+            let pool = ext.get_mut::<LargePool>();
+            if cap as usize <= LARGE_POOL_BYTES {
+                while (pool.free.len() >= LARGE_POOL_COUNT
+                    || pool.free_bytes + cap as usize > LARGE_POOL_BYTES)
+                    && !pool.free.is_empty()
+                {
+                    let (old_addr, old_cap) = pool.free.remove(0);
+                    pool.free_bytes -= old_cap as usize;
+                    evicted.push(old_addr);
+                }
+                pool.free.push((pointer, cap));
+                pool.free_bytes += cap as usize;
+            } else {
+                evicted.push(pointer);
+            }
+        }
+        if !evicted.is_empty() {
+            let heaps = ext.get_mut::<adv_os::Heaps>();
+            for addr in evicted {
+                heaps.free(cpu, vm, heap, addr);
+            }
+        }
+        return;
+    }
+    let heaps = ext.get_mut::<adv_os::Heaps>();
+    heaps.free(cpu, vm, heap, pointer);
+}
+
 /// Allocation from [`Heap`], as the fronts' Win32 heap.
 fn allocator() -> adv_dx::interop::GuestAllocator {
     adv_dx::interop::GuestAllocator {
+        allocate: |env, length| allocate_win32(env.cpu, &mut env.sys.vm, env.ext, length),
+        free: |env, pointer| free_win32(env.cpu, &mut env.sys.vm, env.ext, pointer),
+    }
+}
+
+/// Architecture-neutral storage allocator: uses [`Heap`] + [`LargePool`] on
+/// Win32 and direct `Vm64::alloc_storage` / `free_storage` on Win64.
+fn service_allocator() -> adv_dx::interop::ServiceAllocator {
+    adv_dx::interop::ServiceAllocator {
         allocate: |env, length| {
-            let heap = env.ext.get::<Heap>().0;
-            if length >= LARGE_POOL_MIN {
-                let max_cap = length.saturating_add(length / 4).max(length + 0x1_0000);
-                let pool = env.ext.get_or_default::<LargePool>();
-                if let Some((index, _)) = pool
-                    .free
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, cap))| *cap >= length && *cap <= max_cap)
-                    .min_by_key(|(_, (_, cap))| *cap)
-                {
-                    let (addr, cap) = pool.free.remove(index);
-                    pool.free_bytes -= cap as usize;
-                    if zero_guest(env.cpu, addr, length) {
-                        pool.live.insert(addr, cap);
-                        return Some(addr);
-                    }
-                    let heaps = env.ext.get_mut::<adv_os::Heaps>();
-                    heaps.free(env.cpu, &mut env.sys.vm, heap, addr);
-                }
+            if let Some((vm, cpu)) = env.vm.as_win32_mut() {
+                allocate_win32(cpu, vm, env.ext, length).map(u64::from)
+            } else {
+                env.vm.alloc_storage(length, 16).ok()
             }
-            let heaps = env.ext.get_mut::<adv_os::Heaps>();
-            let addr = heaps.alloc(env.cpu, &mut env.sys.vm, heap, length, true)?;
-            if length >= LARGE_POOL_MIN {
-                env.ext
-                    .get_or_default::<LargePool>()
-                    .live
-                    .insert(addr, length);
-            }
-            Some(addr)
         },
         free: |env, pointer| {
-            let heap = env.ext.get::<Heap>().0;
-            if let Some(cap) = env.ext.get_or_default::<LargePool>().live.remove(&pointer) {
-                let mut evicted = Vec::new();
-                {
-                    let pool = env.ext.get_mut::<LargePool>();
-                    if cap as usize <= LARGE_POOL_BYTES {
-                        while (pool.free.len() >= LARGE_POOL_COUNT
-                            || pool.free_bytes + cap as usize > LARGE_POOL_BYTES)
-                            && !pool.free.is_empty()
-                        {
-                            let (old_addr, old_cap) = pool.free.remove(0);
-                            pool.free_bytes -= old_cap as usize;
-                            evicted.push(old_addr);
-                        }
-                        pool.free.push((pointer, cap));
-                        pool.free_bytes += cap as usize;
-                    } else {
-                        evicted.push(pointer);
-                    }
-                }
-                if !evicted.is_empty() {
-                    let heaps = env.ext.get_mut::<adv_os::Heaps>();
-                    for addr in evicted {
-                        heaps.free(env.cpu, &mut env.sys.vm, heap, addr);
-                    }
-                }
-                return;
+            if let Some((vm, cpu)) = env.vm.as_win32_mut() {
+                free_win32(cpu, vm, env.ext, pointer as u32);
+            } else {
+                env.vm.free_storage(pointer);
             }
-            let heaps = env.ext.get_mut::<adv_os::Heaps>();
-            heaps.free(env.cpu, &mut env.sys.vm, heap, pointer);
         },
     }
 }
@@ -501,7 +646,7 @@ fn allocator() -> adv_dx::interop::GuestAllocator {
 #[cfg(feature = "gpu")]
 fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
     adv_dx::d3d9::SurfaceProvider {
-        allocator: allocator(),
+        allocator: service_allocator(),
         dc: memory_dc::<D3D9>(),
         mode_changed: d3d9_window_mode,
         device_released: |env, device| {
@@ -514,6 +659,13 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
         // win32u numbers monitors from 1, and the driver reports one.
         monitor: 1,
         window: |ext, objects, hwnd, windowed_reset| {
+            use adv_nt::dispatch::amd64::win32k;
+            if ext
+                .try_get::<win32k::Desktop>()
+                .is_some_and(|desktop| desktop.0 == hwnd)
+            {
+                return Some(ext.get::<win32k::Display>().size);
+            }
             if let Some(saved) = windowed_reset
                 .and_then(|owner| ext.try_get::<D3d9Fullscreen>()?.0.get(&owner))
                 .filter(|saved| saved.hwnd == hwnd && saved.needs_restore(ext))
@@ -535,7 +687,7 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             }
             adv_drv::user::window(ext, hwnd).map(|window| window.visible && !window.minimized())
         },
-        completed: frame_completed,
+        completed: frame_completed_service,
         fast_forward: |_| false,
         guest_frame_wait: winmm::frame_timer::take,
         insert: |ext, target| ext.get_mut::<Surfaces<Snapshot>>().insert_native(target),
@@ -546,7 +698,7 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             let mut target = store.native_target(id)?;
             let rect = rect.unwrap_or_else(|| store[id].rect());
             target.image = store
-                .gpu_access(id, rect, access, &guest_memory(env.cpu))
+                .gpu_access(id, rect, access, &adv_dx::surface_memory(env.vm.mem_mut()))
                 .ok()?;
             Some(target)
         },
@@ -618,11 +770,11 @@ fn leave_exclusive(ext: &mut adv_machine::Ext, device: u32) {
 
 #[cfg(feature = "gpu")]
 fn d3d9_window_mode(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: u32,
     focus: u32,
     parameters: adv_abi::types::D3DPRESENT_PARAMETERS,
-) -> Outcome {
+) -> ServiceOutcome {
     let hwnd = parameters.hDeviceWindow;
     let windowed = parameters.Windowed != 0;
     let saved = env.ext.get_or_default::<D3d9Fullscreen>().0.get(&device);
@@ -630,12 +782,12 @@ fn d3d9_window_mode(
     let restore =
         previous.filter(|saved| (windowed || saved.hwnd != hwnd) && saved.needs_restore(env.ext));
     leave_exclusive(env.ext, device);
-    let enter = move |env: &mut Env<'_>, _| {
+    let enter = move |env: &mut ServiceEnv<'_>, _| {
         if windowed {
-            return Outcome::Return(0);
+            return ServiceOutcome::Return(0);
         }
         let Some(window) = adv_drv::user::window(env.ext, hwnd) else {
-            return Outcome::Return(0);
+            return ServiceOutcome::Return(0);
         };
         let kept = previous.filter(|saved| saved.hwnd == hwnd);
         let windowed = kept.map_or(window, |saved| saved.windowed);
@@ -644,17 +796,27 @@ fn d3d9_window_mode(
             .0
             .insert(device, FullscreenWindow { hwnd, windowed });
         let size = (parameters.BackBufferWidth, parameters.BackBufferHeight);
-        let covered: adv_machine::Continuation = Box::new(move |env, _| {
+        let covered: adv_machine::ServiceContinuation = Box::new(move |env, _| {
             if kept.is_some() {
-                return Outcome::Return(0);
+                return ServiceOutcome::Return(0);
             }
             let focus = if focus == 0 { hwnd } else { focus };
-            adv_drv::user::show_exclusive(env, hwnd, focus, Box::new(|_, _| Outcome::Return(0)))
+            adv_drv::user::show_exclusive_service(
+                env,
+                hwnd,
+                focus,
+                Box::new(|_, _| ServiceOutcome::Return(0)),
+            )
         });
-        adv_drv::user::enter_exclusive(env, hwnd, size, covered)
+        adv_drv::user::enter_exclusive_service(env, hwnd, size, covered)
     };
     if let Some(saved) = restore {
-        adv_drv::user::set_window_rect(env, saved.hwnd, saved.windowed.outer, Box::new(enter))
+        adv_drv::user::set_window_rect_service(
+            env,
+            saved.hwnd,
+            saved.windowed.outer,
+            Box::new(enter),
+        )
     } else {
         enter(env, adv_machine::Resume::Returned(0))
     }
@@ -662,7 +824,7 @@ fn d3d9_window_mode(
 
 #[cfg(feature = "gpu")]
 fn native_present(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     hwnd: u32,
     id: u32,
     damage: Option<adv_device::surface::Region>,
@@ -674,7 +836,7 @@ fn native_present(
         (surface.width, surface.height)
     };
     if adv_drv::user::is_base_window(env.ext, hwnd, id) {
-        adv_drv::user::prepare_base(env, hwnd).map_err(adv_device::gpu::Error::Invalid)?;
+        adv_drv::user::prepare_base_service(env, hwnd).map_err(adv_device::gpu::Error::Invalid)?;
         let surfaces = env.ext.get_mut::<Surfaces<Snapshot>>();
         surfaces
             .present_native(id, damage, gpu)
@@ -687,7 +849,7 @@ fn native_present(
             .get_mut::<Surfaces<Snapshot>>()
             .snapshot_plane(id)
             .map_err(adv_device::gpu::Error::Invalid)?;
-        adv_drv::user::present_plane(env, hwnd, id, Some(size), false)
+        adv_drv::user::present_plane_service(env, hwnd, id, Some(size), false)
             .map_err(adv_device::gpu::Error::Invalid)
     }
 }
@@ -701,40 +863,88 @@ struct Dcs {
     device: u32,
     /// The bitmap of each lent DC.
     bitmaps: HashMap<u32, u32>,
+    /// Free 64-byte parameter slots in Win32 guest memory.
+    slots: Vec<u32>,
 }
 
-fn import<const IMAGE: usize>(env: &mut Env<'_>, name: &str) -> Result<Import, String> {
+fn win32_slot(env: &mut ServiceEnv<'_>) -> Result<u32, String> {
+    if let Some(slot) = env.ext.get_or_default::<Dcs>().slots.pop() {
+        return Ok(slot);
+    }
+    let (vm, cpu) = env
+        .vm
+        .as_win32_mut()
+        .ok_or_else(|| "Win32 DC slot requires a 32-bit VM".to_string())?;
+    let page = vm
+        .alloc(cpu, adv_machine::layout::PAGE, Prot::RW)
+        .map_err(|e| e.to_string())?;
+    let slots = &mut env.ext.get_mut::<Dcs>().slots;
+    slots.extend((1..adv_machine::layout::PAGE / 64).map(|index| page + index * 64));
+    Ok(page)
+}
+
+fn free_win32_slot(env: &mut ServiceEnv<'_>, slot: u32) {
+    env.ext.get_or_default::<Dcs>().slots.push(slot);
+}
+
+fn write_words_service(env: &mut ServiceEnv<'_>, at: u32, words: &[u32]) -> Result<(), String> {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    env.vm
+        .mem_mut()
+        .write(u64::from(at), &bytes)
+        .map_err(|e| e.to_string())
+}
+
+fn import<const IMAGE: usize>(env: &mut ServiceEnv<'_>, name: &str) -> Result<Import, String> {
     let image = IMAGES[IMAGE];
     let base = match env.ext.get_or_default::<Dcs>().images[IMAGE] {
         Some(base) => base,
         None => {
-            let base = adv_nt::process::module_base(env.cpu, env.sys.peb, image)
+            let peb = env.services.peb;
+            let (_, cpu) = env
+                .vm
+                .as_win32_mut()
+                .ok_or_else(|| "Win32 memory DC requires a 32-bit VM".to_string())?;
+            let base = adv_nt::process::module_base(cpu, peb, image)
                 .ok_or_else(|| format!("{image} is not loaded"))?;
             env.ext.get_mut::<Dcs>().images[IMAGE] = Some(base);
             base
         }
     };
-    Import::bind_in(env, image, base, GDI32, name)
+    Import::bind_in_ext(env.ext, image, base, GDI32, name)
         .ok_or_else(|| format!("{image} does not import {name}"))
 }
 
-/// Memory DCs whose GDI calls go through front `IMAGE`'s IAT.
+/// Memory DCs for front `IMAGE`, which imports GDI through its IAT on Win32.
 fn memory_dc<const IMAGE: usize>() -> MemoryDc {
     MemoryDc {
         create: create::<IMAGE>,
-        flush: |env, _, _, then| match import::<IMAGE>(env, "GdiFlush") {
-            Ok(flush) => flush.call(env, [], |env, _| then(env, Ok(()))),
-            Err(error) => then(env, Err(error)),
+        flush: |env, dc, _, then| {
+            if env.ext.try_get::<dc64::Dcs>().is_some() {
+                return dc64::flush(env, dc, then);
+            }
+            match import::<IMAGE>(env, "GdiFlush") {
+                Ok(flush) => flush.call_service(env, [], |env, _| then(env, Ok(()))),
+                Err(error) => then(env, Err(error)),
+            }
         },
         release: release::<IMAGE>,
         // Without guest code the GDI objects stay until the process ends.
         discard: |env, dc| {
-            env.ext.get_or_default::<Dcs>().bitmaps.remove(&dc);
+            if let Some(dcs) = env.ext.try_get_mut::<dc64::Dcs>() {
+                dcs.discard(dc);
+            } else {
+                env.ext.get_or_default::<Dcs>().bitmaps.remove(&dc);
+            }
         },
     }
 }
 
-fn create<const IMAGE: usize>(env: &mut Env<'_>, surface: DcSurface, then: DcCreated) -> Outcome {
+fn create<const IMAGE: usize>(
+    env: &mut ServiceEnv<'_>,
+    surface: DcSurface,
+    then: DcCreated,
+) -> ServiceOutcome {
     // D3DDDIFORMAT values for the store's direct-color formats.
     let format = match surface.format {
         PixelFormat::Bgra32 => 22,
@@ -743,6 +953,9 @@ fn create<const IMAGE: usize>(env: &mut Env<'_>, surface: DcSurface, then: DcCre
         PixelFormat::Rgb555 => 24,
         other => return then(env, Err(format!("no memory DC for {other:?} surfaces"))),
     };
+    if env.ext.try_get::<dc64::Dcs>().is_some() {
+        return dc64::create(env, surface, format, then);
+    }
     let device = env.ext.get_or_default::<Dcs>().device;
     if device != 0 {
         return create_from_memory::<IMAGE>(env, device, format, surface, then);
@@ -751,7 +964,7 @@ fn create<const IMAGE: usize>(env: &mut Env<'_>, surface: DcSurface, then: DcCre
         Ok(compatible) => compatible,
         Err(error) => return then(env, Err(error)),
     };
-    compatible.call(env, [0], move |env, created| {
+    compatible.call_service(env, [0], move |env, created| {
         let device = created.value();
         if device == 0 {
             return then(env, Err("CreateCompatibleDC failed".into()));
@@ -762,19 +975,19 @@ fn create<const IMAGE: usize>(env: &mut Env<'_>, surface: DcSurface, then: DcCre
 }
 
 fn create_from_memory<const IMAGE: usize>(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: u32,
     format: u32,
     surface: DcSurface,
     then: DcCreated,
-) -> Outcome {
-    let desc = match slot(env) {
+) -> ServiceOutcome {
+    let desc = match win32_slot(env) {
         Ok(desc) => desc,
         Err(error) => return then(env, Err(error)),
     };
     let prepared = {
         let words = [
-            surface.pixels,
+            surface.pixels as u32,
             format,
             surface.width,
             surface.height,
@@ -785,26 +998,27 @@ fn create_from_memory<const IMAGE: usize>(
             0,
         ];
         debug_assert_eq!(words.len() as u32 * 4, CREATE_DESC);
-        write_words(env, desc, &words)
+        write_words_service(env, desc, &words)
             .and_then(|()| import::<IMAGE>(env, "D3DKMTCreateDCFromMemory"))
     };
     let create = match prepared {
         Ok(create) => create,
         Err(error) => {
-            free_slot(env, desc);
+            free_win32_slot(env, desc);
             return then(env, Err(error));
         }
     };
-    create.call(env, [desc], move |env, status| {
+    create.call_service(env, [u64::from(desc)], move |env, status| {
         let created = match status.value() {
             0 => env
-                .cpu
-                .read_u32(desc + CREATED_DC)
-                .and_then(|dc| Ok((dc, env.cpu.read_u32(desc + CREATED_BITMAP)?)))
+                .vm
+                .mem()
+                .read_u32(u64::from(desc + CREATED_DC))
+                .and_then(|dc| Ok((dc, env.vm.mem().read_u32(u64::from(desc + CREATED_BITMAP))?)))
                 .map_err(|e| e.to_string()),
             status => Err(format!("D3DKMTCreateDCFromMemory: {status:#x}")),
         };
-        free_slot(env, desc);
+        free_win32_slot(env, desc);
         match created {
             Ok((dc, bitmap)) => {
                 env.ext.get_mut::<Dcs>().bitmaps.insert(dc, bitmap);
@@ -815,25 +1029,32 @@ fn create_from_memory<const IMAGE: usize>(
     })
 }
 
-fn release<const IMAGE: usize>(env: &mut Env<'_>, dc: u32, then: DcFinished) -> Outcome {
+fn release<const IMAGE: usize>(
+    env: &mut ServiceEnv<'_>,
+    dc: u32,
+    then: DcFinished,
+) -> ServiceOutcome {
+    if env.ext.try_get::<dc64::Dcs>().is_some() {
+        return dc64::release(env, dc, then);
+    }
     let Some(bitmap) = env.ext.get_or_default::<Dcs>().bitmaps.remove(&dc) else {
         return then(env, Err(format!("{dc:#x} is not a lent memory DC")));
     };
-    let desc = match slot(env) {
+    let desc = match win32_slot(env) {
         Ok(desc) => desc,
         Err(error) => return then(env, Err(error)),
     };
-    let destroy = match write_words(env, desc, &[dc, bitmap])
+    let destroy = match write_words_service(env, desc, &[dc, bitmap])
         .and_then(|()| import::<IMAGE>(env, "D3DKMTDestroyDCFromMemory"))
     {
         Ok(destroy) => destroy,
         Err(error) => {
-            free_slot(env, desc);
+            free_win32_slot(env, desc);
             return then(env, Err(error));
         }
     };
-    destroy.call(env, [desc], move |env, status| {
-        free_slot(env, desc);
+    destroy.call_service(env, [u64::from(desc)], move |env, status| {
+        free_win32_slot(env, desc);
         match status.value() {
             0 => then(env, Ok(())),
             status => then(env, Err(format!("D3DKMTDestroyDCFromMemory: {status:#x}"))),

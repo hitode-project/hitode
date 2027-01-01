@@ -123,12 +123,12 @@ impl Selection<'_> {
         let zero = matches!(cond, Cc::e | Cc::ne);
         let logic = |a| Op::Flags {
             kind: FlagKind::Logic,
-            width: 4,
+            width: if width == 8 { 8 } else { 4 },
             a,
             b: a,
             prior: None,
         };
-        if width != 4 {
+        if matches!(width, 1 | 2) {
             // Bytes and words that are already zero-extended compare whole.
             let whole = |v| significant(&self.defs, v, 8) <= u32::from(width) * 8;
             let unsigned = matches!(cond, Cc::b | Cc::ae | Cc::be | Cc::a);
@@ -342,5 +342,114 @@ impl Selection<'_> {
             insts.reverse();
             self.func.blocks[b].insts = insts;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Arch, Head, Source, Target};
+    use super::*;
+    use crate::translate::opt::recovery::{IrRecord, Location, UpperBank};
+
+    /// The flags a branch on `kind` of `width` bytes reads after selection.
+    fn selected(kind: FlagKind, width: u8, cond: Cc, b: Option<u64>, result: Option<IntOp>) -> Op {
+        let mut f = Func {
+            arch: Arch::Amd64,
+            entry: vec![Source::Reg(8), Source::Reg(9)],
+            ..Func::default()
+        };
+        let head = f.block(None);
+        let x = f.param(head, Type::I64);
+        let y = f.param(head, Type::I64);
+        let constant = Some(Location::Constant(0));
+        let record = IrRecord {
+            eip: 0x1_4000_1000,
+            refund: 0,
+            regs: [constant; 8],
+            eflags: constant,
+            flag_groups: Vec::new(),
+            x87: None,
+            xmm: [constant; 8],
+            upper: Some(Box::new(UpperBank {
+                regs: [constant; 8],
+                xmm: [constant; 8],
+            })),
+            mmx: [None; 8],
+            mmx_meta: None,
+            frame: Vec::new(),
+        };
+        let entry = f.record(record.clone());
+        f.blocks[0].head = Some(Head { record: entry });
+        let y = match b {
+            Some(n) => f.push(head, Op::Constant(Type::I64, n.into())).unwrap(),
+            None => y,
+        };
+        if let Some(op) = result {
+            f.push(head, Op::Int(op, x, y));
+        }
+        let flags = f
+            .push(
+                head,
+                Op::Flags {
+                    kind,
+                    width,
+                    a: x,
+                    b: y,
+                    prior: None,
+                },
+            )
+            .unwrap();
+        let cond = f.push(head, Op::Test { flags, cond }).unwrap();
+        let [taken, fall] = [(); 2].map(|()| {
+            let block = f.block(None);
+            let exit = f.record(record.clone());
+            f.end(block, End::Exit(exit));
+            Target {
+                block,
+                args: Vec::new(),
+                charge: 0,
+            }
+        });
+        f.end(head, End::Branch { cond, taken, fall });
+        let f = select(&f, &[]);
+        let insts = &f.blocks[0].insts;
+        let test = insts.iter().find_map(|(_, op)| match op {
+            Op::Test { flags, .. } => Some(*flags),
+            _ => None,
+        });
+        insts.iter().find(|(v, _)| *v == test).unwrap().1
+    }
+
+    #[test]
+    fn a_wide_test_reads_the_whole_register() {
+        let kinds = |op| match op {
+            Op::Flags { kind, width, .. } => (kind, width),
+            _ => panic!("{op:?}"),
+        };
+        let select = |kind, width, cond, b, result| kinds(selected(kind, width, cond, b, result));
+        let logic = (FlagKind::Logic, 8);
+        assert_eq!(select(FlagKind::Sub, 8, Cc::e, Some(0), None), logic);
+        assert_eq!(
+            select(FlagKind::Sub, 8, Cc::s, None, Some(IntOp::Sub)),
+            logic
+        );
+        assert_eq!(
+            select(FlagKind::Increment, 8, Cc::ne, Some(1), Some(IntOp::Add)),
+            logic
+        );
+        assert_eq!(
+            select(FlagKind::Sub, 4, Cc::e, Some(0), None),
+            (FlagKind::Logic, 4)
+        );
+        // Carry and overflow stay with the operation.
+        assert_eq!(
+            select(FlagKind::Sub, 8, Cc::b, None, Some(IntOp::Sub)),
+            (FlagKind::Sub, 8)
+        );
+        // An unproven byte compare stays at its width.
+        assert_eq!(
+            select(FlagKind::Sub, 1, Cc::e, Some(0), None),
+            (FlagKind::Sub, 1)
+        );
     }
 }

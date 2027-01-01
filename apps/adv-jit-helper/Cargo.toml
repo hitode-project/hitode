@@ -28,7 +28,7 @@ serde = { version = "1", features = ["derive"] }
 boringtun = "0.7.1"
 zeroize = { version = "1.9", features = ["serde"] }
 idevice = { version = "=0.1.68", default-features = false, features = ["ring", "debug_proxy"] }
-tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "time", "test-util"] }
 
 [lints]
 workspace = true

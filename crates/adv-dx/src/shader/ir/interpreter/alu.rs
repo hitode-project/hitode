@@ -48,7 +48,7 @@ fn to_half(bits: u32) -> u32 {
     }
 }
 
-fn from_half(bits: u32) -> u32 {
+pub(crate) fn from_half(bits: u32) -> u32 {
     let sign = (bits & 0x8000) << 16;
     let mantissa = bits & 1023;
     sign | match bits >> 10 & 31 {

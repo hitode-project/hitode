@@ -848,6 +848,7 @@ fn opt_fp_unary_neg_and_abs_flip_nan_sign_under_ah1() {
             xmm: [Some(Location::Constant(0)); 8],
             mmx: [Some(Location::Constant(0)); 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         };
         let mut exit_rec = entry_rec.clone();

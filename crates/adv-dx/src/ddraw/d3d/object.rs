@@ -182,7 +182,7 @@ pub(super) fn create<P: Presenter>(
         pointers.last_mut().unwrap().0 = face.iid();
     }
     let (iid, pointer) = pointers[0];
-    let Some(identity) = com.create(objects, pointer, iid, value) else {
+    let Some(identity) = com.create(objects, pointer.into(), iid, value) else {
         for (_, pointer) in pointers {
             surfaces.release(pointer, 16);
         }
@@ -197,7 +197,7 @@ pub(super) fn create<P: Presenter>(
                 .collect::<Vec<_>>()
                 .iter(),
         )
-        .all(|&(iid, pointer)| com.register_interface(objects, identity, iid, pointer));
+        .all(|&(iid, pointer)| com.register_interface(objects, identity, iid, pointer.into()));
     if !registered {
         com.release_identity(objects, identity);
         for (_, pointer) in pointers {
@@ -218,15 +218,15 @@ pub(super) fn attachment<P: Presenter>(
     viewport: bool,
 ) -> u32 {
     let com = draw.com.unwrap();
-    let Some(identity) = com.identity::<Object>(objects, child) else {
+    let Some(identity) = com.identity::<Object>(objects, child.into()) else {
         return INVALID;
     };
-    let child = com.canonical(objects, identity).unwrap();
+    let child = com.canonical(objects, identity).unwrap() as u32;
     let parent = if viewport {
-        if let Some(identity) = com.identity::<Object>(objects, parent) {
-            let canonical = com.canonical(objects, identity).unwrap();
+        if let Some(identity) = com.identity::<Object>(objects, parent.into()) {
+            let canonical = com.canonical(objects, identity).unwrap() as u32;
             if !matches!(
-                com.get::<Object>(objects, canonical),
+                com.get::<Object>(objects, canonical.into()),
                 Some(Object::Device(_))
             ) {
                 return INVALID;
@@ -239,7 +239,7 @@ pub(super) fn attachment<P: Presenter>(
         }
     } else {
         if !matches!(
-            com.get::<Object>(objects, parent),
+            com.get::<Object>(objects, parent.into()),
             Some(Object::Viewport { .. })
         ) {
             return INVALID;
@@ -247,7 +247,8 @@ pub(super) fn attachment<P: Presenter>(
         parent
     };
     let children = if viewport {
-        let Some(Object::Viewport { device, .. }) = com.get_mut::<Object>(objects, child) else {
+        let Some(Object::Viewport { device, .. }) = com.get_mut::<Object>(objects, child.into())
+        else {
             return INVALID;
         };
         if add && device.is_some() || !add && *device != Some(parent) {
@@ -260,7 +261,8 @@ pub(super) fn attachment<P: Presenter>(
         }
         &mut device.viewports
     } else {
-        let Some(Object::Light { viewport, .. }) = com.get_mut::<Object>(objects, child) else {
+        let Some(Object::Light { viewport, .. }) = com.get_mut::<Object>(objects, child.into())
+        else {
             return INVALID;
         };
         if add && viewport.is_some() {
@@ -270,14 +272,15 @@ pub(super) fn attachment<P: Presenter>(
             return 0x887602ee;
         }
         *viewport = add.then_some(parent);
-        let Some(Object::Viewport { lights, .. }) = com.get_mut::<Object>(objects, parent) else {
+        let Some(Object::Viewport { lights, .. }) = com.get_mut::<Object>(objects, parent.into())
+        else {
             return INVALID;
         };
         lights
     };
     if add {
         children.push(child);
-        com.add_ref::<Object>(objects, child).unwrap();
+        com.add_ref::<Object>(objects, child.into()).unwrap();
     } else {
         children.retain(|&pointer| pointer != child);
         super::release(draw, surfaces, objects, child);

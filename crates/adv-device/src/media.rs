@@ -374,14 +374,14 @@ pub enum Decoded {
 /// on a worker thread allocates video pools on the session's device.
 #[derive(Clone, Default)]
 pub struct VideoDevice {
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", feature = "media"))]
     device: Option<adv_gpu::Device>,
 }
 
 impl VideoDevice {
     pub fn current() -> Self {
         Self {
-            #[cfg(feature = "gpu")]
+            #[cfg(all(feature = "gpu", feature = "media"))]
             device: crate::gpu::Gpu::current_device(),
         }
     }

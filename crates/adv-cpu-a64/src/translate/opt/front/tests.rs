@@ -77,6 +77,7 @@ fn params(func: &Func, at: &CpuState, memory: &mut Memory) -> Vec<u128> {
         .map(|s| match *s {
             Source::Reg(i) => u128::from(at.regs[i as usize]),
             Source::FsBase => u128::from(at.fs_base),
+            Source::GsBase => unreachable!("i386 source"),
             Source::Mxcsr => u128::from(at.mxcsr),
             Source::Eflags => u128::from(at.eflags),
             Source::X87Ip => u128::from(at.x87.ip),
@@ -152,7 +153,7 @@ fn compare(code: &[u8], at: &CpuState, initialize: impl Fn(&mut Memory), fail: b
     for _ in 0..retired {
         assert_eq!(interpreter.step(&mut cpu, &mut reference), Step::Executed);
     }
-    assert_eq!(cpu.eip, record.eip, "retirement");
+    assert_eq!(u64::from(cpu.eip), record.eip, "retirement");
     // An exit leaves the registers it does not hold at their entry values.
     let exit = matches!(run.outcome, eval::Outcome::Exit(_));
     for (i, loc) in record.regs.iter().enumerate() {
@@ -1364,7 +1365,7 @@ fn worker_loop_checkpoints_record_changed_registers() {
         .iter()
         .filter_map(|b| b.head)
         .map(|h| &func.records[h.record.0 as usize])
-        .find(|r| r.eip == CODE)
+        .find(|r| r.eip == u64::from(CODE))
         .expect("loop head");
     assert!(head.regs[0].is_some(), "a recalled worker exposes EAX");
     assert_eq!(head.regs[3], None, "EBX keeps its entry value");
@@ -2335,7 +2336,7 @@ fn an_inlined_call_push_resumes_at_the_callee() {
     let eips: Vec<_> = built.func.records.iter().map(|r| r.eip).collect();
     // The push's record is the only one at the callee entry, which
     // continues the push's region.
-    assert!(eips.contains(&target), "{eips:x?}");
+    assert!(eips.contains(&u64::from(target)), "{eips:x?}");
 }
 
 // spec: A64-OPT-2, A64-OPT-9
@@ -2388,14 +2389,14 @@ fn resident_accepts_unproved_pointer_reads_and_indexed_stores() {
             assert_eq!(
                 count(
                     &built,
-                    |op| matches!(op, Op::Load { checked: true, pc, .. } | Op::Store { checked: true, pc, .. } if *pc == checked_pc)
+                    |op| matches!(op, Op::Load { checked: true, pc, .. } | Op::Store { checked: true, pc, .. } if *pc == u64::from(checked_pc))
                 ),
                 1
             );
             assert_eq!(
                 count(
                     &built,
-                    |op| matches!(op, Op::Load { checked: false, pc, .. } if *pc == CODE)
+                    |op| matches!(op, Op::Load { checked: false, pc, .. } if *pc == u64::from(CODE))
                 ),
                 1
             );
@@ -2425,7 +2426,7 @@ fn resident_hoists_only_with_entry_page_facts_within_budget() {
             let sites: Vec<_> = entry
                 .iter()
                 .filter_map(|(_, op)| match op {
-                    Op::Load { pc, .. } => Some(*pc),
+                    Op::Load { pc, .. } => Some(pc32(*pc)),
                     _ => None,
                 })
                 .collect();
@@ -2493,9 +2494,141 @@ fn resident_page_cross_checks_overlap_in_the_current_region() {
                 panic!("{:?}", run.outcome)
             };
             let record = &built.func.records[region.0 as usize];
-            assert_eq!(record.eip, CODE);
+            assert_eq!(record.eip, u64::from(CODE));
             assert_eq!(run.charged - i64::from(record.refund), 0);
         }
+    }
+}
+
+// spec: A64-OPT-3, A64-OPT-5
+#[test]
+fn an_ordinary_form_foretells_the_sliced_one() {
+    type Body = fn(&mut CodeAssembler);
+    // Each loop, and whether frame writes may wait and reads could leave.
+    let loops: [(&str, Body, bool, bool); 7] = [
+        (
+            "registers alone",
+            |a| a.add(eax, edx).unwrap(),
+            false,
+            false,
+        ),
+        (
+            "a list walked over a store",
+            |a| {
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.mov(esi, dword_ptr(esi)).unwrap();
+            },
+            false,
+            false,
+        ),
+        (
+            "a read past a store",
+            |a| {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.mov(dword_ptr(edi), eax).unwrap();
+            },
+            false,
+            true,
+        ),
+        (
+            "a frame beside a list",
+            |a| {
+                a.mov(esi, dword_ptr(esi)).unwrap();
+                a.add(dword_ptr(esp - 4), esi).unwrap();
+            },
+            false,
+            false,
+        ),
+        (
+            "a frame and a float beside a list",
+            |a| {
+                a.fld(qword_ptr(edi)).unwrap();
+                a.fstp(qword_ptr(esp - 16)).unwrap();
+                a.mov(esi, dword_ptr(esi)).unwrap();
+            },
+            false,
+            true,
+        ),
+        (
+            "a frame beside reads far apart",
+            |a| {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.add(esi, 0x1000_0000).unwrap();
+                a.add(dword_ptr(esp - 4), eax).unwrap();
+            },
+            false,
+            false,
+        ),
+        (
+            "a frame beside a table",
+            |a| {
+                a.movzx(eax, byte_ptr(esi)).unwrap();
+                a.mov(edx, dword_ptr(edi + eax * 4)).unwrap();
+                a.add(dword_ptr(esp - 4), edx).unwrap();
+            },
+            true,
+            true,
+        ),
+    ];
+    let never = &|_| false;
+    let at = initial();
+    for (name, body, waits, reads) in loops {
+        let unit = resident_unit(&resident_loop(body));
+        let guards = slice_guards(unit.trace.insts[0].pc);
+        for refused in [[false; 2], [true, false], [false, true], [true; 2]] {
+            let domain = |id| guards.iter().zip(refused).any(|(&g, r)| r && g == id);
+            let form = build_before_sliced(&unit, None, &at, never, never, &domain).unwrap();
+            let plain = build_with_domains(&unit, None, &at, never, never, &domain).unwrap();
+            assert_eq!(form.func, plain.func, "{name} {refused:?}");
+            let found = form.prospects.unwrap();
+            assert_eq!(
+                (found.waits, found.reads),
+                (waits && !refused[0], reads && !refused[1]),
+                "{name} {refused:?}"
+            );
+            let build = |found| {
+                build_sliced(&unit, None, &at, never, never, &domain, found)
+                    .map(|built| (built.func, built.cuts))
+            };
+            assert_eq!(build(Some(&found)), build(None), "{name} {refused:?}");
+        }
+    }
+}
+
+// spec: A64-OPT-3, A64-OPT-6
+#[test]
+fn a_slice_keeps_the_entire_byte_indexed_table_off_the_frame() {
+    let code = resident_loop(|a| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(edx, dword_ptr(edi + eax * 4)).unwrap();
+        a.add(dword_ptr(esp - 4), edx).unwrap();
+    });
+    let unit = resident_unit(&code);
+    let mut at = initial();
+    let never = &|_| false;
+    let built = build_sliced(&unit, None, &at, never, never, never, None).unwrap();
+    assert_eq!(count(&built, |op| matches!(op, Op::Store { .. })), 0);
+    let mut memory = resident_memory();
+    memory.write(DATA, &[255]).unwrap();
+    for (table, apart) in [
+        (FRAME - 4 - 1024, true),
+        (FRAME - 3 - 1024, false),
+        (FRAME - 1, false),
+        (FRAME, true),
+    ] {
+        at.regs[7] = table;
+        let run = eval::run(
+            &built.func,
+            &params(&built.func, &at, &mut memory),
+            &mut memory,
+            1000,
+        );
+        assert_eq!(
+            matches!(run.outcome, eval::Outcome::Exit(_)),
+            apart,
+            "{table:x}: {:?}",
+            run.outcome
+        );
     }
 }
 
@@ -2626,7 +2759,7 @@ fn resident_ebp_cells_survive_an_indexed_store_until_it_aliases() {
                 }
                 eval::Outcome::Fail(id) if destination != DATA => {
                     let record = &built.func.records[id.0 as usize];
-                    assert_eq!(record.eip, unit.trace.insts[3].pc);
+                    assert_eq!(record.eip, u64::from(unit.trace.insts[3].pc));
                     assert_eq!(run.charged - i64::from(record.refund), 3);
                 }
                 other => panic!("{other:?}"),
@@ -4929,7 +5062,7 @@ fn string_loads_assume_a_clear_direction_flag() {
     while cpu.eip != CODE + code.len() as u32 {
         assert_eq!(interpreter.step(&mut cpu, &mut expected), Step::Executed);
     }
-    assert_eq!(built.func.records[exit.0 as usize].eip, cpu.eip);
+    assert_eq!(built.func.records[exit.0 as usize].eip, u64::from(cpu.eip));
     let output = |memory: &mut Memory| {
         let mut out = [0; 20];
         memory.read_into(DATA + 256, &mut out).unwrap();

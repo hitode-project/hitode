@@ -448,10 +448,17 @@ Saved sources must all match uniquely. Reselect missing sources or choose
 - GDI waits 500 ms. An unpunctuated GDI caption alone stays local for review.
 
 Each game remembers source order, filters and H-Code. Codes are checked on attachment.
-An H-Code cannot replace an engine probe at the same address. Supported x86
+An H-Code cannot replace an engine probe at the same address. Supported Win32 and Win64
 string types are `HS`, `HQ`, `HV` and `HU`. Character types are `HA`, `HB`,
 `HW`, `HC` and `HI`. Prefix and type ignore case. Full-string `F` is uppercase.
-Use a loaded image address, image offset or named direct export.
+Use a loaded image address, image offset or named direct export. Automatic
+and manual probes require a loaded PE image. Dynamically generated code
+outside an image, including Mono JIT methods, cannot be selected.
+On Win64 the address can be a full 64-bit hexadecimal value. Stack offsets
+are bytes from RSP. Register codes follow LunaHook's Win64 layout, including
+`-C` for RAX, `-14` for RBX, `-1C` for RCX, `-24` for RDX and `-4C` for R8.
+For example, `/HQ-1C@0:sample.exe:show` reads a UTF-16 string from the first
+pointer argument of the exported function `show`.
 
 ### Translation providers
 
@@ -561,8 +568,8 @@ Header macros, placeholder names in script examples and names read only to clear
 | Name | Kind | Default |
 |---|---|---|
 | `ADV_A64_BASELINE` | Diagnostic | Off. Set to `1` to hold site plans at Tier-1 baseline and disable resident and worker overlays. |
-| `ADV_A64_CODE_POOL_MIB` | Host override | 512 MiB, 128 on iOS. Read once before translation. Each process leases 64 MiB. iOS halves short leases down to 16 MiB, then falls back to Tier 0 on exhaustion. Other hosts map overflow separately. |
-| `ADV_A64_COMPACT_WINDOW` | Host override | Always on for iOS. Set `1` elsewhere before the first window for one shared family window with 2 GiB of guest space. |
+| `ADV_A64_CODE_POOL_MIB` | Host override | 512 MiB; on iOS, adaptive up to 128 MiB on limited maps or the largest of 128, 256, 384 and 512 MiB on jumbo maps leaving 4 GiB VA free (from iOS 26 also at most a quarter of available memory with 512 MiB left). Overrides obey the same iOS limits. Read once before translation. Caches start at 8 MiB and grow up to 512 MiB; iOS halves short leases down to 4 MiB before falling back to Tier 0, while other hosts map overflow separately. |
+| `ADV_A64_COMPACT_WINDOW` | Host override | Always on for iOS. Set `1` elsewhere before the first window for one shared family window with 2 GiB of guest space, or `tight` to also place the alias in the upper half. |
 | `ADV_ANDROID_SHELL_BUILD` | Fixture | Build-time label `unrecorded` |
 | `ADV_ARTIFACT_ROOT` | Fixture | The repository `target` |
 | `ADV_AUDIO_CAPTURE_CALLBACK` | Diagnostic | No output |
@@ -585,7 +592,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_FONT_PROFILE` | Fixture | No controlled font profile |
 | `ADV_FORCE_D3D9` | Diagnostic | Off. Set to `1` to refuse D3D10 and D3D11 device creation so titles with a D3D9 fallback use it. |
 | `ADV_VERIFY_SOFTWARE_FRAMES` | Diagnostic | Off; any value compares incremental software storage and conversion against full-frame references |
-| `ADV_HOST_FEATURES` | Diagnostic | Every detected feature; can only turn features off |
+| `ADV_HOST_FEATURES` | Diagnostic | Every detected ARM64 feature; comma-separated `-name` tokens can only turn extensions off for the AArch64 translator (also disabling dependent extensions such as `flagm2`, `rpres` and `sve2`), and are included in the persistent translation-index cache key for both x86 and AMD64 targets. `tools/scenarios/run.py` exercises `native`, `armv8-baseline` and `armv8-compact` profiles (including `verify-amd64` for AMD64 JIT verification). |
 | `ADV_HOST_FEATURES_REPORT` | Diagnostic | Off |
 | `ADV_INTERP_TRACE_DIR` | Diagnostic | No output |
 | `ADV_INTERP_TRACE_MAX` | Diagnostic | `4096`, at most 100000 |
@@ -615,14 +622,18 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_TEXT_DIAGNOSTICS` | Diagnostic | Off |
 | `ADV_TIER1_CENSUS` | Diagnostic | Off; census of x87 exact-path forms |
 | `ADV_VERIFY_FRAMES` | Diagnostic | Off; `1` executes full D3D9 and D3D11 frames and asynchronously compares pixels outside computed damage with the previous readback |
-| `ADV_WINE_DIST` | Build / Fixture | The Wine installation bundled with the player; required for playable builds; `tools/macos/package_launcher.py` downloads the pinned build when unset. Wine tests fail when it is unset or incomplete |
+| `ADV_WINE_DIST` | Build / Fixture | The Wine installation bundled with the player; required for playable builds; `tools/macos/package_launcher.py` downloads the pinned build when unset. PE32+ (AMD64) executables require a unified Win64+WoW64 distribution with both `lib/wine/x86_64-windows` and `lib/wine/i386-windows` modules. Wine tests fail when it is unset or incomplete |
+| `ADV_WINE_BUNDLED_DIST` | Fixture | Unset. An i386-only installation, beside a unified one in `ADV_WINE_DIST`, for the `win64` test that adds and removes the 64-bit half between sessions |
 | `ADV_WINE_PROBES` | Fixture | Set by device runners to probes the host built; elsewhere tests build them |
 | `HITODE_ANDROID_ASSET_DIR` | Build | Set by Gradle to the variant's generated assets directory. Unset outside Android packaging |
 | `HITODE_ANDROID_ID_SUFFIX` | Build | Base ID `org.hitode.launcher`. Set by `package_launcher.py --side-by-side`. Debug builds append `.dev` |
+| `HITODE_COMPONENT_ARCHIVES` | Fixture | Unset. A folder with the published Wine Mono and Win64 layer archives for the ignored `published_archives_install` test |
 | `HITODE_NAS_BIND` | Build | `127.0.0.1`. Address on the NAS for the TLS listener |
 | `HITODE_NAS_CERT` | Build | Required absolute path to the PEM certificate chain |
 | `HITODE_NAS_KEY` | Build | Required absolute path to the PEM private key |
 | `HITODE_NAS_SECRET` | Build | Required absolute path to the player secret file (64 hexadecimal digits) |
+| `HITODE_WINE_X64_SHA256` | Build | SHA-256 of the archive at `HITODE_WINE_X64_URL`; both are pinned in [`redist.rs`](../apps/adv-launcher/src-tauri/src/redist.rs) |
+| `HITODE_WINE_X64_URL` | Build | The GitHub Releases URL the launcher downloads the [Win64 layer](building.md) from. Set it together with its SHA-256 |
 | `VK_DRIVER_FILES` | Fixture | Unset: Vulkan loader discovers drivers. The lavapipe CI job selects its software ICD explicitly |
 
 ## adv-run options
@@ -635,6 +646,7 @@ Launcher defaults are [separate](#runtime).
 | `--exe` | Feature | Required unless `--program` is given. Also accepted positionally. |
 | `--wine` | Feature | Required: the Wine userland installation the game runs on |
 | `--wine-prefix` | Host path override | One prefix shared by every game, beside the data folder |
+| `--mono-dir` | Host path override | The Wine Mono in the prefix, then in the distribution. Takes a Wine Mono package or a folder of `wine-mono-*` packages |
 | `--backend` | Diagnostic | `jit` (Tier 0 with the a64 translator); `interpreter` optional |
 | `--row-workers` | Feature | Automatic (up to 3). Accepts 0 (inline) to 64. |
 | `--no-row-batching` | Diagnostic | Absent. Row batching enabled. |
@@ -642,7 +654,7 @@ Launcher defaults are [separate](#runtime).
 | `--no-tiering` | Diagnostic | Absent. Set to stay at Tier 1 without optimized loops or worker jobs. |
 | `--no-region-linking` | Diagnostic | Absent. Set to return to the dispatcher between regions. |
 | `--sync-compilation` | Diagnostic | Absent. Set to compile on the execution thread. |
-| `--no-code-cache` | Diagnostic | Absent. Set to bypass native cache and image precompilation. |
+| `--no-code-cache` | Diagnostic | Absent. Set to disable `adv-shell`'s persistent translation-index metadata cache (one index per program and, for Win64, per DLL, keyed by the file's SHA-256, `HostFeatures`, host page size and compact-window mode; no raw A64 machine code is persisted under A64-ISA-2). |
 | `--no-time-skip` | Diagnostic | Absent: startup clock polling and Ctrl time skip allowed when their conditions hold |
 | `--codepage` | Feature | `auto`: 936 for marked or mostly GB2312 executables, otherwise 932; `932`, `936` and `950` (Big5) override |
 | `--headless` | Fixture | Off: a host window is shown |
@@ -686,7 +698,8 @@ Launcher defaults are [separate](#runtime).
   `.mdf`, `.cue`, `.ccd`, `.mds` or `.nrg` images.
 - `--program` accepts a host file or a DOS path on a mounted disc. With an
   EXE it uses the same drives. Without one, `--codepage auto` reads the program.
-- `--install-dir` redirects `C:\Program Files` to a host directory in place.
+- `--install-dir` redirects `C:\Program Files` to a host directory in place. Its
+  folder `Program Files (x86)` is the C: folder of that name.
   Children inherit the mappings. Omitting them next run restores the prefix.
 
 ## Cargo features

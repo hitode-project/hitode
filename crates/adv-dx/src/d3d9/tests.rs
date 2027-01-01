@@ -45,7 +45,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         fast_forward: |_| false,
         display: |_| (16, 12, 60),
         monitor: 0x0001_0001,
-        mode_changed: |_, _, _, _| Outcome::Return(0),
+        mode_changed: |_, _, _, _| ServiceOutcome::Return(0),
         device_released: |_, _| {},
         completed: |_, _| None,
     };
@@ -81,6 +81,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         provider,
         pending: Vec::new(),
         private_releases: Vec::new(),
+        private_releases64: Vec::new(),
         transfers: Vec::new(),
         dcs: Vec::new(),
         sender: None,
@@ -142,6 +143,10 @@ fn child_frontend_inherits_host_policy_without_parent_guest_objects() {
     );
 }
 pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
+    env.with_service_env(setup_service)
+}
+
+fn setup_service(env: &mut ServiceEnv<'_>) -> (u32, Id, u32, Id) {
     let (_, factory) = object(
         env,
         "IDirect3D9",
@@ -150,7 +155,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
     )
     .unwrap();
     com(env)
-        .add_ref_identity(&mut env.sys.objects, factory)
+        .add_ref_identity(&mut env.services.objects, factory)
         .unwrap();
     let hot = Rc::new(RefCell::new(HotDevice::new(fixed::CachedFixed::new(
         Dialect::D3D9,
@@ -189,7 +194,9 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
         })),
     )
     .unwrap();
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
+    if let Some(Payload::Device(d)) =
+        com(env).get_identity_mut(&mut env.services.objects, device_id)
+    {
         d.pointer = device;
         d.hot.borrow_mut().pointer = device;
         d.refresh_all();
@@ -229,9 +236,12 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
         },
     )
     .unwrap();
-    assert!(com(env).retain_internal(&mut env.sys.objects, id));
+    assert!(com(env).retain_internal(&mut env.services.objects, id));
     assert_eq!(release(env, resource), 0);
-    assert_eq!(com(env).references(&env.sys.objects, device_id), Some(1));
+    assert_eq!(
+        com(env).references(&env.services.objects, device_id),
+        Some(1)
+    );
     (device, device_id, resource, id)
 }
 // spec: GFX-D3D9-1
@@ -263,14 +273,22 @@ fn native_sdk_versions_create_real_factories_with_one_initial_reference() {
         let pointer = create(&mut env, version).addr();
         assert_eq!(pointer != 0, supported, "SDK {version:#x}");
         if supported {
+            assert!(env.with_service_env(|e| {
+                com(e)
+                    .get::<Payload>(&e.services.objects, pointer.into())
+                    .is_some()
+            }));
             assert!(matches!(
-                com(&env).get::<Payload>(&env.sys.objects, pointer),
+                env.ext
+                    .get::<State>()
+                    .com
+                    .get::<Payload>(&env.sys.objects, pointer.into()),
                 Some(Payload::Factory(_))
             ));
             assert_eq!(env.sys.objects.object_count(), count + 1);
-            assert_eq!(add_ref(&mut env, pointer), Some(2));
-            assert_eq!(release(&mut env, pointer), 1);
-            assert_eq!(release(&mut env, pointer), 0);
+            assert_eq!(env.with_service_env(|e| add_ref(e, pointer)), Some(2));
+            assert_eq!(env.with_service_env(|e| release(e, pointer)), 1);
+            assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
         }
         assert_eq!(env.sys.objects.object_count(), count);
     }
@@ -327,7 +345,7 @@ fn d3d9ex_factory_and_device_share_base_interfaces_and_keep_bound_depth_levels_a
                 Outcome::Return(0)
             ));
             assert_eq!(e.cpu.read_u32(output).unwrap(), pointer);
-            release(&mut e, pointer);
+            e.with_service_env(|e| release(e, pointer));
         }
     }
     f.okay(
@@ -338,17 +356,17 @@ fn d3d9ex_factory_and_device_share_base_interfaces_and_keep_bound_depth_levels_a
     f.okay("IDirect3DTexture9::GetSurfaceLevel", &[texture, 0, output]);
     let level = f.m.cpu.read_u32(output).unwrap();
     f.okay("IDirect3DDevice9::SetDepthStencilSurface", &[device, level]);
-    assert_eq!(release(&mut env(&mut f.m), level), 1);
-    assert_eq!(release(&mut env(&mut f.m), texture), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, level)), 1);
+    assert_eq!(f.m.with_service_env(|e| release(e, texture)), 0);
     f.okay(
         "IDirect3DDevice9::GetDepthStencilSurface",
         &[device, output],
     );
     assert_eq!(f.m.cpu.read_u32(output).unwrap(), level);
-    assert_eq!(release(&mut env(&mut f.m), level), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, level)), 0);
     f.okay("IDirect3DDevice9::SetDepthStencilSurface", &[device, 0]);
-    assert_eq!(release(&mut env(&mut f.m), device), 0);
-    assert_eq!(release(&mut env(&mut f.m), factory), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, device)), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, factory)), 0);
 }
 
 #[test]
@@ -362,32 +380,33 @@ fn query_of_bound_zero_reference_resource_retains_parent_once_and_failed_query_r
         thunk: 0,
     };
     let (device, device_id, resource, id) = setup(&mut env);
-    let guid = GuestPtr::<Iid>::new(alloc(&mut env, 16).unwrap());
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let guid = GuestPtr::<Iid>::new(env.with_service_env(|e| alloc(e, 16)).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     guid.write(env.cpu, adv_abi::com::IUNKNOWN).unwrap();
     assert!(matches!(
         query(&mut env, GuestPtr::new(resource), guid, output),
         Outcome::Return(0)
     ));
     assert_eq!(output.read(env.cpu).unwrap(), resource);
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(2));
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
-    assert_eq!(release(&mut env, resource), 0);
+    let c = env.ext.get::<State>().com;
+    assert_eq!(c.references(&env.sys.objects, device_id), Some(2));
+    assert_eq!(c.references(&env.sys.objects, id), Some(1));
+    assert_eq!(env.with_service_env(|e| release(e, resource)), 0);
     guid.write(env.cpu, [0xf1; 16]).unwrap();
     assert!(matches!(
         query(&mut env, GuestPtr::new(resource), guid, output),
         Outcome::Return(NO_INTERFACE)
     ));
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(1));
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
-    let dead = com(&env)
+    assert_eq!(c.references(&env.sys.objects, device_id), Some(1));
+    assert_eq!(c.references(&env.sys.objects, id), Some(0));
+    let dead = c
         .release_internal(&mut env.sys.objects, id)
         .unwrap()
         .unwrap();
-    destroy(&mut env, dead);
-    assert_eq!(release(&mut env, device), 0);
+    env.with_service_env(|e| destroy(e, dead));
+    assert_eq!(env.with_service_env(|e| release(e, device)), 0);
     assert_eq!(
-        env.sys.objects.alias_count(com(&env).namespace()),
+        env.sys.objects.alias_count(c.namespace()),
         1,
         "only original factory owner remains"
     );
@@ -403,22 +422,20 @@ fn parent_reference_limit_refuses_resource_resurrection_without_mutating_counts(
         thunk: 0,
     };
     let (_device, device_id, resource, id) = setup(&mut env);
-    assert_eq!(
-        com(&env).add_ref_identity(&mut env.sys.objects, device_id),
-        Some(2)
-    );
-    let guid = GuestPtr::<Iid>::new(alloc(&mut env, 16).unwrap());
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let c = env.ext.get::<State>().com;
+    assert_eq!(c.add_ref_identity(&mut env.sys.objects, device_id), Some(2));
+    let guid = GuestPtr::<Iid>::new(env.with_service_env(|e| alloc(e, 16)).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     guid.write(env.cpu, adv_abi::com::IUNKNOWN).unwrap();
     assert!(matches!(
         query(&mut env, GuestPtr::new(resource), guid, output),
         Outcome::Return(OUT_OF_MEMORY)
     ));
     assert_eq!(output.read(env.cpu).unwrap(), 0);
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(2));
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
-    assert!(add_ref(&mut env, resource).is_none());
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
+    assert_eq!(c.references(&env.sys.objects, device_id), Some(2));
+    assert_eq!(c.references(&env.sys.objects, id), Some(0));
+    assert!(env.with_service_env(|e| add_ref(e, resource)).is_none());
+    assert_eq!(c.references(&env.sys.objects, id), Some(0));
 }
 
 // spec: GFX-PACE-1, GFX-REC-2, PROC-MACH-8
@@ -458,8 +475,8 @@ fn repeated_present_waits_only_with_a_display_and_yields_to_input() {
         },
     };
     assert!(matches!(
-        completed(&mut env, repeated(end)),
-        Outcome::Return(0)
+        env.with_service_env(|e| completed(e, repeated(end))),
+        ServiceOutcome::Return(0)
     ));
     let display = Arc::new(Display(AtomicBool::new(false)));
     env.sys.set_frame_pacer(Some(display.clone()), None);
@@ -470,24 +487,24 @@ fn repeated_present_waits_only_with_a_display_and_yields_to_input() {
         .unwrap()
         .store(1);
     assert!(matches!(
-        completed(&mut env, repeated(end)),
-        Outcome::Return(0)
+        env.with_service_env(|e| completed(e, repeated(end))),
+        ServiceOutcome::Return(0)
     ));
     assert_eq!(env.sys.observe_audio_service(env.context), Some(now));
     env.sys.clock.advance_to(now + 50_000);
     assert!(matches!(
-        completed(&mut env, repeated(end + 50_000)),
-        Outcome::Return(0)
+        env.with_service_env(|e| completed(e, repeated(end + 50_000))),
+        ServiceOutcome::Return(0)
     ));
     env.sys.clock.advance_to(now + 200_000);
     let end = end + 200_000;
-    let Outcome::Block {
+    let ServiceOutcome::Block {
         wait: Wait::Object {
             handle,
             deadline: Some(at),
         },
         ..
-    } = completed(&mut env, repeated(end))
+    } = env.with_service_env(|e| completed(e, repeated(end)))
     else {
         panic!("repeat did not park")
     };
@@ -496,21 +513,23 @@ fn repeated_present_waits_only_with_a_display_and_yields_to_input() {
     interrupt_repeat(env.sys, env.ext);
     assert!(env.sys.try_acquire(handle));
     assert!(matches!(
-        completed(&mut env, repeated(end)),
-        Outcome::Return(0)
+        env.with_service_env(|e| completed(e, repeated(end))),
+        ServiceOutcome::Return(0)
     ));
     assert!(
-        matches!(completed(&mut env, Completion::Presented(2, Some(end))),
-        Outcome::Block { wait: Wait::Until(at), .. } if at == end)
+        matches!(env.with_service_env(|e| completed(e, Completion::Presented(2, Some(end)))),
+        ServiceOutcome::Block { wait: Wait::Until(at), .. } if at == end)
     );
     display.0.store(true, Ordering::Relaxed);
     assert!(matches!(
-        completed(&mut env, repeated(end)),
-        Outcome::Return(0)
+        env.with_service_env(|e| completed(e, repeated(end))),
+        ServiceOutcome::Return(0)
     ));
     display.0.store(false, Ordering::Relaxed);
-    assert!(matches!(completed(&mut env, repeated(end)),
-        Outcome::Block { wait: Wait::Object { handle: h, .. }, .. } if h == handle));
+    assert!(
+        matches!(env.with_service_env(|e| completed(e, repeated(end))),
+        ServiceOutcome::Block { wait: Wait::Object { handle: h, .. }, .. } if h == handle)
+    );
     assert!(!env.sys.try_acquire(handle));
 }
 
@@ -535,9 +554,11 @@ fn base_present_completion_returns_success_without_changing_wait_policy() {
     provider.completed = |env, serial| {
         let policy = env.ext.get_mut::<Policy>();
         policy.serial = serial;
-        policy
-            .fence
-            .then(|| Outcome::block_then_return(Wait::Until(env.sys.clock.now_us() + 2_000), 0))
+        policy.fence.then(|| {
+            ServiceOutcome::block(Wait::Until(env.services.clock.now_us() + 2_000), |_, _| {
+                ServiceOutcome::Return(0)
+            })
+        })
     };
     let mut env = Env {
         context: m.sys.current,
@@ -549,24 +570,24 @@ fn base_present_completion_returns_success_without_changing_wait_policy() {
     // Native base Present returns D3D_OK even while hidden or minimized. These
     // states already suppress the refresh deadline; they do not imply 9Ex status.
     assert!(matches!(
-        completed(&mut env, Completion::Presented(7, None)),
-        Outcome::Return(0)
+        env.with_service_env(|e| completed(e, Completion::Presented(7, None))),
+        ServiceOutcome::Return(0)
     ));
     assert_eq!(env.ext.get::<Policy>().serial, 7);
     let at = env.sys.clock.now_us() + 1_000;
     assert!(matches!(
-        completed(&mut env, Completion::Presented(8, Some(at))),
-        Outcome::Block { wait: Wait::Until(time), .. } if time == at
+        env.with_service_env(|e| completed(e, Completion::Presented(8, Some(at)))),
+        ServiceOutcome::Block { wait: Wait::Until(time), .. } if time == at
     ));
     env.ext.get_mut::<Policy>().held = true;
     assert!(matches!(
-        completed(&mut env, Completion::Presented(9, Some(at))),
-        Outcome::Return(0)
+        env.with_service_env(|e| completed(e, Completion::Presented(9, Some(at)))),
+        ServiceOutcome::Return(0)
     ));
     env.ext.get_mut::<Policy>().fence = true;
     assert!(matches!(
-        completed(&mut env, Completion::Presented(10, Some(at))),
-        Outcome::Block { wait: Wait::Until(time), .. }
+        env.with_service_env(|e| completed(e, Completion::Presented(10, Some(at)))),
+        ServiceOutcome::Block { wait: Wait::Until(time), .. }
             if time == env.sys.clock.now_us() + 2_000
     ));
     assert_eq!(env.ext.get::<Policy>().serial, 10);
@@ -588,36 +609,37 @@ fn get_direct3d_preserves_factory_identity_after_original_release_and_outlives_d
         thunk: 0,
     };
     let (device, owner, _, back) = setup(&mut env);
-    if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
+    let c = env.ext.get::<State>().com;
+    if let Some(Payload::Device(d)) = c.get_identity_mut(&mut env.sys.objects, owner) {
         d.chain.back_buffer = Some(back);
     }
-    let factory = self::device(&env, device).unwrap().factory;
-    let original = com(&env).canonical(&env.sys.objects, factory).unwrap();
+    let factory = env.with_service_env(|e| self::device(e, device).unwrap().factory);
+    let original = c.canonical(&env.sys.objects, factory).unwrap() as u32;
     assert_eq!(
-        release(&mut env, original),
+        env.with_service_env(|e| release(e, original)),
         1,
         "device retains the actual creator"
     );
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(get_direct3d(&mut env, GuestPtr::new(device), output), 0);
     assert_eq!(output.read(env.cpu).unwrap(), original);
-    assert_eq!(com(&env).references(&env.sys.objects, factory), Some(2));
-    let iid = GuestPtr::<Iid>::new(alloc(&mut env, 16).unwrap());
+    assert_eq!(c.references(&env.sys.objects, factory), Some(2));
+    let iid = GuestPtr::<Iid>::new(env.with_service_env(|e| alloc(e, 16)).unwrap());
     iid.write(env.cpu, adv_abi::com::IUNKNOWN).unwrap();
     assert!(matches!(
         query(&mut env, GuestPtr::new(original), iid, output),
         Outcome::Return(0)
     ));
     assert_eq!(output.read(env.cpu).unwrap(), original);
-    assert_eq!(release(&mut env, original), 2);
-    assert_eq!(release(&mut env, device), 0);
-    assert!(com(&env).get_identity(&env.sys.objects, owner).is_none());
-    assert!(com(&env).get_identity(&env.sys.objects, back).is_none());
-    assert_eq!(com(&env).references(&env.sys.objects, factory), Some(1));
+    assert_eq!(env.with_service_env(|e| release(e, original)), 2);
+    assert_eq!(env.with_service_env(|e| release(e, device)), 0);
+    assert!(c.get_identity(&env.sys.objects, owner).is_none());
+    assert!(c.get_identity(&env.sys.objects, back).is_none());
+    assert_eq!(c.references(&env.sys.objects, factory), Some(1));
     assert_eq!(adapter_count(&mut env, GuestPtr::new(original)), 1);
-    assert_eq!(release(&mut env, original), 0);
-    assert!(com(&env).canonical(&env.sys.objects, factory).is_none());
-    assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), 0);
+    assert_eq!(env.with_service_env(|e| release(e, original)), 0);
+    assert!(c.canonical(&env.sys.objects, factory).is_none());
+    assert_eq!(env.sys.objects.alias_count(c.namespace()), 0);
 }
 
 #[test]
@@ -631,8 +653,9 @@ fn get_direct3d_output_fault_and_reference_limit_do_not_retain_or_partially_publ
         thunk: 0,
     };
     let (device, owner, resource, _) = setup(&mut env);
-    let factory = self::device(&env, device).unwrap().factory;
-    let original = com(&env).canonical(&env.sys.objects, factory).unwrap();
+    let c = env.ext.get::<State>().com;
+    let factory = env.with_service_env(|e| self::device(e, device).unwrap().factory);
+    let original = c.canonical(&env.sys.objects, factory).unwrap() as u32;
     let objects = env.sys.objects.object_count();
     let refs = env.sys.objects.strong_count(factory);
     let page = env.sys.vm.alloc(env.cpu, 8192, Prot::RW).unwrap();
@@ -659,37 +682,40 @@ fn get_direct3d_output_fault_and_reference_limit_do_not_retain_or_partially_publ
         INVALID
     );
     assert_eq!(env.sys.objects.strong_count(factory), refs);
-    assert_eq!(release(&mut env, original), 1);
+    assert_eq!(env.with_service_env(|e| release(e, original)), 1);
     assert_eq!(get_direct3d(&mut env, GuestPtr::new(device), output), 0);
     assert_eq!(output.read(env.cpu).unwrap(), original);
-    assert_eq!(com(&env).references(&env.sys.objects, owner), Some(1));
+    assert_eq!(c.references(&env.sys.objects, owner), Some(1));
 }
 
 /// Backend pixel assertions bypass guest readback APIs, so explicitly commit
 /// recorded commands before asking Gpu for those pixels.
 pub(in crate::d3d9) fn flush_recordings(env: &mut Env<'_>) {
-    let ids: Vec<_> = env
-        .sys
-        .objects
-        .hosts_in::<adv_abi::com::ComObject<Payload>>(com(env).namespace())
-        .filter_map(|(id, _)| {
-            matches!(
-                com(env).get_identity(&env.sys.objects, id),
-                Some(Payload::Device(_))
-            )
-            .then_some(id)
-        })
-        .collect();
-    for owner in ids {
-        let _ = dirty::flush_all(env, owner, |_| Outcome::Return(0));
-        let token = 1;
-        recording::flush(env, owner, token, recording::Reason::Readback).unwrap();
-        recording::unlock(env, owner, token);
-    }
+    env.with_service_env(|env| {
+        let ids: Vec<_> = env
+            .services
+            .objects
+            .hosts_in::<adv_abi::com::ComObject<Payload>>(com(env).namespace())
+            .filter_map(|(id, _)| {
+                matches!(
+                    com(env).get_identity(&env.services.objects, id),
+                    Some(Payload::Device(_))
+                )
+                .then_some(id)
+            })
+            .collect();
+        for owner in ids {
+            let _ = dirty::flush_all(env, owner, |_| ServiceOutcome::Return(0));
+            let token = 1;
+            recording::flush(env, owner, token, recording::Reason::Readback).unwrap();
+            recording::unlock(env, owner, token);
+        }
+    });
 }
 /// Exercise the real Busy continuation through a recording capacity boundary.
 pub(in crate::d3d9) fn force_recording_limit(env: &mut Env<'_>, pointer: u32) {
-    let Some(Payload::Device(d)) = com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)
+    let c = env.ext.get::<State>().com;
+    let Some(Payload::Device(d)) = c.get_mut::<Payload>(&mut env.sys.objects, pointer.into())
     else {
         panic!()
     };
@@ -708,41 +734,46 @@ fn shared_guest_counts_preserve_real_resource_parent_and_internal_lifetimes() {
         thunk: 0,
     };
     let (device, device_id, resource, id) = setup(&mut env);
+    let c = env.ext.get::<State>().com;
     let count = env.cpu.read_u32(resource + 4).unwrap();
     assert_ne!(count, 0);
     assert_eq!(env.cpu.read_u32(count).unwrap(), 0);
-    assert_eq!(add_ref(&mut env, resource), Some(1));
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(2));
+    assert_eq!(env.with_service_env(|e| add_ref(e, resource)), Some(1));
+    assert_eq!(c.references(&env.sys.objects, device_id), Some(2));
     // A guest AddRef changes the shared word without adding an Objects owner.
     env.cpu.write_u32(count, 2).unwrap();
-    assert_eq!(release(&mut env, resource), 1);
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(2));
-    assert_eq!(release(&mut env, resource), 0);
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(1));
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
-    let dead = com(&env)
+    assert_eq!(env.with_service_env(|e| release(e, resource)), 1);
+    assert_eq!(c.references(&env.sys.objects, device_id), Some(2));
+    assert_eq!(env.with_service_env(|e| release(e, resource)), 0);
+    assert_eq!(c.references(&env.sys.objects, device_id), Some(1));
+    assert_eq!(c.references(&env.sys.objects, id), Some(0));
+    let dead = c
         .release_internal(&mut env.sys.objects, id)
         .unwrap()
         .unwrap();
-    destroy(&mut env, dead);
+    env.with_service_env(|e| destroy(e, dead));
     assert!(
-        com(&env)
-            .get::<Payload>(&env.sys.objects, resource)
+        c.get::<Payload>(&env.sys.objects, resource.into())
             .is_none()
     );
-    assert_eq!(release(&mut env, device), 0);
-    assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), 1);
+    assert_eq!(env.with_service_env(|e| release(e, device)), 0);
+    assert_eq!(env.sys.objects.alias_count(c.namespace()), 1);
 }
 
-pub(super) fn test_allocator() -> crate::interop::GuestAllocator {
-    crate::interop::GuestAllocator {
+pub(super) fn test_allocator() -> crate::interop::ServiceAllocator {
+    crate::interop::ServiceAllocator {
         allocate: |env, length| {
+            let (vm, cpu) = env.vm.as_win32_mut()?;
             let heaps = env.ext.get_mut::<Heaps>();
-            heaps.alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, length, true)
+            heaps
+                .alloc(cpu, vm, heaps.process_heap, length, true)
+                .map(u64::from)
         },
         free: |env, pointer| {
-            let heaps = env.ext.get_mut::<Heaps>();
-            heaps.free(env.cpu, &mut env.sys.vm, heaps.process_heap, pointer);
+            if let Some((vm, cpu)) = env.vm.as_win32_mut() {
+                let heaps = env.ext.get_mut::<Heaps>();
+                heaps.free(cpu, vm, heaps.process_heap, pointer as u32);
+            }
         },
     }
 }
@@ -777,9 +808,10 @@ mod package_a {
         }
     }
     fn packet<T: bytemuck::Pod>(m: &mut Machine<JitCpu>, value: T) -> u32 {
-        let mut e = env(m);
-        let pointer = alloc(&mut e, std::mem::size_of::<T>() as u32).unwrap();
-        GuestPtr::new(pointer).write(e.cpu, value).unwrap();
+        let pointer = m
+            .with_service_env(|e| alloc(e, std::mem::size_of::<T>() as u32))
+            .unwrap();
+        GuestPtr::new(pointer).write(&mut m.cpu, value).unwrap();
         pointer
     }
     fn call(m: &mut Machine<JitCpu>, registry: &Registry, name: &str, args: &[u32]) -> Outcome {
@@ -1062,7 +1094,7 @@ mod package_a {
             0
         );
         assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 2);
-        assert!(resources::resource(&env(&mut m), resource).is_none());
+        assert!(m.with_service_env(|e| resources::resource(e, resource).is_none()));
         assert!(m.ext.get::<State>().private_releases.is_empty());
     }
 
@@ -1112,7 +1144,7 @@ mod package_a {
             0
         );
         assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 2);
-        assert!(buffers::buffer(&env(&mut m), buffer).is_some());
+        assert!(m.with_service_env(|e| buffers::buffer(e, buffer).is_some()));
         assert_eq!(
             result(
                 &mut m,
@@ -1123,7 +1155,7 @@ mod package_a {
             0
         );
         assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 1);
-        assert!(buffers::buffer(&env(&mut m), buffer).is_none());
+        assert!(m.with_service_env(|e| buffers::buffer(e, buffer).is_none()));
         assert!(m.ext.get::<State>().private_releases.is_empty());
     }
 
@@ -1203,8 +1235,11 @@ mod package_a {
                 ),
                 0
             );
-            let id = com(&env(&mut m))
-                .identity::<Payload>(&m.sys.objects, device)
+            let id = m
+                .ext
+                .get::<State>()
+                .com
+                .identity::<Payload>(&m.sys.objects, device.into())
                 .unwrap();
             let before = m
                 .ext
@@ -1226,7 +1261,7 @@ mod package_a {
                 m.ext.get::<State>().com.references(&m.sys.objects, id),
                 Some(before + 1)
             );
-            release(&mut env(&mut m), device);
+            m.with_service_env(|e| release(e, device));
         }
     }
 
@@ -1235,7 +1270,7 @@ mod package_a {
     fn package_a_device_parent_raster_and_software_registration() {
         let (mut m, registry, device) = fixture();
         let output = packet(&mut m, [9u32; 2]);
-        let factory = super::super::device(&env(&mut m), device).unwrap().factory;
+        let factory = m.with_service_env(|e| super::super::device(e, device).unwrap().factory);
         let before = m
             .ext
             .get::<State>()
@@ -1558,10 +1593,10 @@ mod package_a {
             0
         );
         assert_eq!(
-            super::super::device(&env(&mut m), device)
+            m.with_service_env(|e| super::super::device(e, device)
                 .unwrap()
                 .misc
-                .cursor_position,
+                .cursor_position),
             (-8, 17)
         );
     }

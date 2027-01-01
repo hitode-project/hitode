@@ -133,7 +133,7 @@ pub(super) fn enum_modes(
     let Some(object) = draw
         .com
         .as_ref()
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
         .filter(|o| matches!(o.kind, Kind::Device))
     else {
         return Outcome::Return(INVALID_OBJECT);
@@ -200,6 +200,38 @@ pub(super) fn enum_modes(
 
 pub(in crate::ddraw) type DisplayMode = (u32, u32, PixelFormat);
 
+pub(in crate::ddraw) fn catalog_wide(
+    current: (u32, u32),
+    legacy: bool,
+    indexed: bool,
+    flags: u32,
+    filter: Option<&[u8]>,
+    has_display: bool,
+) -> Vec<Vec<u8>> {
+    let mut modes = catalog(current, legacy, indexed);
+    if let Some(raw) = filter {
+        // Map 64-bit filter descriptor into narrow offsets for matching.
+        let mut f = [0u8; 124];
+        f[..36].copy_from_slice(&raw[..36]);
+        f[72..104].copy_from_slice(&raw[80..112]);
+        modes.retain(|mode| matches(&f, mode));
+    }
+    let wide_len = if legacy { 120usize } else { 136usize };
+    modes
+        .into_iter()
+        .map(|mut mode| {
+            if flags & 1 == 0 || (legacy && !has_display) {
+                mode[24..28].fill(0);
+            }
+            let mut out = vec![0u8; wide_len];
+            out[..36].copy_from_slice(&mode[..36]);
+            out[..4].copy_from_slice(&(wide_len as u32).to_le_bytes());
+            out[80..112].copy_from_slice(&mode[72..104]);
+            out
+        })
+        .collect()
+}
+
 pub(in crate::ddraw) struct DisplayModes {
     pub desktop: DisplayMode,
     pub requested: DisplayMode,
@@ -252,7 +284,7 @@ impl DirectDraw {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::ddraw) mod tests;
 
 /// DXGI and DirectDraw share the exclusive-mode owner. COM headers and
 /// DirectDraw's monotonic device IDs use disjoint ranges.

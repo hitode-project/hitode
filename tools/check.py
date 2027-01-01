@@ -34,6 +34,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -188,6 +189,26 @@ def fix() -> bool:
     return ok
 
 
+def check_modules(everything: bool) -> bool:
+    checker = "tools/layering/check_modules.py"
+    name = "a64 module dependencies"
+    if everything:
+        return run(name, [sys.executable, checker])
+    args = ["--base", "HEAD"]
+    if not any(path.startswith("crates/adv-cpu-a64/src/") or path == checker
+               for path in staged_names()):
+        return run(name, [sys.executable, checker, *args])
+    # A partially staged rule change must be judged with the same index as
+    # its source files. The checker locates the repository two directories up.
+    args.append("--staged")
+    if not git("diff", "--name-only", "--", checker):
+        return run(name, [sys.executable, checker, *args])
+    with tempfile.TemporaryDirectory(dir=ROOT / "tools") as folder:
+        staged = Path(folder) / "check_modules.py"
+        staged.write_bytes(git("show", f":{checker}"))
+        return run(name, [sys.executable, str(staged), *args])
+
+
 def check(everything: bool, ci: bool = False, changes: list[str] | None = None) -> bool:
     ok = True
     if not everything:
@@ -206,7 +227,7 @@ def check(everything: bool, ci: bool = False, changes: list[str] | None = None) 
         ok &= run("whitespace and conflict markers", ["git", "diff", "--cached", "--check"])
     ok &= run("privacy", [sys.executable, "tools/privacy/scan.py"])
     ok &= run("layering", [sys.executable, "tools/layering/check_layers.py"])
-    ok &= run("a64 module dependencies", [sys.executable, "tools/layering/check_modules.py"])
+    ok &= check_modules(everything)
     ok &= run("vfs namespace", [sys.executable, "tools/vfs/check_namespace.py"])
     ok &= run("android tls roots", [sys.executable, "tools/android/check_tls.py"])
     ok &= run("specs", [sys.executable, "tools/spec/check_spec.py"])

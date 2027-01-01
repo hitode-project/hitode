@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  gameAccess, firstShareReceiver, pairedComputers, VisibleChecks, assessment,
+  gameAccess, firstShareReceiver, pairedComputers, VisibleChecks, advisory, assessment,
   readinessIssue, shareErrorKey, sharedActions, type SharedGame,
 } from "./sharing.ts";
 
@@ -27,7 +27,6 @@ test("permission and preflight restrict actions separately", () => {
   for (const entry of [
     { ...item, access: "browse" } as const,
     { ...item, available: false },
-    { ...item, readiness: { ...item.readiness, machine: "x64" } },
     { ...item, readiness: { ...item.readiness, machine: "other" } },
     { ...item, readiness: { ...item.readiness, codepage: 1252 } },
   ]) {
@@ -35,6 +34,10 @@ test("permission and preflight restrict actions separately", () => {
     assert.equal(sharedActions(entry).download, false);
     assert.equal(sharedActions(entry, copy).ready, false);
   }
+  assert.equal(sharedActions({ ...item, readiness: { ...item.readiness, machine: "x64" } }).download, true);
+  assert.equal(advisory(item.readiness), "");
+  assert.equal(advisory({ ...item.readiness, machine: "x64" }), "64 位程序（实验性）");
+  assert.equal(advisory({ ...item.readiness, machine: "other", disc: true }), "");
   assert.notEqual(assessment(item.readiness), assessment({ ...item.readiness, opengl: true }));
   assert.equal(sharedActions({ ...item, readiness: { ...item.readiness, opengl: true } }).download, true);
 });
@@ -112,7 +115,7 @@ test("send to a paired device targets only the first non-Windows peer", () => {
 // spec: HOST-NET-14 HOST-NET-15
 test("readinessIssue and shareErrorKey report concrete local sharing reasons", () => {
   assert.equal(readinessIssue({ machine: "x86", codepage: 932, opengl: false, disc: false, registry: false }), "");
-  assert.equal(readinessIssue({ machine: "x64", codepage: 932, opengl: false, disc: false, registry: false }), "64 位程序，仅限 Windows");
+  assert.equal(readinessIssue({ machine: "x64", codepage: 932, opengl: false, disc: false, registry: false }), "");
   assert.equal(readinessIssue({ machine: "other", codepage: 932, opengl: false, disc: false, registry: false }), "主程序无法跨端运行");
   assert.equal(readinessIssue({ machine: "x86", codepage: 1252, opengl: false, disc: false, registry: false }), "暂不支持此文字编码");
   assert.equal(readinessIssue(null, "network_hardlink"), "硬链接文件暂不支持共享");

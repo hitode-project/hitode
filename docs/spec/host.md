@@ -17,6 +17,8 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 **Rule**: A press MUST go to the webview when it falls inside a region or the overlay is modal. Every other press MUST go to the game. Region edges MUST be half-open.
 **Verification**: Test
 
+On macOS the cursor follows the same regions. The host MUST restore the arrow as soon as the mouse is back over the game, and MUST NOT unhide a cursor the guest hid. WebKit ignores moves and skips cursor changes where `hitTest:` names another view, so the page cannot do it.
+
 ### HOST-OVL-3 Press capture
 
 **Rule**: A press MUST keep its target until its release, even if a modal opens under it. A repeated press without a release MUST be routed again. A release without a known press MUST be routed by the regions.
@@ -237,13 +239,17 @@ De-dithering expands source damage by two pixels before model and output damage 
 
 ### HOST-SES-12 Player execution lifetime
 
-**Rule**: The player MUST run at most one Wine session on its persistent execution owner and block without polling while idle. Off the UI thread before startup, it MUST prepare all Wine names, startup files and identity tables without falling back to the built-in stack. Preparation MUST validate every compressed stream completely before publishing the installation's ready marker.
+**Rule**: The player MUST run at most one Wine session on its persistent execution owner and block without polling while idle. Off the UI thread before startup, it MUST prepare all Wine names, startup files and identity tables without falling back to the built-in stack. Preparation MUST validate every compressed stream before publishing the installation's ready marker.
 **Verification**: Test
+
+Streams of the bundled Wine are decoded completely. Those of a downloaded Win64 half are checked against the digests that its archive lists.
 
 ### HOST-SES-15 Deferred Wine files
 
-**Rule**: Deferred Wine files MUST retain length and identity across prefix aliases and return to sparse storage after failed publication. The player MUST verify block and file contents before granting read access and prepare files before opens permitting data, permission or ownership changes. Cache reclamation MUST spare the startup set and MUST NOT run while the installation is in use.
+**Rule**: Deferred Wine files MUST retain length and identity across prefix aliases and return to sparse storage after failed publication. The player MUST verify block and file contents before granting read access and prepare files before opens permitting data, permission or ownership changes. Cache reclamation MUST spare the startup set and MUST NOT run while a session uses the installation.
 **Verification**: Test
+
+This covers the bundled Wine and the downloaded Win64 half (HOST-LIB-17), each with a size limit of its own. Reclamation also spares verified files that the guest marked read-only, and preparation replaces damaged ones. Both limits are higher while the Win64 half is installed.
 
 ### HOST-SES-16 Wine module history
 
@@ -303,7 +309,6 @@ The folders sit in `screenshots/<game id>` of the app data directory, or `Docume
 ## Desktop game library
 
 ### HOST-SES-8 Presentation rate
-
 **Rule**: Displays faster than 60 Hz MUST cap average presentation at 60 Hz, using fixed whole-multiple vsync steps within 1% and nearest-vsync rational snapping otherwise. Software frames rely on DEV-FRAME-8 boundaries for this cap. Slower displays MUST cap presentation at their own rate.
 **Applies to**: macOS, Android
 **Verification**: Test
@@ -311,14 +316,12 @@ The folders sit in `screenshots/<game id>` of the app data directory, or `Docume
 On integer multiples of 60 Hz, presentation counts strictly every whole-multiple vsync to stay at 60 Hz. On non-integer rates above 60 Hz, snapping the rational 60 Hz cadence to the nearest host vsync aligns with GFX-PACE-1 without repaying missed frames. When the host display period is unknown, presentation enforces at least 90% of 1/60 s between counted refreshes to avoid 120 Hz boundary jitter.
 
 ### HOST-SES-10 Submit before refresh
-
 **Rule**: Published frames MUST schedule upload, scaling and presentation outside guest execution as soon as the presentation cap permits. Display links MUST publish refresh timing without gating submission or running without pending content. Hosts without display links MUST retain deadline timers.
 
 The executor MUST keep at most two unlatched transactions and one newest held frame. Replacing a held frame MUST merge its damage and retire its software, swap and video resources after their reads. Latch notifications MUST submit the held frame without a timer.
 **Verification**: Test
 
 ### HOST-SES-11 Requested display rate
-
 **Rule**: Apple display links and the Android base layer MUST request 60 Hz once, when created. The request MUST NOT follow publication cadence.
 **Verification**: Review — the request is a platform call with no observable result off device.
 
@@ -327,7 +330,6 @@ The request is the presentation cap of HOST-SES-8, not an estimate of the guest'
 Android MUST issue that one-time 60 Hz request through runtime-resolved `ASurfaceTransaction_setFrameRate` on the SurfaceControl base layer using `ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE`.
 
 ### HOST-LIB-1 Storage and removal
-
 **Rule**: The version 1 library MUST use camelCase fields in `<app_data_dir>/library.json`, atomically replaced through `library.json.tmp`, and retain local-date `daily` totals permanently. Corrupt files MUST be renamed to `library.json.bad-<unix ms>` and logged, then startup MUST use an empty library. Removal MUST leave game files and saves intact, and old libraries lacking `daily` MUST backfill sessions once.
 **Applies to**: Launcher, desktop and Android
 **Verification**: Test
@@ -337,29 +339,25 @@ Removing a game with play history or saves archives it under `records`, keeping 
 An empty folder means unlinked. Linking MUST validate the executable and preserve the game ID and history. Batch linking MUST apply the confirmed selection atomically.
 
 ### HOST-LIB-10 Library order
-
 **Rule**: The order of `games` in `library.json` MUST be the launcher's custom order. `library_reorder` MUST accept only a list naming every game exactly once and MUST otherwise leave the order unchanged. Games added later MUST be appended.
 **Applies to**: Launcher, desktop and Android
 **Verification**: Test
 
 ### HOST-LIB-11 Registry file discovery
-
 **Rule**: Folder inspection MUST list top-level `.bat`, `.cmd` and `.reg` files case-insensitively. Ordering MUST place registry-named scripts before registry `.reg` files and other entries.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-LIB-2 Executable candidates
-
-**Rule**: Top-level `.exe` candidates, all listed in scan results, MUST use case-insensitive extensions, decreasing size, automatic code pages and Machine mappings `0x14c=x86`, `0x8664=x64`, otherwise `other`. Suggestion MUST select the largest supported program excluding stems starting with `setup`, `install`, `unins` or `config`, NSIS or mostly-appended-payload packages and console programs, or null. Candidate and scan `inLibrary` MUST match canonical folder and case-insensitive exe, while inspection-level `inLibrary` MUST match any entry in the folder.
+**Rule**: Top-level `.exe` candidates, all listed in scan results, MUST use case-insensitive extensions, decreasing size, automatic code pages and Machine mappings `0x14c=x86`, `0x8664=x64`, otherwise `other`. Suggestion MUST return the largest supported program or null, excluding `setup*`, `install*`, `unins*`, `config*`, `unitycrashhandler*` stems, NSIS and mostly-appended-payload packages, and console programs. Candidate and scan `inLibrary` MUST match canonical folder and case-insensitive exe, while inspection-level `inLibrary` MUST match any entry in the folder.
 **Applies to**: Launcher, desktop and Android
 **Verification**: Test
 
-Windows native imports, scans, linking and launches MUST leave architecture support to the Windows loader. Other hosts MUST suggest only x86 programs and keep x64 unavailable.
+Windows native imports, scans, linking and launches MUST leave architecture support to the Windows loader. Other hosts MUST support x86 and x64 programs, whether or not the components these need are installed (HOST-LIB-17, HOST-LIB-18). They MUST suggest an x64 program only when no x86 one qualifies.
 
 A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
 
 ### HOST-LIB-16 Windows native sessions
-
 **Rule**: Native launches MUST resolve a regular top-level executable in its registered folder. Only one session MAY own game tracking at once. Only an installed x86 main program MAY launch through Locale Emulator.
 **Applies to**: Launcher, Windows
 **Verification**: Test
@@ -369,7 +367,6 @@ Use ordinary Win32 paths for native commands, working directories and shortcut t
 External tool paths stay on this PC. Automatic discovery MUST check only the Explorer context menu registration and validate `LEProc.exe` beside the registered handler. Removing the path MUST suppress discovery until manual selection. Without a shared path, the Windows encoding row offers that selection. Otherwise it shows the standard encoding choices plus non-preset profiles from `LEConfig.xml`. Game settings also expose per-game Locale Emulator overrides: automatic, off, a profile or a custom GUID. Hitode MAY append missing Japanese (932), Simplified Chinese (936) and Traditional Chinese (950) preset profiles to `LEConfig.xml` without modifying existing entries. An x86 main program MUST launch directly without a tool path, when turned off, or in auto mode when its code page matches `GetACP()`. Otherwise it MUST use an explicit valid profile GUID when set. Without one, it uses the matching preset profile, the first matching location or the tool default. Japanese locations map to 932, Simplified Chinese to 936 and Traditional Chinese to 950. An explicit profile, enable or per-program path forces Locale Emulator even on a matching system code page. Preset insertion MUST preserve existing GUIDs and their case, avoid collisions and leave invalid configurations unchanged. Automatic selection MUST recheck a missing executable against the registration unless discovery was dismissed. Explicit encoding and profile choices MUST clear stale per-program tool paths. LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Each of these two tools has an independent automatic start switch, initially off, and a per-game override. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
 
 ### HOST-LIB-15 Windows companion
-
 **Rule**: External sessions MUST match a registered executable by canonical path, and exiting Hitode MUST leave native games running. Closing the manager with background service enabled MUST leave tracking and synchronizing available. Tray sync requests received during play MAY be combined and MUST run when the activity lease becomes available.
 **Applies to**: Launcher, Windows
 **Verification**: Test
@@ -377,33 +374,28 @@ External tool paths stay on this PC. Automatic discovery MUST check only the Exp
 The launcher MUST treat a running native session as active even while the library is visible. The tray MUST show read-only sync status and report manual sync results when notifications are enabled. Recent games MUST offer at most three played, installed games without adult flags, newest first, using shortcut launch checks. The Windows tray menu keeps a fixed **Saves & sync** entry. The tooltip can show both game activity and pending transfers without revealing a game title or file path. Toast text MUST also omit titles and paths. Activation opens the affected game’s Saves page, falling back to Saves & sync if the game is gone.
 
 ### HOST-LIB-3 Launch and play sessions
-
 **Rule**: `start_game` MUST resolve the id's executable, code page and independent `<app_data_dir>/games/<id>` directory. Completion MUST update `lastPlayed` and persist nullable `lastRun` with end time, summary and any error. The library MUST be saved before emitting `game_finished`, whose exit and error payloads MUST include `gameId`.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
 ### HOST-LIB-9 Missing modules
-
-**Rule**: A program that ends with `STATUS_DLL_NOT_FOUND` MUST fail its launch with the first module in its static import closure that is missing. The closure MUST follow modules beside the program, and the launcher MUST word the error for the player. When a known redistributable supplies that module, the launcher MUST offer one-step installation into `system32` without overwriting Wine CRT modules.
+**Rule**: A program that ends with `STATUS_DLL_NOT_FOUND` MUST fail its launch with the first module in its static import closure that is missing. The closure MUST follow modules beside the program, and the launcher MUST word the error for the player. When a known redistributable supplies that module, the launcher MUST offer one-step installation into `syswow64` without overwriting Wine CRT modules.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
-A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with `missing_dll:mscoree.dll` and tell the player to launch the game itself.
+A program whose image has a CLR header MUST fail before it starts with `missing_component:wine-mono` while its session would find no Wine Mono. Any other non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with `missing_dll:mscoree.dll`. Both offer Wine Mono (HOST-LIB-17). After an installation the launcher MUST start the program that failed, which need not be the game's main one.
 
 ### HOST-LIB-4 Stop game
-
 **Rule**: `stop_game` MUST request normal session closure, and force closure only when the game screen's explicit 强制结束 passes `force`. With no running session it MUST return `no game is running`. Completion MUST use the existing finish callback and `game_finished` event without quitting the launcher.
 **Applies to**: Launcher, macOS
 **Verification**: Review — the command runs on the AppKit main thread and requires a native session.
 
 ### HOST-LIB-5 Drive C:
-
-**Rule**: Games MUST write their own folders in place, and every game MUST share one Wine prefix in the app data directory. The launcher MUST open its drive C:, which holds what games write elsewhere, in the system file manager. iOS MUST keep drive C: in the app's Documents, and Android MUST serve it through a documents provider.
+**Rule**: Games MUST write their own folders in place, and every 32-bit game MUST share one Wine prefix in the app data directory. The launcher MUST open the shared drive C:, which holds what games write elsewhere, in the system file manager. iOS MUST keep drive C: in the app's Documents, and Android MUST serve it through a documents provider.
 **Applies to**: Launcher
 **Verification**: Review — the file managers run on a device.
 
 ### HOST-LIB-6 Playtime tracking
-
 **Rule**: With playtime tracking enabled, active play MUST accumulate `playSeconds`, retain 30-day sessions and split `daily` at local midnights across incremental checkpoints and completion. Disabled tracking MUST preserve existing statistics without adding sessions, duration or daily totals. Tracking preferences MUST persist across launcher restarts.
 **Applies to**: Launcher
 **Verification**: Test
@@ -411,25 +403,21 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update one `sessions` entry per run without double-counting. Active play MUST count toward its own local date. Paused and sleeping intervals MUST NOT accrue duration.
 
 ### HOST-LIB-7 Managed game copies
-
 **Rule**: Game storage MUST enumerate complete copies below `<app_data_dir>/imports`. Deleting a copy MUST retain library entries and separate save data. Export MUST retain the source, and relinking MUST validate every affected executable before updating the library.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-LIB-8 Cache clearing
-
-**Rule**: Clearing the launcher cache MUST remove rebuildable graphics caches, obsolete runtimes and crash staging directories without following symbolic links. It MUST NOT modify game files, saves, covers or library records.
+**Rule**: Clearing the launcher cache MUST remove rebuildable graphics caches, obsolete runtimes and crash staging directories without following symbolic links. It MUST NOT modify game files, saves, covers, library records or installed components.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-LIB-13 Cover storage
-
 **Rule**: Cover cleanup MUST preserve originals referenced by games or archived records and MUST NOT follow symbolic links. Smart cleanup MUST retain upscales needed by any owner under its effective filter and resolution threshold. Single-game cleanup MUST keep shared upscales.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-LIB-14 External storage
-
 **Rule**: `library_list` MUST mark games on removable volumes and mounted network shares as external. It MUST also mark managed copies that a server backs. Other folders MUST count as local, and `library.json` MUST NOT hold the mark.
 **Applies to**: Launcher
 **Verification**: Test
@@ -437,67 +425,84 @@ Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update
 A disconnected volume and a network game downloaded in full stay external. Android's built-in shared storage is local. iOS mounts the drives and SMB shares of the Files app below `Library/LiveFiles`. It gives no way to tell third-party file providers from local storage, so their folders count as local.
 
 ### HOST-LIB-12 Wine environment maintenance
-
 **Rule**: Wine environment cleanup MUST measure and remove selected prefix areas without following symbolic links or double-counting temporary directories. Non-temporary resets while the Wine server has started MUST be deferred to the next launch before server startup.
 **Applies to**: Launcher
 **Verification**: Test
 
-### HOST-RUN-1 Presentation controls
+The backup of an upgraded win32 prefix (WINE-SES-3) counts as temporary: it goes only when the player cleans temporary files.
 
+### HOST-LIB-17 Downloadable components
+**Rule**: The launcher MUST NOT bundle Wine Mono. Only local builds with a unified `ADV_WINE_DIST` may bundle the Win64 half of Wine. The launcher MUST install either component on request by download or from a picked file.
+**Applies to**: Launcher, macOS, iOS and Android
+**Verification**: Test
+
+The launcher MUST show progress and offer cancellation for each HTTPS download, use only the component's hosts and verify the pinned SHA-256 of downloaded archives. Unpacking MUST bound sizes and counts, reject links and outside paths, and replace the component only once complete.
+
+| Component | Publisher | Folder in the app data directory |
+| --- | --- | --- |
+| `vc140-mfc` | Microsoft | None: its DLLs go into `syswow64` (HOST-LIB-9) |
+| `wine-mono` | WineHQ | `components/mono` |
+| `wine-x64` | Hitode's GitHub Releases | `components/wine-x64` |
+
+Every component's download MUST show its progress and let the player stop it.
+
+The Win64 component carries the optional LunaHook64 reader and its corresponding source and license. A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version, block digests and startup files that it lists. Its archive stays installed, and the modules that startup does not need stay deferred (HOST-SES-15). Runtime cleanup MUST NOT remove installed components. The player can install, replace or uninstall either whenever no session runs, without a restart.
+
+### HOST-LIB-18 64-bit programs
+**Rule**: 32-bit and 64-bit programs MUST run on the player's one prefix (WINE-SES-1), on both halves of Wine whenever the Win64 half is installed. Without it, a launch that needs it MUST fail with `missing_component:wine-x64`, for which the launcher offers installation and a retry. Installing, replacing or removing it MUST take effect at the next launch in the same process, and MUST keep the prefix.
+**Applies to**: Launcher, macOS, iOS and Android
+**Verification**: Test
+
+When neither source provides Win64, import MUST offer the download first and still allow adding a 64-bit program alone. This includes a game whose 32-bit launcher starts a 64-bit program (PROC-CREATE-6), and a disc's 64-bit setup. The combined Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of both.
+
+Import and launch MUST recognize a bundled Win64 half before the first run and after removal of a separate layer. Neither operation may prompt for a Win64 download while either source is available.
+
+### HOST-RUN-1 Presentation controls
 **Rule**: Host volume MUST scale device output without modifying source samples. Fit, integer, stretch and custom modes MUST use the same physical-pixel rectangle for presentation and pointer mapping. Integer mode and the command-line window MUST show each game pixel as the most whole device pixels that fit, else shrink proportionally.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
 ### HOST-RUN-2 Toggle fast-forward
-
 **Rule**: Toggle mode MUST alternate guest Ctrl presses and releases on physical Ctrl presses, ignoring physical releases. Both Ctrl keys MUST toggle the same guest key. Losing focus or changing modes MUST release latched input.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
 ### HOST-RUN-3 Scripts on the run page
-
 **Rule**: A script started from the run page MUST run there, its console output shown and a line of input sent on Return. The game screen MUST take over only once the guest shows a frame or a dialog. Play time MUST count from then, and a script that never shows anything MUST NOT count.
 **Applies to**: Launcher
 **Verification**: Review — the run page and the game screen need the launcher's views, which no test drives.
 
 ### HOST-VNDB-1 Metadata association
-
 **Rule**: Links to a work MUST preserve game files, identifiers and display names unless the user explicitly edits the display name. Import MUST list candidates, default to no link and link only the work the user chooses. Links MUST resolve only entries of VNDB, Bangumi and NextMoe on their own sites, and only verified VNDB work IDs may supply reports.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-VNDB-2 Lookup consent
-
 **Rule**: The launcher MUST NOT look works up by itself before the user allows it in a one-time guide or in Settings; the guide MAY preselect sources, MUST keep an earlier refusal of VNDB and MUST change no source when dismissed. Character lookup MUST require a separate user action and preserve manually entered names.
 **Applies to**: Launcher
 **Verification**: Review — the launcher frontend has no test that drives the prompt or glossary.
 
 ### HOST-VNDB-3 Work key
-
 **Rule**: The VNDB identifier MUST be the key of a linked work. Without one, the entry the user linked at another source MUST be the key. Saved libraries without other sources MUST load unchanged, and entries of unknown sources MUST be skipped.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-VNDB-4 Matching between sources
-
 **Rule**: The launcher MUST add an entry of another source by itself only on a shared identifier or a confident match. A confident match is the only entry with the exact normalized title and the same year or developer.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-VNDB-5 Consent for other sources
-
 **Rule**: Consent for VNDB MUST NOT extend to Bangumi or NextMoe: each MUST have its own switch and stay off until the user allows it. The place that allows a source MUST say which identifiers, titles and game names it receives. A search the user starts MUST name the source it asks.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-VNDB-6 Later VNDB entries
-
 **Rule**: A game linked at another source MUST take a VNDB entry by itself only when identifiers lead there. Joined entries that name different VNDB entries MUST NOT change the key, nor may one matched by title. Taking the entry MUST keep the display name and the cover.
 **Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-VNDB-7 Account connections and play records
-
 **Rule**: Each source MUST have its own account connection and keep its existing metadata consent. Reading or publishing records MUST use the linked work ID and current account. A manual write MUST check for remote changes and preserve fields outside the confirmed edit.
 **Applies to**: Launcher
 **Verification**: Test
@@ -508,7 +513,6 @@ A disconnected volume and a network game downloaded in full stay external. Andro
 - VNDB notes MUST remain separate from reviews.
 
 ### HOST-VNDB-8 Cross-device playtime
-
 **Rule**: Save sync MUST include cumulative and daily playtime by default for matching work keys. Disabling tracking or playtime sync on the device or excluding a game MUST suspend sharing for affected games. Each device MUST publish only its own counters over paired LAN or end-to-end encrypted cloud storage.
 **Applies to**: Launcher
 **Verification**: Test
@@ -519,7 +523,6 @@ A disconnected volume and a network game downloaded in full stay external. Andro
 - A game without a work key MAY store a sharing preference. It MUST wait for a work key before sharing.
 
 ### HOST-UPDATE-1 Update check
-
 **Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only the following destinations.
 **Applies to**: Launcher
 **Verification**: Test
@@ -530,7 +533,6 @@ A disconnected volume and a network game downloaded in full stay external. Andro
 - hitode-project repository, author and community pages
 
 ### HOST-UPDATE-2 Signed macOS in-app update
-
 **Rule**: In-app updates MUST download only HTTPS GitHub assets matching the verified release tag. An archive MUST pass hybrid Ed25519 + ML-DSA-87 signature, bundle metadata, and codesign checks before replacing the running bundle. Bundle replacement MUST roll back on failure.
 **Applies to**: Launcher, macOS
 **Verification**: Test
@@ -637,11 +639,11 @@ Owners MUST be able to revoke sharing per device or game. Unpairing MUST clear a
 
 ### HOST-NET-14 Cross-device program checks
 
-**Rule**: Windows MUST report architecture, code page and static OpenGL, disc and registry hints without executing files. Only supported x86 programs qualify for translated play. Checks MUST NOT prevent native play.
+**Rule**: Windows MUST report architecture, code page and static OpenGL, disc and registry hints without executing files. Only supported x86 and x64 programs qualify for translated play. Checks MUST NOT prevent native play.
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-Play and download grants, including invitations, MUST check for x86 and code page 932, 936 or 950. Other games remain browsable. Static OpenGL, disc and registry hints are advisory.
+Play and download grants, including invitations, MUST check for x86 or x64 and code page 932, 936 or 950. Other games remain browsable. The launcher MUST mark x64 programs as experimental. A receiver without the Win64 half offers it at launch (HOST-LIB-18). Static OpenGL, disc and registry hints are advisory.
 
 The launcher checks visible rows as the sharing list opens. Until a program qualifies, only browsing or revocation is available. A grant change still checks the current executable.
 

@@ -1,14 +1,17 @@
 //! Propagation removes frame traffic and mode tests; liveness keeps only values
 //! read by execution or recovery. Floating operations remain until validation.
+#[cfg(native)]
+pub(super) mod amd64;
+mod bits;
 pub(in crate::translate::opt) mod fp_range;
 mod head_flags;
 mod reach;
 pub(in crate::translate::opt) mod slp;
 
 use super::{
-    BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord, Location, M,
-    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Reject, Source, Target, Type, Value, VecOp, VecUnary,
-    affine, disjoint_ranges, facts,
+    Arch, BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord,
+    Location, M, MAX_PLAIN_FACTS, Op, Recipe, RecordId, Reject, Source, Target, Type, Value, VecOp,
+    VecUnary, affine, disjoint_ranges, facts, pc32,
 };
 use crate::translate::front::flags::FlagSet;
 use crate::translate::opt::verify::{dominates, dominators};
@@ -28,6 +31,12 @@ pub(super) struct Resident<'a> {
     pub off_frame: Option<u32>,
     /// The entry guard that may keep stores off what loads read each time.
     pub off_reads: Option<u32>,
+    /// Where an ordinary form tells whether the latter would hoist anything.
+    pub hoists_reads: Option<&'a std::cell::Cell<Option<bool>>>,
+    /// Where an ordinary form clears that the former may hold.
+    pub may_wait: Option<&'a std::cell::Cell<bool>>,
+    /// The stores that write frame cells through, ascending.
+    pub frame_stores: &'a [RecordId],
     pub frame_reads: &'a BTreeMap<u32, Vec<(i32, u8)>>,
     pub plain_sites: &'a mut Vec<u32>,
 }
@@ -72,6 +81,14 @@ pub(super) fn run(
         }
     };
     settle(func);
+    // What follows up to the guard changes no address, so the build can fail
+    // here already.
+    if let Some(r) = &resident
+        && r.off_frame.is_some()
+        && !reach::may_keep_off_frame(func, r.frame_range, &[])
+    {
+        return Err(Reject::Frame);
+    }
     let demand = resident.as_ref().map(|_| {
         split_resident_checkpoints(func);
         head_flags::prepare(func)
@@ -89,6 +106,12 @@ pub(super) fn run(
             .is_some_and(|(esp, frame)| reach::keep_off_frame(func, esp, frame, guard))
     {
         return Err(Reject::Frame);
+    }
+    if let Some(r) = &resident
+        && let Some(waits) = r.may_wait
+        && !reach::may_keep_off_frame(func, r.frame_range, r.frame_stores)
+    {
+        waits.set(false);
     }
     hoist(func, facts, loads, stores, resident.as_deref_mut());
     if resident.as_ref().is_some_and(|r| r.sliced) && func.slice.is_none() {
@@ -303,6 +326,7 @@ fn substitute(record: &mut IrRecord, map: impl Fn(Value) -> Value) {
                 .iter_mut()
                 .chain([&mut x.c1, &mut x.ip, &mut x.opcode])
         }))
+        .chain(record.upper.iter_mut().flat_map(|u| u.locations_mut()))
         .flatten()
         .chain(record.frame.iter_mut().map(|(_, _, loc)| loc))
     {
@@ -334,6 +358,7 @@ fn entry_flags(func: &mut Func, demand: Option<&[FlagSet]>) -> bool {
         return false;
     };
     let base = func.blocks[0].params[i];
+    let arch = func.arch;
     let mut defs = vec![None; func.types.len()];
     for block in &func.blocks {
         for &(r, op) in &block.insts {
@@ -357,7 +382,7 @@ fn entry_flags(func: &mut Func, demand: Option<&[FlagSet]>) -> bool {
         else {
             return false;
         };
-        let (kept, _) = head_flags::dependence(kind, width, constant(&defs, b));
+        let (kept, _) = head_flags::dependence(arch, kind, width, constant(&defs, b));
         if bits.minus(FlagSet::of_bits(kept)).any(FlagSet::ALL) {
             return false;
         }
@@ -370,25 +395,27 @@ fn entry_flags(func: &mut Func, demand: Option<&[FlagSet]>) -> bool {
         };
         let params = func.blocks[b].params.clone();
         for (p, &param) in params.iter().enumerate() {
-            let arrivals: Vec<Value> = func
+            if func.ty(param) != Type::Flags {
+                continue;
+            }
+            let mut replaces = false;
+            let safe = func
                 .blocks
                 .iter()
                 .flat_map(|block| block.end.targets())
                 .filter(|t| t.block.0 as usize == b)
-                .map(|t| t.args[p])
-                .collect();
-            if func.ty(param) != Type::Flags
-                || arrivals.iter().all(|&v| v == base)
-                || !arrivals
-                    .iter()
-                    .all(|&v| from_entry(v, param, observed[param.0 as usize]))
-            {
+                .all(|t| {
+                    let v = t.args[p];
+                    replaces |= v != base;
+                    from_entry(v, param, observed[param.0 as usize])
+                });
+            if !safe || !replaces {
                 continue;
             }
             changed = true;
             let mut edges = Vec::new();
             for (s, block) in func.blocks.iter_mut().enumerate() {
-                for (k, target) in targets_mut(&mut block.end).into_iter().enumerate() {
+                for (k, target) in targets_mut(&mut block.end).enumerate() {
                     if target.block.0 as usize == b && target.charge > 0 {
                         edges.push((s, k, target.args.clone()));
                     }
@@ -443,8 +470,7 @@ fn split_checkpoint(
     });
     let record = func.record(record);
     let split = func.block(Some(Head { record }));
-    let mut ends = targets_mut(&mut func.blocks[from].end);
-    let target = &mut ends[k];
+    let target = targets_mut(&mut func.blocks[from].end).nth(k).unwrap();
     let through = std::mem::take(&mut target.args);
     target.block = split;
     func.blocks[split.0 as usize].end = End::Jump(Target {
@@ -517,7 +543,8 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
                 ..
             }) = *def
             {
-                let (always, wanted) = head_flags::needed(kind, width, constant(defs, b));
+                let (always, wanted) =
+                    head_flags::needed(func.arch, kind, width, constant(defs, b));
                 let wanted = seen[v].and(FlagSet::of_bits(wanted));
                 changed |= join(&mut seen, prior, wanted.or(FlagSet::of_bits(always)));
             }
@@ -537,12 +564,13 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
     }
 }
 
-fn targets_mut(end: &mut End) -> Vec<&mut Target> {
-    match end {
-        End::Jump(t) => vec![t],
-        End::Branch { taken, fall, .. } => vec![taken, fall],
-        _ => Vec::new(),
-    }
+fn targets_mut(end: &mut End) -> impl Iterator<Item = &mut Target> {
+    let list = match end {
+        End::Jump(t) => [Some(t), None],
+        End::Branch { taken, fall, .. } => [Some(taken), Some(fall)],
+        End::Unset | End::Exit(_) => [None, None],
+    };
+    list.into_iter().flatten()
 }
 
 fn resolve(mut value: Value, aliases: &[Value]) -> Value {
@@ -553,6 +581,7 @@ fn resolve(mut value: Value, aliases: &[Value]) -> Value {
 }
 
 fn propagate(func: &mut Func) -> bool {
+    let wide = func.arch == Arch::Amd64;
     let n = func.types.len();
     let mut alias: Vec<Value> = (0..n).map(|i| Value(i as u32)).collect();
     let mut defs = vec![None; n];
@@ -570,6 +599,19 @@ fn propagate(func: &mut Func) -> bool {
     }
     for (block, arrivals) in func.blocks.iter().zip(&arrivals).skip(1) {
         for (p, &param) in block.params.iter().enumerate() {
+            // Two parameters with the same value on every incoming
+            // edge need only one register, including at recovery points.
+            if let Some(q) = (0..p).find(|&q| {
+                func.ty(block.params[q]) == func.ty(param)
+                    && arrivals.iter().all(|args| args[q] == args[p])
+            }) {
+                let shared = resolve(block.params[q], &alias);
+                if shared != param {
+                    alias[param.0 as usize] = shared;
+                    changed = true;
+                    continue;
+                }
+            }
             let arrivals = arrivals.iter().map(|args| resolve(args[p], &alias));
             let mut others = arrivals.filter(|&v| v != param);
             if let Some(first) = others.next()
@@ -599,7 +641,8 @@ fn propagate(func: &mut Func) -> bool {
                 *op = Op::Int(kind, b, a);
                 changed = true;
             }
-            if let Some(v) = identity(*op, &defs, &func.types) {
+            let same = identity(*op, &defs, &func.types);
+            if let Some(v) = same.or_else(|| wide.then(|| bits::same(*op, &defs, &func.types))?) {
                 let v = resolve(v, &alias);
                 if r != v {
                     alias[r.0 as usize] = v;
@@ -611,7 +654,13 @@ fn propagate(func: &mut Func) -> bool {
                 *op = widened;
                 changed = true;
             }
-            if let Some(bits) = fold(*op, &defs, &func.types) {
+            if wide && let Some(simpler) = bits::simplify(*op, &defs, &func.types) {
+                *op = simpler;
+                changed = true;
+            }
+            if (!wide || bits::folds(*op))
+                && let Some(bits) = fold(*op, &defs, &func.types)
+            {
                 let constant = Op::Constant(func.types[r.0 as usize], bits);
                 if *op != constant {
                     *op = constant;
@@ -619,8 +668,10 @@ fn propagate(func: &mut Func) -> bool {
                 }
             }
             defs[r.0 as usize] = Some(*op);
+            // Stores may come between the loads of an AMD64 entry block.
             if op.pure()
                 || block_index == 0
+                    && !wide
                     && matches!(
                         op,
                         Op::Load {
@@ -677,11 +728,7 @@ fn propagate(func: &mut Func) -> bool {
         for (_, op) in &mut block.insts {
             map_op(op, &alias);
         }
-        for target in match &mut block.end {
-            End::Jump(t) => vec![t],
-            End::Branch { taken, fall, .. } => vec![taken, fall],
-            _ => Vec::new(),
-        } {
+        for target in targets_mut(&mut block.end) {
             for v in &mut target.args {
                 *v = resolve(*v, &alias);
             }
@@ -691,11 +738,7 @@ fn propagate(func: &mut Func) -> bool {
         }
     }
     for block in &mut func.blocks {
-        for target in match &mut block.end {
-            End::Jump(t) => vec![t],
-            End::Branch { taken, fall, .. } => vec![taken, fall],
-            _ => Vec::new(),
-        } {
+        for target in targets_mut(&mut block.end) {
             if let Some((_, indices)) = remove.iter().find(|(b, _)| *b == target.block) {
                 for &i in indices.iter().rev() {
                     target.args.remove(i);
@@ -754,6 +797,14 @@ pub(in crate::translate::opt) fn significant(defs: &[Option<Op>], v: Value, dept
         },
         _ => 64,
     }
+}
+
+/// Maximum offset of a scaled byte index, independent of the guest
+/// address width. The enclosing address proof accounts for wrap and adds
+/// the access width. A bound on the bits needs no assumption about memory.
+pub(super) fn byte_offset(defs: &[Option<Op>], index: Value, scale: u32) -> Option<u32> {
+    let bits = significant(defs, index, 8);
+    (bits <= 8 && matches!(scale, 1 | 2 | 4 | 8)).then(|| ((1 << bits) - 1) * scale)
 }
 
 fn identity(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
@@ -1123,11 +1174,7 @@ fn reachable(func: &mut Func) -> bool {
         keep
     });
     for block in &mut func.blocks {
-        for target in match &mut block.end {
-            End::Jump(t) => vec![t],
-            End::Branch { taken, fall, .. } => vec![taken, fall],
-            _ => Vec::new(),
-        } {
+        for target in targets_mut(&mut block.end) {
             target.block = Block(ids[target.block.0 as usize]);
         }
     }
@@ -1212,11 +1259,7 @@ fn dead(func: &mut Func) {
         block
             .insts
             .retain(|(r, op)| r.is_some_and(|r| live[r.0 as usize]) || op.effect());
-        for t in match &mut block.end {
-            End::Jump(t) => vec![t],
-            End::Branch { taken, fall, .. } => vec![taken, fall],
-            _ => Vec::new(),
-        } {
+        for t in targets_mut(&mut block.end) {
             for &i in removed[t.block.0 as usize].iter().rev() {
                 t.args.remove(i);
             }
@@ -1667,12 +1710,12 @@ fn hoist(
     mut resident: Option<&mut Resident<'_>>,
 ) {
     let off_reads = resident.as_ref().and_then(|r| r.off_reads);
-    let early = per_iteration(func, resident.is_some(), true);
+    let hoists_reads = resident.as_ref().and_then(|r| r.hoists_reads);
+    let dom = dominators(func);
+    let early = per_iteration(func, &dom, resident.is_some(), true);
     // Where no store can write what a load reads, it may come after one.
-    let every = match off_reads {
-        Some(_) => per_iteration(func, true, false),
-        None => early.clone(),
-    };
+    let late = (off_reads.is_some() || hoists_reads.is_some())
+        .then(|| per_iteration(func, &dom, true, false));
     let mut available = vec![false; func.types.len()];
     for (&p, source) in func.blocks[0].params.iter().zip(&func.entry) {
         available[p.0 as usize] = resident.is_none() || matches!(source, Source::Reg(_));
@@ -1729,9 +1772,7 @@ fn hoist(
         })
     };
     // What could move, then what hoisted loads need.
-    let mut movable = available.clone();
-    let mut ops = BTreeMap::new();
-    loop {
+    let extend = |every: &[bool], movable: &mut [bool], ops: &mut BTreeMap<Value, Op>| loop {
         let mut changed = false;
         for (b, block) in func.blocks.iter().enumerate().skip(1) {
             for &(r, op) in &block.insts {
@@ -1750,9 +1791,9 @@ fn hoist(
         if !changed {
             break;
         }
-    }
-    let mut kept = std::collections::BTreeSet::new();
-    if let (Some(id), Some(resident)) = (off_reads.filter(|_| !frame_commits), &resident) {
+    };
+    // The loads that every iteration repeats and only a guard lets out.
+    let repeated = |every: &[bool], movable: &[bool]| {
         let mut repeated = Vec::new();
         for (b, block) in func.blocks.iter().enumerate().skip(1) {
             let mut before_effect = early[b];
@@ -1771,7 +1812,7 @@ fn hoist(
                     && every[b]
                     && !(before_effect && invariant(load, op))
                     && movable[addr.0 as usize]
-                    && !(resident.refused)(pc)
+                    && !resident.as_ref().is_some_and(|r| (r.refused)(pc32(pc)))
                     && let Some(&i) = loads.get(&load)
                 {
                     let stores = conflicts(i, addr, width).map(|&(addr, width, _)| (addr, width));
@@ -1785,6 +1826,24 @@ fn hoist(
                 before_effect &= !hoist_effect(op);
             }
         }
+        repeated
+    };
+    let mut movable = available.clone();
+    let mut ops = BTreeMap::new();
+    let every = late.as_ref().filter(|_| off_reads.is_some());
+    extend(every.unwrap_or(&early), &mut movable, &mut ops);
+    let mut kept = std::collections::BTreeSet::new();
+    if let (Some(found), Some(late)) = (hoists_reads, &late) {
+        found.set(Some(
+            !frame_commits && {
+                let mut movable = movable.clone();
+                extend(late, &mut movable, &mut BTreeMap::new());
+                reach::keeps_off_reads(func, &repeated(late, &movable))
+            },
+        ));
+    }
+    if let (Some(id), Some(late)) = (off_reads.filter(|_| !frame_commits), &late) {
+        let repeated = repeated(late, &movable);
         kept = reach::keep_off_reads(func, &repeated, id);
         available.resize(func.types.len(), false);
     }
@@ -1803,6 +1862,7 @@ fn hoist(
                     && (before_effect && invariant(r, op) || kept.contains(&r))
                     && movable[addr.0 as usize]
                 {
+                    let pc = pc32(pc);
                     let (base, start) = address(&defs, addr);
                     let span = PlainRead {
                         base,
@@ -2246,9 +2306,8 @@ fn hoist_frame_loads(
 /// loop head dominates them and they dominate one of its backedges.
 /// The blocks that every iteration runs, and in a resident form with `early`,
 /// before any effect.
-fn per_iteration(func: &Func, resident: bool, early: bool) -> Vec<bool> {
+fn per_iteration(func: &Func, dom: &[Option<usize>], resident: bool, early: bool) -> Vec<bool> {
     let count = func.blocks.len();
-    let dom = dominators(func);
     if resident {
         let mut required = Vec::new();
         let mut has_backedge = false;
@@ -2256,24 +2315,24 @@ fn per_iteration(func: &Func, resident: bool, early: bool) -> Vec<bool> {
             let backedge = block
                 .end
                 .targets()
-                .any(|t| dominates(&dom, t.block.0 as usize, b));
+                .any(|t| dominates(dom, t.block.0 as usize, b));
             has_backedge |= backedge;
             if backedge || early && block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
                 required.push(b);
             }
         }
         return (0..count)
-            .map(|b| has_backedge && required.iter().all(|&end| dominates(&dom, b, end)))
+            .map(|b| has_backedge && required.iter().all(|&end| dominates(dom, b, end)))
             .collect();
     }
     let mut every = vec![false; count];
     for (latch, data) in func.blocks.iter().enumerate() {
         for head in data.end.targets().map(|t| t.block.0 as usize) {
-            if !dominates(&dom, head, latch) {
+            if !dominates(dom, head, latch) {
                 continue;
             }
             for (b, every) in every.iter_mut().enumerate() {
-                *every |= dominates(&dom, head, b) && dominates(&dom, b, latch);
+                *every |= dominates(dom, head, b) && dominates(dom, b, latch);
             }
         }
     }
@@ -2416,35 +2475,37 @@ fn forward_stores(func: &mut Func) -> bool {
 }
 
 fn join(func: &mut Func) {
-    loop {
-        let mut preds = vec![0; func.blocks.len()];
-        for b in &func.blocks {
-            for t in b.end.targets() {
-                preds[t.block.0 as usize] += 1;
-            }
+    let mut preds = vec![0; func.blocks.len()];
+    for block in &func.blocks {
+        for target in block.end.targets() {
+            preds[target.block.0 as usize] += 1;
         }
-        let pair = func.blocks.iter().enumerate().find_map(|(i, b)| {
-            let End::Jump(t) = &b.end else {
-                return None;
-            };
+    }
+    // Absorbing a sole successor moves its outgoing edges to its predecessor.
+    // No surviving block changes its predecessor count or its index.
+    let mut changed = false;
+    for i in 0..func.blocks.len() {
+        while let End::Jump(t) = &func.blocks[i].end {
             let j = t.block.0 as usize;
-            (j != 0
-                && j != i
-                && t.charge == 0
-                && preds[j] == 1
-                && func.blocks[j].head.is_none()
-                && func.blocks[j].params.is_empty())
-            .then_some((i, j))
-        });
-        let Some((a, b)) = pair else {
-            break;
-        };
-        let insts = std::mem::take(&mut func.blocks[b].insts);
-        let pcs = std::mem::take(&mut func.blocks[b].pcs);
-        let end = std::mem::replace(&mut func.blocks[b].end, End::Unset);
-        func.blocks[a].insts.extend(insts);
-        func.blocks[a].pcs.extend(pcs);
-        func.blocks[a].end = end;
+            if j == 0
+                || j == i
+                || t.charge != 0
+                || preds[j] != 1
+                || func.blocks[j].head.is_some()
+                || !func.blocks[j].params.is_empty()
+            {
+                break;
+            }
+            let insts = std::mem::take(&mut func.blocks[j].insts);
+            let pcs = std::mem::take(&mut func.blocks[j].pcs);
+            let end = std::mem::replace(&mut func.blocks[j].end, End::Unset);
+            func.blocks[i].insts.extend(insts);
+            func.blocks[i].pcs.extend(pcs);
+            func.blocks[i].end = end;
+            changed = true;
+        }
+    }
+    if changed {
         reachable(func);
     }
 }
@@ -2522,7 +2583,7 @@ fn group_stores(
     }
 }
 
-fn definitions(func: &Func) -> Vec<Option<Op>> {
+pub(super) fn definitions(func: &Func) -> Vec<Option<Op>> {
     let mut defs = vec![None; func.types.len()];
     for &(r, op) in func.blocks.iter().flat_map(|b| &b.insts) {
         if let Some(r) = r {
@@ -2567,8 +2628,8 @@ fn store_guards(func: &mut Func, loads: &BTreeMap<Value, usize>, resident: &Resi
         }
         _ => None,
     };
-    let frame = |eip: Option<u32>| {
-        eip.and_then(|pc| resident.frame_reads.get(&pc))
+    let frame = |eip: Option<u64>| {
+        eip.and_then(|pc| resident.frame_reads.get(&pc32(pc)))
             .into_iter()
             .flatten()
             .map(|&(offset, width)| ((esp, offset as u32), width, None))

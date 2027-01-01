@@ -181,11 +181,11 @@ pub struct MovedPixels {
 
 /// Probes installed in place of every earlier installation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProbesInstalled {
+pub struct ProbesInstalled<T = u32> {
     pub sequence: u64,
     /// Named by its hits; each installation has a new one.
     pub generation: u32,
-    pub bindings: Vec<crate::probes::Binding>,
+    pub bindings: Vec<crate::probes::Binding<T>>,
 }
 
 /// One committed execution of a probed instruction.
@@ -203,6 +203,21 @@ pub struct ProbeHit {
     /// Optional bytes returned by a guest reader before the instruction.
     pub payload: Option<Vec<u8>>,
 }
+
+/// Native probes keep pointer-width inputs. A periodic sample has no PC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeHit64 {
+    pub sequence: u64,
+    pub thread: u32,
+    pub probe: u32,
+    pub generation: u32,
+    pub pc: Option<u64>,
+    /// RAX through R15 in encoding order, then RFLAGS.
+    pub regs: [u64; 17],
+    pub payload: Option<Vec<u8>>,
+}
+
+pub type ProbesInstalled64 = ProbesInstalled<u64>;
 
 /// Guest bytes a hit copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +243,8 @@ pub enum TextRecord {
     Move(MovedPixels),
     Probes(ProbesInstalled),
     Probe(ProbeHit),
+    Probes64(ProbesInstalled64),
+    Probe64(ProbeHit64),
     Stale(StaleProbe),
 }
 
@@ -242,6 +259,7 @@ impl TextRecord {
                     .sum::<usize>()
                     + hit.payload.as_ref().map_or(0, Vec::len)
             }
+            TextRecord::Probe64(hit) => hit.payload.as_ref().map_or(0, Vec::len),
             _ => 0,
         }
     }
@@ -253,6 +271,8 @@ impl TextRecord {
             TextRecord::Move(moved) => moved.sequence,
             TextRecord::Probes(installed) => installed.sequence,
             TextRecord::Probe(hit) => hit.sequence,
+            TextRecord::Probes64(installed) => installed.sequence,
+            TextRecord::Probe64(hit) => hit.sequence,
             TextRecord::Stale(stale) => stale.sequence,
         }
     }
@@ -458,6 +478,11 @@ fn services(_: &Sys, ext: &Ext, services: &mut adv_cpu::body::Services) {
 /// turning them off discards them.
 pub fn set(sys: &mut Sys, ext: &mut Ext, enabled: bool) {
     sys.add_body_services(services);
+    set_ext(ext, enabled);
+}
+
+/// Turn records on or off without registering Win32 direct-body services.
+pub fn set_ext(ext: &mut Ext, enabled: bool) {
     let text = &mut ext.get_or_default::<TextServices>().0;
     if !enabled {
         *text = None;

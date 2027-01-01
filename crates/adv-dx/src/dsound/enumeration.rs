@@ -52,7 +52,9 @@ fn start(env: &mut Env<'_>, callback: u32, context: u32, wide: bool, installed: 
     let Some(bottom) = scratch.checked_sub(CALLBACK_STACK) else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
-    if bottom < env.ctx().stack_lo
+    // A thread the machine does not run has only its mapped stack for a bound.
+    let thread = env.sys.contexts.get(env.context as usize);
+    if thread.is_some_and(|thread| bottom < thread.stack_lo)
         || check_range(env.cpu, bottom, SCRATCH + CALLBACK_STACK, Prot::RW).is_err()
     {
         return Outcome::Return(OUT_OF_MEMORY);
@@ -72,7 +74,7 @@ fn start(env: &mut Env<'_>, callback: u32, context: u32, wide: bool, installed: 
     )
 }
 
-fn string(text: &str, wide: bool) -> Vec<u8> {
+pub(super) fn string(text: &str, wide: bool) -> Vec<u8> {
     if wide {
         text.encode_utf16()
             .chain([0])
@@ -88,7 +90,7 @@ fn string(text: &str, wide: bool) -> Vec<u8> {
 }
 
 /// The device entry's module: Windows names an endpoint by its id.
-const MODULE: &str = "{0.0.0.00000000}.{2270eaf5-ed98-4c2d-ae2b-97007ff345c1}";
+pub(super) const MODULE: &str = "{0.0.0.00000000}.{2270eaf5-ed98-4c2d-ae2b-97007ff345c1}";
 
 fn next(env: &mut Env<'_>, mut enumeration: Enumeration, keep_going: u32) -> Outcome {
     if keep_going == 0 || enumeration.delivered == 2 {
@@ -173,7 +175,12 @@ pub(super) fn check_playback_device(env: &mut Env<'_>, address: u32) -> Result<(
     let Some(guid) = read_guid(env, address) else {
         return Err(INVALID);
     };
-    if guid == GUID_NULL || playback(&guid) {
+    check_guid(&guid)
+}
+
+/// [`check_playback_device`] for a GUID already read.
+pub(super) fn check_guid(guid: &[u8; 16]) -> Result<(), u32> {
+    if *guid == GUID_NULL || playback(guid) {
         Ok(())
     } else {
         Err(NO_DRIVER)

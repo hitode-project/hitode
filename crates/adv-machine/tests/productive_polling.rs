@@ -105,6 +105,9 @@ fn quiet_machine() -> Machine<adv_cpu::Cpu> {
         env.sys.poll_observation(adv_machine::Observation::Clock);
         Outcome::Return((env.sys.clock.now_us() / 1000) as u32)
     });
+    registry.add("test", "idle", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::Return(0)
+    });
     registry.add("test", "yield", Conv::Stdcall { argc: 0 }, |env| {
         env.sys.poll_observation(adv_machine::Observation::Yield);
         Outcome::block_then_return(Wait::Yield, 0)
@@ -277,6 +280,68 @@ fn peeks_without_a_clock_wait_for_a_delivery() {
         }
     ));
     assert!(machine.ext.get::<Quiet>().polls < 10);
+}
+
+// spec: PROC-CLOCK-6
+#[test]
+fn a_loop_that_counts_its_tries_ends_without_a_delivery() {
+    // 40 empty peeks, counted in a register, a local or a global.
+    for counter in 0..3 {
+        let mut machine = quiet_machine_running(|machine, code| {
+            let [peek, clock, yield_] = ["PeekMessage", "timeGetTime", "yield"]
+                .map(|name| machine.resolve_import("test", name).unwrap());
+            code.bytes.extend_from_slice(&[0xbb, 40, 0, 0, 0]); // mov ebx, 40
+            code.bytes.extend_from_slice(&[0x6a, 40]); // push 40
+            let lap = CODE + code.bytes.len() as u32;
+            code.call(peek).call(yield_);
+            match counter {
+                0 => code.bytes.push(0x4b),                             // dec ebx
+                1 => code.bytes.extend_from_slice(&[0xff, 0x0c, 0x24]), // dec dword [esp]
+                _ => {
+                    machine.cpu.write(DATA, &40u32.to_le_bytes()).unwrap();
+                    code.bytes.extend_from_slice(&[0xff, 0x0d]); // dec dword [DATA]
+                    code.bytes.extend_from_slice(&DATA.to_le_bytes());
+                }
+            }
+            code.jnz(lap);
+            let idle = CODE + code.bytes.len() as u32;
+            code.call(clock).call(yield_).jmp(idle);
+        });
+        while machine.ext.get::<Quiet>().polls < 40 {
+            let RunResult::Idle { next_deadline } = machine.run() else {
+                panic!("the loop ended");
+            };
+            assert!(next_deadline.is_some(), "slept for a delivery");
+        }
+        assert_eq!(machine.sys.scheduling.event_rounds, 0);
+    }
+}
+
+// spec: PROC-CLOCK-6
+#[test]
+fn work_or_a_clock_read_in_another_interval_keeps_the_tick() {
+    for name in ["timeGetTime", "work"] {
+        let mut machine = quiet_machine_running(|machine, code| {
+            for call in [
+                "PeekMessage",
+                "yield",
+                "PeekMessage",
+                "yield",
+                name,
+                "yield",
+            ] {
+                let call = if call == "work" { "idle" } else { call };
+                code.call(machine.resolve_import("test", call).unwrap());
+            }
+            code.jmp(CODE);
+        });
+        for _ in 0..100 {
+            let RunResult::Idle { next_deadline } = machine.run() else {
+                panic!("the loop ended");
+            };
+            assert!(next_deadline.is_some(), "slept with {name} ahead");
+        }
+    }
 }
 
 // spec: PROC-CLOCK-5, PROC-CLOCK-7

@@ -87,11 +87,11 @@ struct ResourceIdentity {
     levels: u32,
 }
 impl ResourceIdentity {
-    fn resolve(env: &Env<'_>, id: Id) -> Self {
+    fn resolve(env: &ServiceEnv<'_>, id: Id) -> Self {
         #[cfg(feature = "d3d9-counters")]
         lookup(1);
         let com = com(env);
-        match com.get_identity(&env.sys.objects, id) {
+        match com.get_identity(&env.services.objects, id) {
             Some(Payload::Resource(r)) => {
                 let owner = r.container.unwrap_or(id);
                 Self {
@@ -115,10 +115,10 @@ impl ResourceIdentity {
         )
     }
 }
-pub(super) fn content(env: &Env<'_>, id: Id, level: Option<u32>, aspect: u8) -> Content {
+pub(super) fn content(env: &ServiceEnv<'_>, id: Id, level: Option<u32>, aspect: u8) -> Content {
     ResourceIdentity::resolve(env, id).content(level, aspect)
 }
-fn sample(env: &Env<'_>, id: Id, out: &mut SmallVec<[Content; 4]>) {
+fn sample(env: &ServiceEnv<'_>, id: Id, out: &mut SmallVec<[Content; 4]>) {
     let resource = ResourceIdentity::resolve(env, id);
     out.extend((0..resource.levels).map(|n| resource.content(Some(n), 0)));
 }
@@ -142,7 +142,7 @@ pub(super) struct Bindings {
     pub(super) samples: Inputs<Content>,
 }
 
-pub(in crate::d3d9) fn outputs(env: &Env<'_>, d: &Device) -> [Option<Content>; 4] {
+pub(in crate::d3d9) fn outputs(env: &ServiceEnv<'_>, d: &Device) -> [Option<Content>; 4] {
     let depth = d.depth_stencil.map(|id| ResourceIdentity::resolve(env, id));
     [
         d.render_target
@@ -176,10 +176,10 @@ pub(super) fn binding_matches(d: &Device) -> bool {
         .is_some_and(|b| b.signature == signature)
 }
 
-pub(super) fn bind(env: &mut Env<'_>, owner: Id) -> Result<(), u32> {
+pub(super) fn bind(env: &mut ServiceEnv<'_>, owner: Id) -> Result<(), u32> {
     #[cfg(feature = "d3d9-counters")]
     lookup(1);
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
         return Err(INVALID);
     };
     let signature = binding_signature(d);
@@ -325,7 +325,11 @@ impl Prepared {
         keys
     }
 }
-pub(super) fn prepare(env: &mut Env<'_>, owner: Id, operation: Operation) -> Result<Prepared, u32> {
+pub(super) fn prepare(
+    env: &mut ServiceEnv<'_>,
+    owner: Id,
+    operation: Operation,
+) -> Result<Prepared, u32> {
     if matches!(operation, Operation::Draw(_)) {
         env.ext.get_mut::<State>().frames.draw_key_hashes += 1;
     }
@@ -333,7 +337,7 @@ pub(super) fn prepare(env: &mut Env<'_>, owner: Id, operation: Operation) -> Res
 }
 
 fn prepare_checked(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Id,
     mut operation: Operation,
 ) -> Result<Prepared, u32> {
@@ -345,7 +349,7 @@ fn prepare_checked(
     if matches!(operation, Operation::Draw(_)) {
         bind(env, owner)?;
     }
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
         return Err(INVALID);
     };
     validate(&operation)?;
@@ -551,7 +555,7 @@ fn prepare_checked(
             .frame
             .readback_targets
             .contains_key(&draw.target.image.id())
-        && !crate::text::on(env)
+        && !crate::text::on_ext(env.ext)
     {
         (damage::full(&draw.target.image), true)
     } else {

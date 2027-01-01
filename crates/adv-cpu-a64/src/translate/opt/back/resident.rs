@@ -21,7 +21,7 @@ pub(super) struct CheckedAccess {
     slow: Label,
     crossing: Option<Label>,
     region: RecordId,
-    eip: u32,
+    eip: u64,
 }
 
 pub(super) struct PageCrossing {
@@ -32,7 +32,7 @@ pub(super) struct PageCrossing {
     fault: Site,
     resume: Label,
     fail: Label,
-    eip: u32,
+    eip: u64,
 }
 
 impl Emitter<'_> {

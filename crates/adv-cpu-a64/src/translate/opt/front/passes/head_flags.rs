@@ -1,6 +1,6 @@
 use super::{
-    BTreeMap, Block, CF, End, FlagKind, FlagSet, Func, IntOp, Location, OF, Op, Recipe, Source,
-    Type, Value, constant, definitions, targets_mut,
+    Arch, BTreeMap, Block, CF, End, FlagKind, FlagSet, Func, IntOp, Location, OF, Op, Recipe,
+    Source, Type, Value, constant, definitions, targets_mut,
 };
 use crate::translate::opt::recovery::{FlagExpr, FlagGroup, FlagSelect};
 use crate::translate::opt::verify::{dominates, dominators};
@@ -21,8 +21,8 @@ struct RecipePhi {
 
 /// The older status bits the producer always needs, and those it needs only for
 /// the same bits of its result.
-pub(super) fn needed(kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u32) {
-    let (kept, read) = dependence(kind, width, count);
+pub(super) fn needed(arch: Arch, kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u32) {
+    let (kept, read) = dependence(arch, kind, width, count);
     if matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {
         (read, kept)
     } else {
@@ -32,10 +32,13 @@ pub(super) fn needed(kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u3
 
 /// Status bits the producer always keeps, and bits it conditionally keeps or
 /// reads. Only a count known not to be zero makes a shift write its flags.
-pub(super) fn dependence(kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u32) {
+pub(super) fn dependence(arch: Arch, kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u32) {
     use FlagKind::*;
-    let count = count.map(|n| n as u32 & 31);
+    let count = count.map(|n| n as u32 & if width == 8 { 63 } else { 31 });
     match kind {
+        // The AMD64 reference keeps the AF that a logical operation leaves
+        // undefined, and clears CF after a shift by more than the operand.
+        Logic if arch == Arch::Amd64 => (AF, 0),
         Increment | Decrement => (CF, 0),
         CarryBit => (STATUS & !CF, 0),
         MulSigned | MulUnsigned => (STATUS & !(CF | OF), 0),
@@ -43,7 +46,9 @@ pub(super) fn dependence(kind: FlagKind, width: u8, count: Option<u128>) -> (u32
         Sahf | X87CompareFold => (OF, 0),
         Shl | Shr | Sar | Rol | Ror if count == Some(0) => (STATUS, 0),
         Shl | Shr | Sar => {
-            let cf_kept = kind != Sar && count.is_some_and(|n| n > u32::from(width) * 8);
+            let cf_kept = arch == Arch::I386
+                && kind != Sar
+                && count.is_some_and(|n| n > u32::from(width) * 8);
             let preserved = AF
                 | if cf_kept { CF } else { 0 }
                 | if count.is_some_and(|n| n != 1) { OF } else { 0 };
@@ -59,6 +64,7 @@ pub(super) fn dependence(kind: FlagKind, width: u8, count: Option<u128>) -> (u32
 }
 
 struct Flow<'a> {
+    arch: Arch,
     defs: &'a [Option<Op>],
     dom: Vec<Option<usize>>,
     base: Value,
@@ -76,7 +82,7 @@ impl Flow<'_> {
             prior: Some(prior),
             ..
         }) = self.defs[v.0 as usize]
-            && dependence(kind, width, constant(self.defs, b)).0 & mask == mask
+            && dependence(self.arch, kind, width, constant(self.defs, b)).0 & mask == mask
         {
             v = prior;
         }
@@ -115,7 +121,7 @@ impl Flow<'_> {
                 if kind == FlagKind::Logic && mask & !(CF | OF) == 0 {
                     return FlagExpr::Constant(0);
                 }
-                let (always, wanted) = needed(kind, width, constant(self.defs, b));
+                let (always, wanted) = needed(self.arch, kind, width, constant(self.defs, b));
                 let needed = always | wanted & mask;
                 let prior = prior
                     .filter(|_| needed != 0)
@@ -199,7 +205,9 @@ pub(super) fn prepare(func: &mut Func) -> Vec<FlagSet> {
     };
     let base = func.blocks[0].params[entry];
     let defs = definitions(func);
+    let arch = func.arch;
     let mut flow = Flow {
+        arch,
         defs: &defs,
         dom: dominators(func),
         base,
@@ -227,7 +235,7 @@ pub(super) fn prepare(func: &mut Func) -> Vec<FlagSet> {
                 flow.regress[v.0 as usize] = regression(&defs, &data.insts, op);
             }
             if let Op::Flags { kind, width, b, .. } = op {
-                let kept = dependence(kind, width, constant(&defs, b)).0;
+                let kept = dependence(arch, kind, width, constant(&defs, b)).0;
                 let count = masks.len();
                 for i in 0..count {
                     let part = masks[i] & kept;
@@ -451,7 +459,11 @@ fn transport(
                         forwarded.map_or(origin, |p| *p.operands.first_key_value().unwrap().0);
                     add_constant(func, Type::I32, u128::from(tags[&tag]))
                 };
-                targets_mut(&mut func.blocks[from].end)[k].args.push(value);
+                targets_mut(&mut func.blocks[from].end)
+                    .nth(k)
+                    .unwrap()
+                    .args
+                    .push(value);
             }
         }
     }
@@ -482,6 +494,10 @@ fn transport(
 }
 
 fn induction(func: &Func, phi: &Phi) -> Option<(Value, Value)> {
+    // A 64-bit induction has no snapshot cell: AMD64 forms carry a tag.
+    if func.arch == Arch::Amd64 {
+        return None;
+    }
     let [(entry, enter_edge, _), (latch, k, _)] = phi.arrivals[..] else {
         return None;
     };

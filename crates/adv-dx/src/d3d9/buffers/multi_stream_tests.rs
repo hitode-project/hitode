@@ -34,7 +34,7 @@ fn okay(outcome: Outcome) {
     }
 }
 fn slot(m: &mut Machine<adv_cpu::JitCpu>) -> u32 {
-    alloc(&mut env(m), 4).unwrap()
+    m.with_service_env(|e| alloc(e, 4)).unwrap()
 }
 fn vertex(
     m: &mut Machine<adv_cpu::JitCpu>,
@@ -122,7 +122,11 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
         (provider.insert)(&mut m.ext, target.clone()).unwrap()
     };
     let (device, device_id, _, back) = super::super::super::tests::setup(&mut env(&mut m));
-    if let Some(Payload::Resource(r)) = com(&env(&mut m)).get_identity_mut(&mut m.sys.objects, back)
+    if let Some(Payload::Resource(r)) = m
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut m.sys.objects, back)
     {
         r.desc = D3DSURFACE_DESC {
             Format: 21,
@@ -134,8 +138,11 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
         };
         r.surface = Some(frame_surface);
     }
-    if let Some(Payload::Device(d)) =
-        com(&env(&mut m)).get_identity_mut(&mut m.sys.objects, device_id)
+    if let Some(Payload::Device(d)) = m
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut m.sys.objects, device_id)
     {
         d.chain.surface = frame_surface;
         d.chain.back_buffer = Some(back);
@@ -181,7 +188,7 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
     let elements = [
         0, 0, 4, 0, 2, 0, 0, 0, 1, 0, 4, 0, 1, 0, 5, 0, 0xff, 0, 0, 0, 17, 0, 0, 0,
     ];
-    let element_pointer = alloc(&mut env(&mut m), 24).unwrap();
+    let element_pointer = m.with_service_env(|e| alloc(e, 24)).unwrap();
     m.cpu.write(element_pointer, &elements).unwrap();
     let output = slot(&mut m);
     okay(invoke(
@@ -209,7 +216,7 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
         &[device, 2, 2, 1, 0, 21, 1, output, 0],
     ));
     let texture = m.cpu.read_u32(output).unwrap();
-    let locked = alloc(&mut env(&mut m), 8).unwrap();
+    let locked = m.with_service_env(|e| alloc(e, 8)).unwrap();
     okay(invoke(
         &mut m,
         "IDirect3DTexture9::LockRect",
@@ -230,7 +237,9 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
         "IDirect3DDevice9::SetTexture",
         &[device, 0, texture],
     ));
-    let prepared = fixed::prepare_bound(&mut env(&mut m), device, 5, 2, 1, None).unwrap();
+    let prepared = m
+        .with_service_env(|e| fixed::prepare_bound(e, device, 5, 2, 1, None))
+        .unwrap();
     let streamed = prepared.programmable.as_ref().unwrap();
     for n in 0..4 {
         let raw = recording::damage::vertex_input(streamed, n).unwrap().v;
@@ -320,7 +329,7 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
         Outcome::Return(INVALID)
     ));
     okay(invoke(&mut m, "IDirect3DVertexBuffer9::Unlock", &[tex]));
-    let uv_data = buffer(&env(&mut m), tex).unwrap().storage + 4100;
+    let uv_data = m.with_service_env(|e| buffer(e, tex).unwrap().storage) as u32 + 4100;
     m.cpu
         .protect(uv_data & !4095, 4096, Prot::default())
         .unwrap();
@@ -335,7 +344,7 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
     m.cpu.protect(uv_data & !4095, 4096, Prot::RW).unwrap();
     assert_eq!(draws(&m), before);
     assert_eq!(&pixels(&mut m, &target)[at..at + 4], &[255, 0, 0, 255]);
-    let position_data = buffer(&env(&mut m), pos).unwrap().storage + 4;
+    let position_data = m.with_service_env(|e| buffer(e, pos).unwrap().storage) as u32 + 4;
     assert!(matches!(
         invoke(
             &mut m,
@@ -374,7 +383,7 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
         &[device, 0, 0],
     ));
     for pointer in [pos, tex, index, declaration, texture, device] {
-        assert_eq!(release(&mut env(&mut m), pointer), 0);
+        assert_eq!(m.with_service_env(|e| release(e, pointer)), 0);
     }
     assert!(m.ext.get::<Views>().targets.is_empty());
 }

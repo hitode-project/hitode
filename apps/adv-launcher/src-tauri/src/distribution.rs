@@ -1,7 +1,9 @@
-//! Bundled Wine files. Every name has a real inode, including files reached
-//! through multiple prefix links. Only the distribution owner can populate
+//! The files of the bundled Wine and of the downloaded Win64 layer. Every name
+//! has a real inode, including files reached through multiple prefix links. Only the distribution owner can populate
 //! a deferred inode. The same descriptor publishes its verified contents by
 //! granting read access, so mappings and guest file IDs never change.
+#[path = "distribution/image.rs"]
+mod image;
 #[path = "distribution/predict.rs"]
 mod predict;
 
@@ -10,45 +12,28 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use crate::redist::{archive, components};
 use sha2::{Digest, Sha256};
 
-struct Entry {
-    name: &'static str,
-    len: usize,
-    hash: [u8; 32],
-    pinned: bool,
-    deps: &'static [usize],
-}
-
-struct Block {
-    start: usize,
-    len: usize,
-    hash: [u8; 32],
-    files: &'static [usize],
-}
-
-include!(concat!(env!("OUT_DIR"), "/wine.rs"));
+use image::{BUNDLED_ID as ID, Entry, Packed};
+pub(crate) use image::{Image, bundled_win64};
 
 const MIB: u64 = 1 << 20;
 const DEFERRED: u32 = 0o200;
 const PUBLISHED: u32 = 0o600;
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+static STATE: Mutex<State> = Mutex::new(State {
+    bundled: None,
+    layer: None,
+});
 
 pub(crate) fn path(data: &Path) -> PathBuf {
     data.join("runtime").join(ID)
 }
 
 pub(crate) fn current_id() -> Option<&'static str> {
-    (!FILES.is_empty()).then_some(ID)
-}
-
-fn archive<T>(f: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<T> {
-    #[cfg(target_os = "android")]
-    return adv_shell::android_asset::with_bytes(c"wine.xz", f)?;
-    #[cfg(not(target_os = "android"))]
-    f(ARCHIVE)
+    image::has_bundled().then_some(ID)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -148,9 +133,44 @@ fn lock(root: &Path) -> io::Result<File> {
 // Only an opaque profile key and numeric package IDs are retained.
 type History = Vec<(u64, Vec<usize>)>;
 
+/// What this process prepared. The bundled half stays until the app ends; the
+/// layer may be installed, replaced and removed between sessions.
+struct State {
+    bundled: Option<Cache>,
+    layer: Option<Cache>,
+}
+
+impl State {
+    fn caches(&mut self) -> impl Iterator<Item = &mut Cache> {
+        self.bundled.iter_mut().chain(&mut self.layer)
+    }
+
+    fn prepare_layer(
+        &mut self,
+        layer: &Path,
+        game: Option<u64>,
+        predicted: &[String],
+    ) -> Result<(), String> {
+        prepare_cache(&mut self.layer, layer, game, predicted, || {
+            let archive = File::open(layer.with_file_name(components::X64_ARCHIVE))?;
+            Ok(Image::layer(archive)?.0)
+        })
+    }
+
+    /// Lets the next session ask for the deferred files there are now.
+    fn announce(&mut self) {
+        let files: Vec<_> = self
+            .caches()
+            .flat_map(|cache| cache.deferred.keys().copied())
+            .collect();
+        adv_nt::file::bundled::install(on_open, mapped, files.into_iter());
+    }
+}
+
 struct Cache {
     root: PathBuf,
-    _guard: File,
+    image: Arc<Image>,
+    guard: File,
     deferred: HashMap<(u64, u64), usize>,
     ready: Vec<bool>,
     modules: HashMap<String, usize>,
@@ -159,11 +179,22 @@ struct Cache {
     seen: HashSet<usize>,
 }
 
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // A concurrent process launch can hold a duplicate until exec.
+        // End ownership here, even if this is not the last descriptor.
+        let _ = self.guard.unlock();
+    }
+}
+
 impl Cache {
-    fn start(root: &Path, game: Option<u64>, predicted: &[String]) -> io::Result<Self> {
-        if FILES.is_empty() || BLOCKS.is_empty() {
-            return Err(invalid("Wine runtime is missing from this player build"));
-        }
+    fn start(
+        root: &Path,
+        image: Arc<Image>,
+        game: Option<u64>,
+        predicted: &[String],
+    ) -> io::Result<Self> {
+        let files = &image.files;
         let parent = root
             .parent()
             .ok_or_else(|| invalid("no runtime directory"))?;
@@ -174,23 +205,15 @@ impl Cache {
         private_dir(root)?;
         let guard = lock(root)?;
         let marker = root.join(".ready");
-        let first = !fs::read(&marker).is_ok_and(|s| s == ID.as_bytes());
+        let first = !fs::read(&marker).is_ok_and(|s| s == image.id.as_bytes());
         let mut cache = Self {
             root: root.to_owned(),
-            _guard: guard,
+            image: image.clone(),
+            guard,
             deferred: HashMap::new(),
-            ready: vec![false; FILES.len()],
-            modules: FILES
-                .iter()
-                .enumerate()
-                .filter_map(|(i, f)| {
-                    Some((
-                        f.name
-                            .strip_prefix("lib/wine/i386-windows/")?
-                            .to_ascii_lowercase(),
-                        i,
-                    ))
-                })
+            ready: vec![false; files.len()],
+            modules: (0..files.len())
+                .filter_map(|id| Some((image.module(id)?, id)))
                 .collect(),
             history: fs::read(root.join(".history"))
                 .ok()
@@ -201,22 +224,22 @@ impl Cache {
         };
         cache.history.truncate(16);
         for (_, ids) in &mut cache.history {
-            ids.retain(|&id| id < FILES.len());
+            ids.retain(|&id| id < files.len());
         }
-        for dir in DIRS {
+        for dir in &image.dirs {
             private_dir(&root.join(dir))?;
         }
         let mut wanted = cache.request(game, predicted);
         wanted.extend(
-            FILES
+            files
                 .iter()
                 .enumerate()
                 .filter_map(|(id, f)| f.pinned.then_some(id)),
         );
-        let mut allocated = vec![0; FILES.len()];
+        let mut allocated = vec![0; files.len()];
         let mut buf = vec![0; 65536];
-        for (id, f) in FILES.iter().enumerate() {
-            let path = root.join(f.name);
+        for (id, f) in files.iter().enumerate() {
+            let path = root.join(&f.name);
             match path.symlink_metadata() {
                 Ok(meta) if !meta.is_file() || meta.nlink() != 1 => {
                     return Err(invalid("invalid Wine cache entry"));
@@ -249,14 +272,14 @@ impl Cache {
                 Err(e) => return Err(e),
             }
         }
-        // Only once per process, before the first server can own a handle.
+        // Before the first session can own a handle to any of these files.
         cache.trim(&wanted, &allocated);
         let existing: HashSet<_> = cache.deferred.values().copied().collect();
-        for (id, f) in FILES.iter().enumerate() {
+        for (id, f) in files.iter().enumerate() {
             if cache.ready[id] || existing.contains(&id) {
                 continue;
             }
-            let path = root.join(f.name);
+            let path = root.join(&f.name);
             let file = open_private(&path)?;
             file.set_permissions(Permissions::from_mode(DEFERRED))?;
             file.set_len(0)?;
@@ -265,16 +288,16 @@ impl Cache {
             cache.deferred.insert((meta.dev(), meta.ino()), id);
         }
         if first {
-            archive(|bytes| cache.initialize(bytes, &wanted))?;
+            image.packed(|packed| cache.initialize(&packed, &wanted))?;
         } else {
             cache.prepare(&wanted)?;
         }
         Ok(cache)
     }
 
-    fn initialize(&mut self, bytes: &[u8], wanted: &HashSet<usize>) -> io::Result<()> {
-        self.decode(bytes, wanted, true)?;
-        record(&self.root.join(".ready"), ID.as_bytes())
+    fn initialize(&mut self, packed: &Packed<'_>, wanted: &HashSet<usize>) -> io::Result<()> {
+        self.decode(packed, wanted, true)?;
+        record(&self.root.join(".ready"), self.image.id.as_bytes())
     }
 
     fn request(&self, game: Option<u64>, predicted: &[String]) -> HashSet<usize> {
@@ -294,36 +317,38 @@ impl Cache {
         let mut ids = HashSet::new();
         while let Some(id) = todo.pop() {
             if ids.insert(id) {
-                todo.extend(FILES[id].deps);
+                todo.extend(&self.image.files[id].deps);
             }
         }
         ids
     }
 
     fn trim(&mut self, wanted: &HashSet<usize>, allocated: &[u64]) {
+        let files = &self.image.files;
         let mut used: u64 = allocated.iter().sum();
-        if used <= 80 * MIB {
+        let (high, low) = self.image.budget;
+        if used <= high {
             return;
         }
-        let mut weight = vec![1u64; FILES.len()];
+        let mut weight = vec![1u64; files.len()];
         for (age, (_, ids)) in self.history.iter().enumerate() {
             for &i in ids {
                 weight[i] += 64 >> (age / 3);
             }
         }
         let mut candidates = Vec::new();
-        for block in BLOCKS {
+        for block in &self.image.blocks {
             let mut cost = 0;
-            for &id in block.files {
-                cost += FILES[id].len as u64;
-                if allocated[id] > 0 && !FILES[id].pinned && !wanted.contains(&id) {
+            for &id in &block.files {
+                cost += files[id].len as u64;
+                if allocated[id] > 0 && !files[id].pinned && !wanted.contains(&id) {
                     candidates.push((weight[id] * cost * 1024 / allocated[id], id));
                 }
             }
         }
         candidates.sort_unstable();
         for (_, id) in candidates {
-            if used <= 70 * MIB {
+            if used <= low {
                 break;
             }
             self.ready[id] = false;
@@ -331,38 +356,47 @@ impl Cache {
         }
     }
 
-    fn decode(&mut self, bytes: &[u8], targets: &HashSet<usize>, first: bool) -> io::Result<()> {
-        if BLOCKS.last().map(|b| b.start + b.len) != Some(bytes.len()) {
-            return Err(invalid("wrong Wine archive size"));
-        }
+    fn decode(
+        &mut self,
+        packed: &Packed<'_>,
+        targets: &HashSet<usize>,
+        first: bool,
+    ) -> io::Result<()> {
+        let image = self.image.clone();
+        image.check_size(packed)?;
         let mut buf = vec![0; 65536];
-        for block in BLOCKS {
+        for (index, block) in image.blocks.iter().enumerate() {
             let needs = |i: &usize| targets.contains(i) && !self.ready[*i];
-            let limit = if first {
+            let end = block.files.iter().rposition(needs).map_or(0, |i| i + 1);
+            let limit = if first && image.decodes_all() {
                 block.files.len()
-            } else if let Some(end) = block.files.iter().rposition(needs) {
-                end + 1
             } else {
-                continue;
+                end
             };
-            let packed = bytes
-                .get(block.start..block.start + block.len)
-                .ok_or_else(|| invalid("short Wine archive"))?;
-            if digest(packed) != block.hash {
-                return Err(invalid("damaged Wine block"));
+            if limit == 0 && !first {
+                continue;
             }
-            let mut reader = lzma_rust2::XzReader::new(packed, false);
+            let bytes = packed.block(block)?;
+            if limit == 0 {
+                continue;
+            }
+            let mut reader =
+                lzma_rust2::XzReader::new_mem_limit(&bytes[..], false, archive::MAX_DECODER_KIB);
+            let skip = |reader: &mut dyn Read, n: usize| {
+                if io::copy(&mut reader.take(n as u64), &mut io::sink())? != n as u64 {
+                    return Err(invalid("short Wine file"));
+                }
+                Ok(())
+            };
             for &id in &block.files[..limit] {
-                let f = &FILES[id];
+                let f = &image.files[id];
+                let (before, after) = image.frame(f);
+                skip(&mut reader, before)?;
                 if self.ready[id] || !targets.contains(&id) {
-                    let n =
-                        std::io::copy(&mut reader.by_ref().take(f.len as u64), &mut io::sink())?;
-                    if n != f.len as u64 {
-                        return Err(invalid("short Wine file"));
-                    }
+                    skip(&mut reader, f.len + after)?;
                     continue;
                 }
-                let out = open_private(&self.root.join(f.name))?;
+                let out = open_private(&self.root.join(&f.name))?;
                 let meta = out.metadata()?;
                 if self.deferred.get(&(meta.dev(), meta.ino())) != Some(&id)
                     || meta.len() != f.len as u64
@@ -374,9 +408,15 @@ impl Cache {
                 }
                 publish(&mut reader, out, f, meta.modified()?, &mut buf)?;
                 self.ready[id] = true;
+                skip(&mut reader, after)?;
             }
-            if limit == block.files.len() && reader.read(&mut [0])? != 0 {
-                return Err(invalid("unexpected Wine block tail"));
+            if limit == block.files.len() {
+                if index + 1 == image.blocks.len() {
+                    skip(&mut reader, image.trailer())?;
+                }
+                if reader.read(&mut [0])? != 0 {
+                    return Err(invalid("unexpected Wine block tail"));
+                }
             }
         }
         Ok(())
@@ -386,28 +426,63 @@ impl Cache {
         if ids.iter().all(|&i| self.ready[i]) {
             return Ok(());
         }
-        archive(|bytes| self.decode(bytes, ids, false))
+        let image = self.image.clone();
+        image.packed(|packed| self.decode(&packed, ids, false))
+    }
+
+    /// Prepares the next session of `game`.
+    fn resume(&mut self, game: Option<u64>, predicted: &[String]) -> io::Result<()> {
+        if game.is_some() {
+            self.prepare(&self.request(game, predicted))?;
+            self.active = game;
+            self.seen.clear();
+        }
+        Ok(())
+    }
+
+    /// Notes what the session of `game` used; false when it has none here.
+    fn finish(&mut self, game: u64) -> bool {
+        if self.active != Some(game) {
+            return false;
+        }
+        self.active = None;
+        let mut seen = std::mem::take(&mut self.seen);
+        // Nothing reports a use of the layer's modules but the first one, so
+        // keep what earlier sessions found.
+        if !self.image.decodes_all() {
+            self.history.retain(|(key, ids)| {
+                if *key == game {
+                    seen.extend(ids);
+                }
+                *key != game
+            });
+        }
+        let mut seen: Vec<_> = seen.into_iter().collect();
+        seen.sort_unstable();
+        self.history.insert(0, (game, seen));
+        self.history.truncate(16);
+        true
     }
 }
 
 fn on_open(dev: u64, ino: u64) -> io::Result<bool> {
-    let mut guard = CACHE.lock().unwrap();
-    let Some(cache) = guard.as_mut() else {
-        return Ok(false);
-    };
-    let Some(&id) = cache.deferred.get(&(dev, ino)) else {
-        return Ok(false);
-    };
-    cache.prepare(&cache.closure(vec![id]))?;
-    cache.seen.insert(id);
-    Ok(true)
+    let mut state = STATE.lock().unwrap();
+    for cache in state.caches() {
+        if let Some(&id) = cache.deferred.get(&(dev, ino)) {
+            cache.prepare(&cache.closure(vec![id]))?;
+            cache.seen.insert(id);
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
+/// Only modules of the bundled half report that they are mapped.
 fn mapped(module: &str) {
-    if let Some(cache) = CACHE.lock().unwrap().as_mut()
+    if let Some(cache) = STATE.lock().unwrap().bundled.as_mut()
         && cache.active.is_some()
         && let Some(&id) = cache.modules.get(module)
-        && !FILES[id].pinned
+        && !cache.image.files[id].pinned
     {
         cache.seen.insert(id);
     }
@@ -419,20 +494,12 @@ fn game_key(id: &str) -> u64 {
 
 /// Commit the observations before the next launch can reuse the game key.
 pub(crate) fn finish_session(id: &str) -> bool {
-    let mut guard = CACHE.lock().unwrap();
-    let Some(cache) = guard.as_mut() else {
-        return false;
-    };
     let key = game_key(id);
-    if cache.active != Some(key) {
-        return false;
+    let mut finished = false;
+    for cache in STATE.lock().unwrap().caches() {
+        finished |= cache.finish(key);
     }
-    cache.active = None;
-    let mut seen: Vec<_> = cache.seen.drain().collect();
-    seen.sort_unstable();
-    cache.history.insert(0, (key, seen));
-    cache.history.truncate(16);
-    true
+    finished
 }
 
 pub(crate) fn persist_history() {
@@ -440,54 +507,96 @@ pub(crate) fn persist_history() {
     // the latest completed sessions and never touches the active session.
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().unwrap();
-    let (path, history) = {
-        let guard = CACHE.lock().unwrap();
-        let Some(cache) = guard.as_ref() else {
-            return;
-        };
-        (cache.root.join(".history"), cache.history.clone())
-    };
-    if let Ok(bytes) = serde_json::to_vec(&history) {
-        let _ = record(&path, &bytes);
+    let histories: Vec<_> = STATE
+        .lock()
+        .unwrap()
+        .caches()
+        .map(|cache| (cache.root.join(".history"), cache.history.clone()))
+        .collect();
+    for (path, history) in histories {
+        if let Ok(bytes) = serde_json::to_vec(&history) {
+            let _ = record(&path, &bytes);
+        }
     }
 }
 
-pub(crate) fn prepare_in(data: &Path) -> Result<PathBuf, String> {
-    prepare_for(data, None, None)
+/// What [`prepare_for`] does for the layer, in a build without a bundled Wine.
+#[cfg(test)]
+pub(crate) fn prepare_layer_in(layer: &Path) -> Result<(), String> {
+    let mut state = STATE.lock().unwrap();
+    state.prepare_layer(layer, None, &[])?;
+    state.announce();
+    Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn prepare_in(data: &Path) -> Result<PathBuf, String> {
+    prepare_for(data, None, None, None)
+}
+
+/// Unpacks the bundled Wine for a session, as far as it needs it now, and the
+/// installed Win64 `layer` with it (HOST-LIB-18).
 pub(crate) fn prepare_for(
     data: &Path,
     game: Option<&str>,
     exe: Option<&Path>,
+    layer: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let root = path(data);
-    let predicted = exe.map(predict::imports).unwrap_or_default();
+    let (wide, predicted) = exe.map(predict::imports).unwrap_or_default();
+    let hints = |half: bool| if wide == half { &predicted[..] } else { &[] };
     let game = game.map(game_key);
-    let mut guard = CACHE.lock().unwrap();
-    if let Some(cache) = guard.as_mut() {
-        if cache.root != root {
-            return Err("Wine installation changed during execution".into());
+    {
+        let mut state = STATE.lock().unwrap();
+        let state = &mut *state;
+        prepare_cache(&mut state.bundled, &root, game, hints(false), || {
+            // 32-bit games keep what 64-bit ones share.
+            Image::bundled(components::Package::WineX64.version(data).is_some())
+        })?;
+        if let Some(layer) = layer {
+            state.prepare_layer(layer, game, hints(true))?;
         }
-        if game.is_some() {
-            cache
-                .prepare(&cache.request(game, &predicted))
-                .map_err(|e| e.to_string())?;
-            cache.active = game;
-            cache.seen.clear();
-        }
-    } else {
-        let cache = Cache::start(&root, game, &predicted)
-            .map_err(|e| format!("prepare Wine distribution: {e}"))?;
-        adv_nt::file::bundled::install(on_open, mapped, cache.deferred.keys().copied());
-        *guard = Some(cache);
+        state.announce();
     }
-    drop(guard);
     let runtime_root = data.join("runtime");
     #[cfg(target_os = "ios")]
     crate::game_storage::exclude_from_backup(&runtime_root);
     let _ = prune_stale(&runtime_root, ID);
     Ok(root)
+}
+
+fn prepare_cache(
+    slot: &mut Option<Cache>,
+    root: &Path,
+    game: Option<u64>,
+    predicted: &[String],
+    image: impl FnOnce() -> io::Result<Image>,
+) -> Result<(), String> {
+    match slot {
+        Some(cache) if cache.root != root => {
+            Err("Wine installation changed during execution".into())
+        }
+        Some(cache) => cache.resume(game, predicted).map_err(|e| e.to_string()),
+        None => {
+            let cache = image()
+                .and_then(|image| Cache::start(root, Arc::new(image), game, predicted))
+                .map_err(|e| format!("prepare Wine distribution: {e}"))?;
+            *slot = Some(cache);
+            Ok(())
+        }
+    }
+}
+
+/// Unpacks what `image` pins into the new folder `root` and leaves the rest of
+/// its files deferred.
+pub(crate) fn unpack_layer(image: Image, root: &Path) -> io::Result<()> {
+    Cache::start(root, Arc::new(image), None, &[]).map(drop)
+}
+
+/// Lets go of the Win64 layer, which is about to be replaced or removed.
+/// Requires that no session runs.
+pub(crate) fn forget_layer() {
+    STATE.lock().unwrap().layer = None;
 }
 
 /// Removes obsolete unpacked Wine runtimes beside `keep_id` without following symlinks.
@@ -523,10 +632,10 @@ pub(crate) fn prune_stale(runtime_root: &Path, keep_id: &str) -> std::io::Result
 mod tests {
     use super::*;
 
-    // spec: HOST-SES-12, HOST-SES-15, HOST-SES-16, NAT-ID-1, NAT-ID-2, NT-FILE-5
+    // spec: HOST-LIB-18, HOST-SES-12, HOST-SES-15, HOST-SES-16, NAT-ID-1, NAT-ID-2, NT-FILE-5
     #[test]
     fn embedded_runtime_is_available_without_a_host_installation() {
-        if FILES.is_empty() {
+        if !image::has_bundled() {
             return;
         }
         let base = std::env::temp_dir().join(format!("adv-wine-embedded-{}", std::process::id()));
@@ -534,9 +643,16 @@ mod tests {
         let stale = base.join("runtime/old-revision");
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("ntdll.dll"), b"stale").unwrap();
+        let before_launch = crate::redist::win64::for_launch(&base);
         let start = std::time::Instant::now();
         let root = prepare_in(&base).unwrap();
         eprintln!("Wine initial preparation {:?}", start.elapsed());
+        assert_eq!(
+            before_launch.as_ref(),
+            root.join("lib/wine/x86_64-windows/ntdll.dll")
+                .is_file()
+                .then_some(&root)
+        );
         assert!(!stale.exists());
         assert!(
             std::fs::read(root.join("lib/wine/i386-windows/ntdll.dll"))
@@ -582,22 +698,28 @@ mod tests {
             }
         }
         for id in cache.closure(roots) {
-            let file = &FILES[id];
+            let file = &cache.image.files[id];
             assert!(file.pinned && cache.ready[id], "{}", file.name);
             assert_eq!(
-                digest(&fs::read(cache.root.join(file.name)).unwrap()),
+                digest(&fs::read(cache.root.join(&file.name)).unwrap()),
                 file.hash
             );
         }
     }
 
     fn verify_deferred(root: &Path, base: &Path) {
-        verify_startup_modules(CACHE.lock().unwrap().as_ref().unwrap());
+        let image = {
+            let state = STATE.lock().unwrap();
+            let cache = state.bundled.as_ref().unwrap();
+            verify_startup_modules(cache);
+            cache.image.clone()
+        };
+        let files = &image.files;
         let mut logical = 0;
         let mut allocated = 0;
         let mut cold = Vec::new();
-        for (id, f) in FILES.iter().enumerate() {
-            let file = root.join(f.name);
+        for (id, f) in files.iter().enumerate() {
+            let file = root.join(&f.name);
             let meta = file.metadata().unwrap();
             assert_eq!(meta.len(), f.len as u64);
             allocated += meta.blocks() * 512;
@@ -612,12 +734,12 @@ mod tests {
         }
         eprintln!(
             "{} blocks, {} cold files, {logical} pinned bytes, {allocated} allocated bytes",
-            BLOCKS.len(),
+            image.blocks.len(),
             cold.len()
         );
         let Some(&id) = cold.first() else { return };
         let alias = base.join("alias");
-        let file = root.join(FILES[id].name);
+        let file = root.join(&files[id].name);
         std::os::unix::fs::symlink(&file, &alias).unwrap();
         let before = alias.metadata().unwrap();
         // SAFETY: geteuid has no arguments. Root bypasses access checks.
@@ -629,32 +751,41 @@ mod tests {
         }
         assert!(lock(root).is_err());
         let targets = HashSet::from([id]);
-        archive(|bytes| {
-            let mut damaged = bytes.to_vec();
-            let block = BLOCKS
-                .iter()
-                .find(|block| block.files.contains(&id))
-                .unwrap();
-            damaged[block.start + block.len - 1] ^= 1;
-            let mut guard = CACHE.lock().unwrap();
-            let cache = guard.as_mut().unwrap();
-            let marker = root.join(".ready");
-            fs::remove_file(&marker)?;
-            assert!(
-                cache
-                    .initialize(&bytes[..bytes.len() - 1], &targets)
-                    .is_err()
-            );
-            assert!(!marker.exists());
-            assert!(cache.decode(&damaged, &targets, false).is_err());
-            cache.initialize(bytes, &HashSet::new())?;
-            assert_eq!(fs::read(&marker)?, ID.as_bytes());
-            assert!(!cache.ready[id]);
-            Ok(())
-        })
-        .unwrap();
+        image
+            .packed(|packed| {
+                let Packed::Memory(bytes) = packed else {
+                    unreachable!()
+                };
+                let mut damaged = bytes.to_vec();
+                let block = image
+                    .blocks
+                    .iter()
+                    .find(|block| block.files.contains(&id))
+                    .unwrap();
+                damaged[block.start + block.len - 1] ^= 1;
+                let mut state = STATE.lock().unwrap();
+                let cache = state.bundled.as_mut().unwrap();
+                let marker = root.join(".ready");
+                fs::remove_file(&marker)?;
+                assert!(
+                    cache
+                        .initialize(&Packed::Memory(&bytes[..bytes.len() - 1]), &targets)
+                        .is_err()
+                );
+                assert!(!marker.exists());
+                assert!(
+                    cache
+                        .decode(&Packed::Memory(&damaged), &targets, false)
+                        .is_err()
+                );
+                cache.initialize(&Packed::Memory(bytes), &HashSet::new())?;
+                assert_eq!(fs::read(&marker)?, ID.as_bytes());
+                assert!(!cache.ready[id]);
+                Ok(())
+            })
+            .unwrap();
 
-        prepare_for(base, Some("test"), None).unwrap();
+        prepare_for(base, Some("test"), None, None).unwrap();
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
@@ -663,7 +794,7 @@ mod tests {
                         .unwrap()
                         .read_to_end(&mut bytes)
                         .unwrap();
-                    assert_eq!(digest(&bytes), FILES[id].hash);
+                    assert_eq!(digest(&bytes), files[id].hash);
                 });
             }
         });
@@ -678,7 +809,7 @@ mod tests {
         assert_eq!(bytes, b"replacement");
         assert!(finish_session("test"));
         assert!(!root.join(".history").exists());
-        let name = FILES[id]
+        let name = files[id]
             .name
             .rsplit('/')
             .next()
@@ -687,7 +818,7 @@ mod tests {
         // A delayed save from the previous session can run after either a
         // restart or a game switch. It must not consume the new observations.
         for game in ["test", "other"] {
-            prepare_for(base, Some(game), None).unwrap();
+            prepare_for(base, Some(game), None, None).unwrap();
             mapped(&name);
             persist_history();
             assert!(finish_session(game));
@@ -696,7 +827,7 @@ mod tests {
             scope.spawn(persist_history);
             scope.spawn(persist_history);
         });
-        let cache = CACHE.lock().unwrap().take().unwrap();
+        let cache = STATE.lock().unwrap().bundled.take().unwrap();
         let saved: History =
             serde_json::from_slice(&fs::read(root.join(".history")).unwrap()).unwrap();
         assert_eq!(saved, cache.history);
@@ -704,22 +835,24 @@ mod tests {
         assert_eq!(saved[0], (game_key("other"), vec![id]));
         assert_eq!(saved[1], (game_key("test"), vec![id]));
         assert_eq!(saved[2], (game_key("test"), vec![id]));
+        let inherited = cache.guard.try_clone().unwrap();
         drop(cache);
         let start = std::time::Instant::now();
-        let mut cache = Cache::start(root, Some(game_key("test")), &[]).unwrap();
+        let mut cache = Cache::start(root, image.clone(), Some(game_key("test")), &[]).unwrap();
+        drop(inherited);
         eprintln!("Wine cached preparation {:?}", start.elapsed());
         assert!(cache.ready[id]);
         cache.prepare(&cold.iter().copied().collect()).unwrap();
-        let allocated: Vec<_> = FILES
+        let allocated: Vec<_> = files
             .iter()
-            .map(|f| root.join(f.name).metadata().unwrap().blocks() * 512)
+            .map(|f| root.join(&f.name).metadata().unwrap().blocks() * 512)
             .collect();
         let full: u64 = allocated.iter().sum();
         eprintln!("Wine fully populated {full} allocated bytes");
         for &i in &cold {
             assert_eq!(
-                digest(&fs::read(root.join(FILES[i].name)).unwrap()),
-                FILES[i].hash
+                digest(&fs::read(root.join(&files[i].name)).unwrap()),
+                files[i].hash
             );
         }
         // Make a file that would otherwise be reclaimed read-only, as a
@@ -728,7 +861,7 @@ mod tests {
         cache.trim(&wanted, &allocated);
         let protected = cold.iter().copied().find(|&i| !cache.ready[i]);
         if let Some(i) = protected {
-            fs::set_permissions(root.join(FILES[i].name), Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(root.join(&files[i].name), Permissions::from_mode(0o400)).unwrap();
         }
         drop(cache);
         // Simulate a write interrupted before the publication chmod.
@@ -737,23 +870,101 @@ mod tests {
         let damaged = root.join("lib/wine/i386-windows/ntdll.dll");
         fs::write(&damaged, b"damaged").unwrap();
         fs::set_permissions(&damaged, Permissions::from_mode(0o400)).unwrap();
-        let cache = Cache::start(root, Some(game_key("test")), &[]).unwrap();
+        let cache = Cache::start(root, image.clone(), Some(game_key("test")), &[]).unwrap();
         verify_startup_modules(&cache);
         assert_eq!(
             digest(&fs::read(damaged).unwrap()),
-            FILES[cache.modules["ntdll.dll"]].hash
+            files[cache.modules["ntdll.dll"]].hash
         );
-        assert_eq!(digest(&fs::read(&file).unwrap()), FILES[id].hash);
+        assert_eq!(digest(&fs::read(&file).unwrap()), files[id].hash);
         assert!(cache.ready[id]);
         if let Some(i) = protected {
-            let path = root.join(FILES[i].name);
+            let path = root.join(&files[i].name);
             assert!(cache.ready[i]);
             assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o400);
-            assert_eq!(digest(&fs::read(path).unwrap()), FILES[i].hash);
+            assert_eq!(digest(&fs::read(path).unwrap()), files[i].hash);
         }
-        if FILES.iter().map(|f| f.len).sum::<usize>() > 80 << 20 && logical < 70 << 20 {
+        if files.iter().map(|f| f.len).sum::<usize>() > 80 << 20 && logical < 70 << 20 {
             assert!(cold.iter().any(|&id| !cache.ready[id]));
         }
+    }
+
+    // spec: HOST-LIB-18, HOST-SES-12, HOST-SES-15, HOST-SES-16
+    #[test]
+    fn a_win64_layer_reclaims_only_what_later_sessions_can_spare() {
+        use crate::redist::components::tests::{COLD, data_dir, install_x64};
+        let data = data_dir("reclaim");
+        let layer = install_x64(&data);
+        let image = |budget| {
+            let archive = File::open(layer.with_file_name(components::X64_ARCHIVE)).unwrap();
+            let mut image = Image::layer(archive).unwrap().0;
+            image.budget = budget;
+            Arc::new(image)
+        };
+        let start = |budget, game| Cache::start(&layer, image(budget), game, &[]).unwrap();
+        let path = |name: &str| layer.join("lib/wine/x86_64-windows").join(name);
+        let state = |name: &str| {
+            let meta = path(name).metadata().unwrap();
+            (meta.mode() & 0o777, meta.ino(), meta.blocks())
+        };
+        let restrict = |name: &str| {
+            fs::set_permissions(path(name), Permissions::from_mode(0o400)).unwrap();
+        };
+
+        let mut cache = start((MIB, MIB), Some(1));
+        let all: HashSet<_> = (0..cache.image.files.len()).collect();
+        cache.prepare(&all).unwrap();
+        cache.seen.insert(cache.modules["cold.dll"]);
+        assert!(cache.finish(1));
+        // A later session of the same game sees none of its modules again.
+        cache.resume(Some(1), &[]).unwrap();
+        assert!(cache.finish(1));
+        assert!(!cache.finish(1));
+        assert_eq!(cache.history, [(1, vec![cache.modules["cold.dll"]])]);
+        let history = serde_json::to_vec(&cache.history).unwrap();
+        record(&layer.join(".history"), &history).unwrap();
+        drop(cache);
+
+        // A guest can mark a module read-only through a prefix link.
+        let inodes = COLD.map(|(name, _)| state(name).1);
+        restrict("other.dll");
+        fs::write(path("ntdll.dll"), b"bad").unwrap();
+        restrict("ntdll.dll");
+        let mut cache = start((0, 0), Some(1));
+        assert_eq!(fs::read(path("ntdll.dll")).unwrap(), b"dll");
+        assert_eq!(state("ntdll.dll").0, PUBLISHED);
+        // The game's own modules and the read-only one stay, the last goes.
+        for (index, mode) in [PUBLISHED, PUBLISHED, 0o400, DEFERRED]
+            .into_iter()
+            .enumerate()
+        {
+            let (name, contents) = &COLD[index];
+            let found = state(name);
+            assert_eq!((found.0, found.1), (mode, inodes[index]), "{name}");
+            if mode == DEFERRED {
+                assert_eq!(found.2, 0, "{name}");
+            } else {
+                assert_eq!(fs::read(path(name)).unwrap(), contents, "{name}");
+            }
+        }
+        cache.prepare(&all).unwrap();
+        assert_eq!(fs::read(path("spare.dll")).unwrap(), COLD[3].1);
+        drop(cache);
+
+        // A damaged read-only module is made anew, deferred as at first.
+        fs::write(path("spare.dll"), b"damaged").unwrap();
+        restrict("spare.dll");
+        let cache = start((0, 0), None);
+        assert_eq!((state("spare.dll").0, state("spare.dll").2), (DEFERRED, 0));
+        assert_eq!(path("spare.dll").metadata().unwrap().len(), 20000);
+        assert_eq!(state("other.dll").0, 0o400);
+        drop(cache);
+
+        // A missing marker checks the archive again before it returns.
+        fs::remove_file(layer.join(".ready")).unwrap();
+        drop(start((MIB, MIB), None));
+        assert!(layer.join(".ready").is_file());
+        fs::remove_dir_all(data).unwrap();
     }
 
     // spec: HOST-SES-15
@@ -770,11 +981,11 @@ mod tests {
         let path = temp.join("module.dll");
         let bytes = [42; 16384];
         let entry = Entry {
-            name: "module.dll",
+            name: "module.dll".into(),
             len: bytes.len(),
             hash: digest(&bytes),
             pinned: false,
-            deps: &[],
+            deps: Vec::new(),
         };
         let file = open_private(&path).unwrap();
         file.set_len(bytes.len() as u64).unwrap();

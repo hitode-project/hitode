@@ -71,6 +71,11 @@ impl Asm {
         self.labels[label.0] = Some(self.words.len());
     }
 
+    /// Whether an unresolved branch or address names the label.
+    pub fn refers(&self, label: Label) -> bool {
+        self.fixups.iter().any(|&(_, to, _)| to == label)
+    }
+
     fn refer(&mut self, label: Label, fixup: Fixup) {
         self.fixups.push((self.words.len(), label, fixup));
         self.words.push(0);
@@ -125,6 +130,10 @@ impl Asm {
     /// Finds out-of-range bit tests. Re-emit with those branches widened
     /// so all users of code offsets see the same layout.
     pub fn widen_bit_tests(&mut self) -> bool {
+        // Even a branch to the label just past the buffer fits.
+        if self.bit_tests == 0 || self.words.len() < 8192 {
+            return false;
+        }
         let mut changed = false;
         for &(at, label, fixup) in &self.fixups {
             if let Fixup::Tbz(_, _, _, index) = fixup {

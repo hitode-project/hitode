@@ -1,6 +1,9 @@
 //! Build entry points and reusable Tier-1 translation buffers (A64A-ROLE-4).
 
 #[cfg(native)]
+pub(crate) mod workers;
+
+#[cfg(native)]
 mod pool;
 #[cfg(native)]
 pub(super) use pool::{Compiler, Job, JobForm, Request, ResidentForm, ResidentRecovery, Task};

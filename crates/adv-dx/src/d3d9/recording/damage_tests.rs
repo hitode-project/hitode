@@ -23,14 +23,14 @@ fn quad_deep(f: &mut Fixture, x: f32, z: f32, color: [f32; 4]) -> fixed::Draw {
 }
 fn bounds(f: &mut Fixture, d: fixed::Draw) -> Rect {
     let pointer = f.device;
-    let e = env(f);
-    damage::bounds(&e, device(&e, pointer).unwrap(), &Operation::Draw(d))
+    f.m.with_service_env(|e| damage::bounds(e, device(e, pointer).unwrap(), &Operation::Draw(d)))
 }
 fn recorded_bounds(f: &mut Fixture) -> Rect {
     let pointer = f.device;
-    let e = env(f);
-    let d = device(&e, pointer).unwrap();
-    damage::bounds(&e, d, d.frame.commands().last().unwrap())
+    f.m.with_service_env(|e| {
+        let d = device(e, pointer).unwrap();
+        damage::bounds(e, d, d.frame.commands().last().unwrap())
+    })
 }
 
 #[test]
@@ -80,7 +80,11 @@ fn check_sparse_constants(verify: bool) {
             let owner = id(&mut f);
             let e = env(&mut f);
             // Mutate unused registers in every bank, including nonfinite float bits.
-            let Some(Payload::Device(d)) = com(&e).get_identity_mut(&mut e.sys.objects, owner)
+            let Some(Payload::Device(d)) = e
+                .ext
+                .get::<State>()
+                .com
+                .get_identity_mut(&mut e.sys.objects, owner)
             else {
                 unreachable!()
             };
@@ -106,7 +110,7 @@ fn check_sparse_constants(verify: bool) {
             };
         }
         let pointer = f.device;
-        draw_keys.push(draw_key(&env(&mut f), pointer));
+        draw_keys.push(draw_key(&mut env(&mut f), pointer));
         clear(&mut f, 0xff000000);
         f.okay("IDirect3DDevice9::BeginScene", &[f.device]);
         f.okay(
@@ -116,9 +120,8 @@ fn check_sparse_constants(verify: bool) {
         f.okay("IDirect3DDevice9::EndScene", &[f.device]);
         keys.push(command_keys(&mut env(&mut f), pointer));
         frame_bounds.push(recorded_bounds(&mut f));
-        let (mut full, state) = {
-            let e = env(&mut f);
-            let device = device(&e, pointer).unwrap();
+        let (mut full, state) = f.m.with_service_env(|e| {
+            let device = device(e, pointer).unwrap();
             let hot = device.hot.borrow();
             let Operation::Draw(d) = device.frame.commands().last().unwrap() else {
                 unreachable!()
@@ -142,7 +145,7 @@ fn check_sparse_constants(verify: bool) {
             Arc::make_mut(&mut full).pixel_constants.booleans =
                 hot.shaders.pixel_constants.booleans.map(|b| [b, 0, 0, 0]);
             let full_bounds = damage::bounds(
-                &e,
+                e,
                 device,
                 &Operation::Draw(fixed::Draw {
                     target: d.target.clone(),
@@ -159,7 +162,7 @@ fn check_sparse_constants(verify: bool) {
             );
             assert_eq!(full_bounds, *frame_bounds.last().unwrap());
             (full, d.state)
-        };
+        });
         Arc::make_mut(&mut full).program.constants = [adv_device::constants::ConstantUsage::ALL; 2];
         let mut gpu = f.m.ext.get_mut::<State>().gpu.take().unwrap();
         let target = gpu
@@ -442,7 +445,9 @@ fn padded_depth_and_stencil_clears_keep_local_redraw_pixel_exact() {
                         [1., if index == 0 { n as f32 / 8. } else { 0. }, 0., 1.],
                     );
                     let device = f.device;
-                    d.target = depth::attach(&env(&mut f), device, d.target).unwrap();
+                    d.target =
+                        f.m.with_service_env(|e| depth::attach(e, device, d.target))
+                            .unwrap();
                     if mode == 1 {
                         d.state.depth = Some(Compare::Less);
                         d.state.depth_write = true;
@@ -507,7 +512,9 @@ fn clipped_partial_attachment_clears_preserve_values_seen_by_a_larger_target() {
         clear(&mut f, 0xff000000);
         let target = f.target(large);
         let device = f.device;
-        let target = depth::attach(&env(&mut f), device, target).unwrap();
+        let target =
+            f.m.with_service_env(|e| depth::attach(e, device, target))
+                .unwrap();
         for stencil in [false, true] {
             let mut d = draw(&mut f);
             d.target = target.clone();
@@ -615,30 +622,32 @@ fn repeated_partial_clear_overwrites_its_region_without_accumulating_damage() {
             let owner = id(&mut f);
             let target = f.target(f.back);
             let pointer = f.device;
-            let e = env(&mut f);
-            let writes = key::outputs(&e, device(&e, pointer).unwrap());
-            let outcome = record(
-                &mut env(&mut f),
-                owner,
-                Operation::Clear {
-                    target,
-                    outputs: writes,
-                    rectangle: Rect {
-                        x,
-                        y: 3,
-                        w: 2,
-                        h: 2,
+            let writes =
+                f.m.with_service_env(|e| key::outputs(e, device(e, pointer).unwrap()));
+            let outcome = crate::run_service_with(&mut env(&mut f), |e| {
+                record(
+                    e,
+                    owner,
+                    Operation::Clear {
+                        target,
+                        outputs: writes,
+                        rectangle: Rect {
+                            x,
+                            y: 3,
+                            w: 2,
+                            h: 2,
+                        },
+                        color: Some([
+                            f64::from((color >> 16) & 255) / 255.,
+                            f64::from((color >> 8) & 255) / 255.,
+                            f64::from(color & 255) / 255.,
+                            1.,
+                        ]),
+                        depth: None,
+                        stencil: None,
                     },
-                    color: Some([
-                        f64::from((color >> 16) & 255) / 255.,
-                        f64::from((color >> 8) & 255) / 255.,
-                        f64::from(color & 255) / 255.,
-                        1.,
-                    ]),
-                    depth: None,
-                    stencil: None,
-                },
-            );
+                )
+            });
             assert_eq!(f.finish(outcome), 0);
             present(&mut f);
             frames.push(latest(&mut f));
@@ -755,8 +764,7 @@ fn verification_checks_outside_changed_bounds_and_reads_presented_rotation_slot(
     assert_eq!(f.m.ext.get::<State>().frames.verification_mismatches, 0);
     // A pixel outside the changed quad's damage cell.
     let pointer = f.device;
-    device_mut(&mut env(&mut f), pointer)
-        .unwrap()
+    device_of_mut(&mut f, pointer)
         .chain
         .verified
         .as_mut()
@@ -899,7 +907,9 @@ fn depth_shared_by_two_slots_clips_color_and_keeps_depth_exact() {
                 let mut d = quad_deep(&mut f, 2. + index as f32 * 4., z, [1., green, 0., 1.]);
                 if tested {
                     let device = f.device;
-                    d.target = depth::attach(&env(&mut f), device, d.target).unwrap();
+                    d.target =
+                        f.m.with_service_env(|e| depth::attach(e, device, d.target))
+                            .unwrap();
                     d.state.depth = Some(Compare::Equal);
                 }
                 record_draw(&mut f, d);
@@ -934,7 +944,11 @@ fn sampled_target_changes_damage_the_consuming_draw_and_copy_clips_keep_offsets(
     let owner = id(&mut f);
     let resource = {
         let e = env(&mut f);
-        com(&e).identity::<Payload>(&e.sys.objects, source).unwrap()
+        e.ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.sys.objects, source.into())
+            .unwrap()
     };
     let target = f.target(source);
     let mut keys = Vec::new();
@@ -944,7 +958,10 @@ fn sampled_target_changes_damage_the_consuming_draw_and_copy_clips_keep_offsets(
         f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
         clear(&mut f, 0xff000000);
         if let Some(Payload::Device(d)) =
-            com(&env(&mut f)).get_identity_mut(&mut f.m.sys.objects, owner)
+            f.m.ext
+                .get::<State>()
+                .com
+                .get_identity_mut(&mut f.m.sys.objects, owner)
         {
             d.hot.borrow_mut().texture = Some(resource);
         }
@@ -952,12 +969,7 @@ fn sampled_target_changes_damage_the_consuming_draw_and_copy_clips_keep_offsets(
         d.image = Some(target.image.clone());
         d.state.texture_op = TextureOp::Texture;
         record_draw(&mut f, d);
-        keys.push(
-            frame(&mut env(&mut f), owner)
-                .core
-                .command_identities
-                .clone(),
-        );
+        keys.push(frame_of(&mut f, owner).core.command_identities.clone());
         present(&mut f);
     }
     assert_ne!(keys[0], keys[1]);
@@ -1100,8 +1112,7 @@ fn programmable_clipped_replay_matches_full_shader_execution() {
         gpu.clear(&target, Some([0., 0., 0., 1.]), None).unwrap();
         {
             let pointer = f.device;
-            let e = env(&mut f);
-            let d = device(&e, pointer).unwrap();
+            let d = device_of(&f, pointer);
             let Operation::Draw(d) = d.frame.commands().last().unwrap() else {
                 panic!("recorded shader draw");
             };
@@ -1141,9 +1152,13 @@ fn composite_fixture(verify: bool) -> (Fixture, Composite) {
     });
     f.okay("IDirect3DDevice9::Reset", &[f.device, parameters]);
     let pointer = f.device;
-    let e = env(&mut f);
-    let back = device(&e, pointer).unwrap().chain.back_buffer.unwrap();
-    let Some(Payload::Resource(r)) = com(&e).get_identity(&e.sys.objects, back) else {
+    let back = device_of(&f, pointer).chain.back_buffer.unwrap();
+    let Some(Payload::Resource(r)) =
+        f.m.ext
+            .get::<State>()
+            .com
+            .get_identity(&f.m.sys.objects, back)
+    else {
         unreachable!()
     };
     f.back = r.pointer;
@@ -1427,14 +1442,17 @@ fn intermittent_uploads_keep_texture_and_depth_composition_local() {
                     let target = f.target(surface);
                     let owner = id(f);
                     let e = env(f);
-                    let resource = com(&e)
-                        .identity::<Payload>(&e.sys.objects, texture)
+                    let resource = e
+                        .ext
+                        .get::<State>()
+                        .com
+                        .identity::<Payload>(&e.sys.objects, texture.into())
                         .unwrap();
                     let bytes = color.repeat((rectangle.w * rectangle.h) as usize);
                     let key = hash(&bytes) as u64;
                     assert!(matches!(
-                        record(
-                            &mut env(f),
+                        f.m.with_service_env(|e| record(
+                            e,
                             owner,
                             Operation::Upload {
                                 resource,
@@ -1445,8 +1463,8 @@ fn intermittent_uploads_keep_texture_and_depth_composition_local() {
                                 rectangle,
                                 guest: None,
                             }
-                        ),
-                        Outcome::Return(0)
+                        )),
+                        ServiceOutcome::Return(0)
                     ));
                 }
                 f.okay(
@@ -1455,7 +1473,9 @@ fn intermittent_uploads_keep_texture_and_depth_composition_local() {
                 );
                 let mut textured = draw(f);
                 let device = f.device;
-                textured.target = depth::attach(&env(f), device, textured.target).unwrap();
+                textured.target =
+                    f.m.with_service_env(|e| depth::attach(e, device, textured.target))
+                        .unwrap();
                 textured.image = Some(f.image(surface));
                 textured.state = DrawState::new(64, 48);
                 textured.state.topology = Topology::TriangleStrip;
@@ -1509,46 +1529,53 @@ fn repeated_full_upload_keeps_cursor_damage_local() {
         let target = f.target(surface);
         let owner = id(f);
         let e = env(f);
-        let resource = com(&e)
-            .identity::<Payload>(&e.sys.objects, texture)
+        let resource = e
+            .ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.sys.objects, texture.into())
             .unwrap();
-        let state = f.m.ext.get_mut::<State>();
-        let (pixels, pitch) = format::snapshot(
-            &f.m.cpu,
-            state.gpu.as_mut().unwrap(),
-            &mut state.upload_admission,
-            &mut state.upload_scratch,
-            (21, address, 64 * 4),
-            (64, 48),
-            (
-                &target.image,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: 64,
-                    h: 48,
+        let (pixels, pitch) = f.m.with_service_env(|e| {
+            let state = e.ext.get_mut::<State>();
+            format::snapshot(
+                e.vm.mem(),
+                state.gpu.as_mut().unwrap(),
+                &mut state.upload_admission,
+                &mut state.upload_scratch,
+                (21, u64::from(address), 64 * 4),
+                (64, 48),
+                (
+                    &target.image,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: 64,
+                        h: 48,
+                    },
+                ),
+            )
+            .unwrap()
+        });
+        let result = crate::run_service_with(&mut env(f), |e| {
+            record(
+                e,
+                owner,
+                Operation::Upload {
+                    resource,
+                    level: Some(0),
+                    target,
+                    pixels,
+                    pitch,
+                    rectangle: Rect {
+                        x: 0,
+                        y: 0,
+                        w: 64,
+                        h: 48,
+                    },
+                    guest: None,
                 },
-            ),
-        )
-        .unwrap();
-        let result = record(
-            &mut env(f),
-            owner,
-            Operation::Upload {
-                resource,
-                level: Some(0),
-                target,
-                pixels,
-                pitch,
-                rectangle: Rect {
-                    x: 0,
-                    y: 0,
-                    w: 64,
-                    h: 48,
-                },
-                guest: None,
-            },
-        );
+            )
+        });
         assert_eq!(f.finish(result), 0);
         composite(f, c, texture, f.back, c.full, true);
         let cursor = quad(f, 1. + n as f32, [1.; 4]);
@@ -1565,7 +1592,7 @@ fn copy_presentation_preserves_local_damage_and_rebases_changed_rectangles() {
         let mut f = fixture();
         f.m.ext.get_mut::<State>().verify_frames = verify;
         let pointer = f.device;
-        let mut parameters = device(&env(&mut f), pointer).unwrap().chain.parameters;
+        let mut parameters = device_of(&f, pointer).chain.parameters;
         parameters.SwapEffect = swap_effect;
         let parameters = f.packet(parameters);
         f.okay("IDirect3DDevice9::Reset", &[pointer, parameters]);
@@ -1700,7 +1727,9 @@ fn tested(f: &mut Fixture, target: u32, x: f32, z: f32, write: bool, color: [f32
     let mut d = quad_deep(f, x, z, color);
     d.target = f.target(target);
     let device = f.device;
-    d.target = depth::attach(&env(f), device, d.target).unwrap();
+    d.target =
+        f.m.with_service_env(|e| depth::attach(e, device, d.target))
+            .unwrap();
     d.state.depth = Some(Compare::Less);
     d.state.depth_write = write;
     record_draw(f, d);
@@ -1811,7 +1840,9 @@ fn attachment_damage_uses_the_prefix_seen_by_each_draw() {
             }
             let mut d = draw(f);
             let device = f.device;
-            d.target = depth::attach(&env(f), device, d.target).unwrap();
+            d.target =
+                f.m.with_service_env(|e| depth::attach(e, device, d.target))
+                    .unwrap();
             d.state = DrawState::new(64, 48);
             d.state.topology = Topology::TriangleStrip;
             d.state.depth = Some(Compare::Less);
@@ -2039,11 +2070,20 @@ fn verification_busy_readback_retains_the_presented_allocation() {
 fn sample_binding(f: &mut Fixture, surface: Option<u32>) {
     let resource = surface.map(|s| {
         let e = env(f);
-        com(&e).identity::<Payload>(&e.sys.objects, s).unwrap()
+        e.ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.sys.objects, s.into())
+            .unwrap()
     });
     let owner = id(f);
     let e = env(f);
-    let Some(Payload::Device(d)) = com(&e).get_identity_mut(&mut e.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = e
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut e.sys.objects, owner)
+    else {
         unreachable!()
     };
     let mut hot = d.hot.borrow_mut();
@@ -2074,8 +2114,17 @@ fn local_damage_crosses_scaled_copy_and_fixed_or_shader_composition_exactly() {
                         .with_alpha_mode(f.image(middle).alpha_mode());
                 let surface = {
                     let e = env(&mut f);
-                    let identity = com(&e).identity::<Payload>(&e.sys.objects, middle).unwrap();
-                    let Some(Payload::Resource(r)) = com(&e).get_identity(&e.sys.objects, identity)
+                    let identity = e
+                        .ext
+                        .get::<State>()
+                        .com
+                        .identity::<Payload>(&e.sys.objects, middle.into())
+                        .unwrap();
+                    let Some(Payload::Resource(r)) = e
+                        .ext
+                        .get::<State>()
+                        .com
+                        .get_identity(&e.sys.objects, identity)
                     else {
                         unreachable!()
                     };
@@ -2132,8 +2181,13 @@ fn local_damage_crosses_scaled_copy_and_fixed_or_shader_composition_exactly() {
                     let owner = id(&mut f);
                     let resources = {
                         let e = env(&mut f);
-                        [source, middle]
-                            .map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
+                        [source, middle].map(|s| {
+                            e.ext
+                                .get::<State>()
+                                .com
+                                .identity::<Payload>(&e.sys.objects, s.into())
+                                .unwrap()
+                        })
                     };
                     let whole = |w, h| Rect { x: 0, y: 0, w, h };
                     let operation = Operation::Copy {
@@ -2146,8 +2200,8 @@ fn local_damage_crosses_scaled_copy_and_fixed_or_shader_composition_exactly() {
                         levels: [0; 2],
                     };
                     assert!(matches!(
-                        record(&mut env(&mut f), owner, operation),
-                        Outcome::Return(0)
+                        f.m.with_service_env(|e| record(e, owner, operation)),
+                        ServiceOutcome::Return(0)
                     ));
                     f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
                     clear(&mut f, 0xff000000);
@@ -2360,7 +2414,7 @@ fn coalesced_draws_match_logical_plan_and_pixels() {
     ]);
     let mut results = Vec::new();
     for separate_draws in [true, false] {
-        *frame(&mut env(&mut f), owner) = Recording {
+        *frame_of(&mut f, owner) = Recording {
             separate_draws,
             general_draws: separate_draws,
             ..Default::default()
@@ -2408,8 +2462,7 @@ fn coalesced_draws_match_logical_plan_and_pixels() {
             }
         }
         f.okay("IDirect3DDevice9::EndScene", &[d]);
-        let mut e = env(&mut f);
-        let recording = frame(&mut e, owner);
+        let recording = frame_of(&mut f, owner);
         let keys = recording.core.command_identities.clone();
         let versions: Vec<_> = recording.core.contents.versions().collect();
         present(&mut f);
@@ -2472,7 +2525,7 @@ fn fixed_draw_runs_match_general_recording_across_frames() {
     f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 1]);
     let mut reference = Vec::new();
     for general in [true, false] {
-        *frame(&mut env(&mut f), owner) = Recording {
+        *frame_of(&mut f, owner) = Recording {
             separate_draws: general,
             general_draws: general,
             ..Default::default()
@@ -2487,7 +2540,7 @@ fn fixed_draw_runs_match_general_recording_across_frames() {
             // Frames with unused retained preparation go directly through the
             // fixed-layout recorder. Include clipped presentations without an early flush.
             if n >= 2 {
-                frame(&mut env(&mut f), owner).reuse.invalidate();
+                frame_of(&mut f, owner).reuse.invalidate();
             }
             f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
             f.okay("IDirect3DDevice9::BeginScene", &[d]);
@@ -2505,15 +2558,14 @@ fn fixed_draw_runs_match_general_recording_across_frames() {
             }
             f.okay("IDirect3DDevice9::EndScene", &[d]);
             f.okay("IDirect3DDevice9::SetTexture", &[d, 0, 0]);
-            let mut e = env(&mut f);
-            let recorded = frame(&mut e, owner);
+            let recorded = frame_of(&mut f, owner);
             let keys = recorded.core.command_identities.clone();
             let records = recorded.core.damage.recorded();
             let versions: Vec<_> = recorded.core.contents.versions().collect();
             recorded.core.test_plan = Some(Vec::new());
             let published = f.m.ext.get::<Presents>().damage.len();
             present(&mut f);
-            let plan = frame(&mut env(&mut f), owner).core.test_plan.take();
+            let plan = frame_of(&mut f, owner).core.test_plan.take();
             let damage = f.m.ext.get::<Presents>().damage.get(published).cloned();
             let pixels = latest(&mut f);
             let after = f.m.ext.get::<State>().frames;
@@ -2630,17 +2682,16 @@ fn warmed_fixed_draws_allocate_nothing(levels: u32) {
         f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
     }
     let admit = |f: &mut Fixture, bound_stream| {
-        let mut e = env(f);
-        let result = if bound_stream {
-            bound(&mut e, d, 4, 1, 1, |e| {
-                fixed::prepare_bound(e, d, 4, 1, 1, None)
-            })
-        } else {
-            up(&mut e, d, 4, 1, data, 20, |e| {
-                fixed::prepare(e, d, 4, 1, GuestPtr::new(data), 20, None)
-            })
-        };
-        assert!(matches!(result, Outcome::Return(0)));
+        let result = f.m.with_service_env(|e| {
+            if bound_stream {
+                bound(e, d, 4, 1, 1, |e| fixed::prepare_bound(e, d, 4, 1, 1, None))
+            } else {
+                up(e, d, 4, 1, u64::from(data), 20, |e| {
+                    fixed::prepare(e, d, 4, 1, u64::from(data), 20, None)
+                })
+            }
+        });
+        assert!(matches!(result, ServiceOutcome::Return(0)));
     };
     for n in 0..5 {
         let bound_stream = n == 4;
@@ -2649,7 +2700,7 @@ fn warmed_fixed_draws_allocate_nothing(levels: u32) {
         }
         f.okay("IDirect3DDevice9::BeginScene", &[d]);
         clear(&mut f, 0xff000000);
-        frame(&mut env(&mut f), owner).reuse.invalidate();
+        frame_of(&mut f, owner).reuse.invalidate();
         let before = f.m.ext.get::<State>().frames.fast_path_draws;
         // Several reads form a set that a frame's first draw retains.
         let first = usize::from(levels > 1);
@@ -2682,7 +2733,7 @@ fn disjoint_moving_quads_under_shared_damage_coalesce_with_identical_pixels() {
     let vertex = |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0, 1f32.to_bits(), color];
     let mut reference = Vec::new();
     for separate_draws in [true, false] {
-        *frame(&mut env(&mut f), owner) = Recording {
+        *frame_of(&mut f, owner) = Recording {
             separate_draws,
             general_draws: separate_draws,
             ..Default::default()
@@ -2716,12 +2767,11 @@ fn disjoint_moving_quads_under_shared_damage_coalesce_with_identical_pixels() {
                 );
             }
             f.okay("IDirect3DDevice9::EndScene", &[d]);
-            let mut e = env(&mut f);
-            let recorded = frame(&mut e, owner);
+            let recorded = frame_of(&mut f, owner);
             let keys = recorded.core.command_identities.clone();
             recorded.core.test_plan = Some(Vec::new());
             present(&mut f);
-            let plan = frame(&mut env(&mut f), owner).core.test_plan.take();
+            let plan = frame_of(&mut f, owner).core.test_plan.take();
             let image = f.image(f.back);
             let pixels = f.pixels(&image);
             let after = f.m.ext.get::<State>().frames;
@@ -2783,7 +2833,13 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
             // #0: snapshot previous frame's full padded RT before any writes.
             let snap_res = {
                 let e = env(&mut f);
-                [rt, snapshot].map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
+                [rt, snapshot].map(|s| {
+                    e.ext
+                        .get::<State>()
+                        .com
+                        .identity::<Payload>(&e.sys.objects, s.into())
+                        .unwrap()
+                })
             };
             let copy_snap = Operation::Copy {
                 source: f.image(rt),
@@ -2795,15 +2851,16 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
                 levels: [0; 2],
             };
             assert!(matches!(
-                record(&mut env(&mut f), owner, copy_snap),
-                Outcome::Return(0)
+                f.m.with_service_env(|e| record(e, owner, copy_snap)),
+                ServiceOutcome::Return(0)
             ));
             // #1: partial clear of logical 16x12 view inside 32x24 padded RT.
             f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, rt]);
             let pointer = f.device;
-            let e = env(&mut f);
+            let clear_outputs =
+                f.m.with_service_env(|e| key::outputs(e, device(e, pointer).unwrap()));
             let clear_op = Operation::Clear {
-                outputs: key::outputs(&e, device(&e, pointer).unwrap()),
+                outputs: clear_outputs,
                 target: f.target(rt),
                 rectangle: view,
                 color: Some([
@@ -2816,8 +2873,8 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
                 stencil: None,
             };
             assert!(matches!(
-                record(&mut env(&mut f), owner, clear_op),
-                Outcome::Return(0)
+                f.m.with_service_env(|e| record(e, owner, clear_op)),
+                ServiceOutcome::Return(0)
             ));
             // #2 & #3: draws inside the cleared 16x12 region on the 32x24 RT.
             let mut q1 = quad(&mut f, 2., [0.2, 0.4, 0.8, 1.]);
@@ -2852,7 +2909,13 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
             let back = f.back;
             let back_res = {
                 let e = env(&mut f);
-                [rt, back].map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
+                [rt, back].map(|s| {
+                    e.ext
+                        .get::<State>()
+                        .com
+                        .identity::<Payload>(&e.sys.objects, s.into())
+                        .unwrap()
+                })
             };
             let copy_back = Operation::Copy {
                 source: f.image(rt),
@@ -2864,8 +2927,8 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
                 levels: [0; 2],
             };
             assert!(matches!(
-                record(&mut env(&mut f), owner, copy_back),
-                Outcome::Return(0)
+                f.m.with_service_env(|e| record(e, owner, copy_back)),
+                ServiceOutcome::Return(0)
             ));
             present(&mut f);
             let after = f.m.ext.get::<State>().frames;
@@ -2936,7 +2999,7 @@ fn alternating_blends_coalesce_only_past_disjoint_draws() {
     for (stacked, expected) in [(false, 2), (true, 24)] {
         let mut frames = Vec::new();
         for separate_draws in [true, false] {
-            *frame(&mut env(&mut f), owner) = Recording {
+            *frame_of(&mut f, owner) = Recording {
                 separate_draws,
                 ..Default::default()
             };

@@ -1,8 +1,9 @@
 """Stage the pinned Wine installation for the player, keeping the input intact.
+win64_dist.py trims the modules of the downloadable Win64 layer the same way.
 
 Usage: python3 tools/wine/compact.py DIST CACHE
-Prints the staged directory. Only linked PE32 files with the pinned MinGW
-symbol layout are eligible. Keep the original distribution for build tools.
+Prints the staged directory. Only linked PE32 and PE32+ files with the pinned
+MinGW symbol layout are eligible. Keep the original distribution for build tools.
 """
 import hashlib
 from pathlib import Path
@@ -28,13 +29,22 @@ def compact(data: bytes) -> bytes:
     if len(data) < 64 or data[:2] != b"MZ":
         return data
     pe = struct.unpack_from("<I", data, 60)[0]
-    if pe < 64 or pe + 248 > len(data) or data[pe:pe + 6] != b"PE\0\0L\x01":
+    if pe < 64 or pe + 24 > len(data):
+        return data
+    signature = data[pe:pe + 6]
+    if signature == b"PE\0\0L\x01":
+        expected_optional, expected_magic, dir_offset = 224, b"\x0b\x01", 96
+    elif signature == b"PE\0\0d\x86":
+        expected_optional, expected_magic, dir_offset = 240, b"\x0b\x02", 112
+    else:
+        return data
+    if pe + 24 + expected_optional > len(data):
         return data
     count, start, number, optional = struct.unpack_from("<HxxxxIIH", data, pe + 6)
-    if not start or not number or optional != 224 or data[pe + 24:pe + 26] != b"\x0b\x01":
+    if not start or not number or optional != expected_optional or data[pe + 24:pe + 26] != expected_magic:
         return data
     # Don't touch signed images, external debug records or overlays.
-    directories = pe + 24 + 96
+    directories = pe + 24 + dir_offset
     if any(data[directories + 8*i:directories + 8*i + 8] != bytes(8) for i in (4, 6)):
         return data
     strings = start + 18 * number
@@ -67,21 +77,18 @@ def compact(data: bytes) -> bytes:
     return bytes(result)
 
 
-def stage(source: Path, cache: Path) -> Path:
-    key = hashlib.sha256(Path(__file__).read_bytes() + Path(identity.__file__).read_bytes())
-    for path in sorted(source.rglob("*")):
-        key.update(path.relative_to(source).as_posix().encode() + b"\0")
-        if path.is_file():
-            key.update(hashlib.sha256(path.read_bytes()).digest())
-    target = cache / key.hexdigest()
-    if target.is_dir():
-        return target
-    cache.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=cache) as tmp:
-        root = Path(tmp) / "player"
-        shutil.copytree(source, root)
-        for path in (root / identity.MODULES).iterdir():
-            table = root / identity.OUTPUT / (path.name.lower() + ".tsv")
+def trim(root: Path) -> None:
+    """Compact the modules of both widths under `root` in place, with the identity
+    table of each."""
+    for modules_dir, output_dir in (
+        (identity.MODULES, identity.OUTPUT),
+        (identity.MODULES64, identity.OUTPUT64),
+    ):
+        modules_root = root / modules_dir
+        if not modules_root.is_dir():
+            continue
+        for path in modules_root.iterdir():
+            table = root / output_dir / (path.name.lower() + ".tsv")
             if not table.is_file():
                 continue
             original = path.read_bytes()
@@ -100,6 +107,22 @@ def stage(source: Path, cache: Path) -> Path:
                 raise ValueError(f"{path.name}: mismatched Wine identity")
             path.write_bytes(packed)
             table.write_bytes(b"%016x\n" % identity.fnv1a64(packed[:after.headers]) + rows)
+
+
+def stage(source: Path, cache: Path) -> Path:
+    key = hashlib.sha256(Path(__file__).read_bytes() + Path(identity.__file__).read_bytes())
+    for path in sorted(source.rglob("*")):
+        key.update(path.relative_to(source).as_posix().encode() + b"\0")
+        if path.is_file():
+            key.update(hashlib.sha256(path.read_bytes()).digest())
+    target = cache / key.hexdigest()
+    if target.is_dir():
+        return target
+    cache.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        root = Path(tmp) / "player"
+        shutil.copytree(source, root)
+        trim(root)
         try:
             root.rename(target)
         except OSError:

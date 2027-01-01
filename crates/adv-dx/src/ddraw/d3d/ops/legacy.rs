@@ -115,8 +115,10 @@ impl Calls<'_> {
                 let canonical = |pointer| {
                     com.identity::<ddraw::ComState>(self.objects, pointer)
                         .and_then(|id| com.canonical(self.objects, id))
+                        .map(|p| p as u32)
                 };
-                let (Some(a), Some(b)) = (canonical(args[1]), canonical(args[2])) else {
+                let (Some(a), Some(b)) = (canonical(args[1].into()), canonical(args[2].into()))
+                else {
                     return Ok(INVALID);
                 };
                 let Some(device) = device_mut(self.draw, self.objects, this) else {
@@ -225,7 +227,8 @@ impl Calls<'_> {
     fn next_attachment(&mut self, method: &str, args: &[u32]) -> Result<u32, CallError> {
         let com = self.draw.com.unwrap();
         let list = if method == "NextLight" {
-            let Some(Object::Viewport { lights, .. }) = com.get::<Object>(self.objects, args[0])
+            let Some(Object::Viewport { lights, .. }) =
+                com.get::<Object>(self.objects, args[0].into())
             else {
                 return Ok(INVALID);
             };
@@ -249,7 +252,7 @@ impl Calls<'_> {
         .unwrap_or(0);
         self.memory.arg_put_u32(args[2], item)?;
         if item != 0 {
-            com.add_ref::<Object>(self.objects, item);
+            com.add_ref::<Object>(self.objects, item.into());
         }
         Ok(0)
     }
@@ -263,7 +266,7 @@ impl Calls<'_> {
         }
         let com = self.draw.com.unwrap();
         let Some(Object::Viewport { value, lights, .. }) =
-            com.get::<Object>(self.objects, viewport)
+            com.get::<Object>(self.objects, viewport.into())
         else {
             return Ok(INVALID);
         };
@@ -289,7 +292,9 @@ impl Calls<'_> {
         let lights: Vec<_> = lights
             .iter()
             .filter_map(|&pointer| {
-                let Object::Light { value, .. } = com.get::<Object>(self.objects, pointer)? else {
+                let Object::Light { value, .. } =
+                    com.get::<Object>(self.objects, pointer.into())?
+                else {
                     return None;
                 };
                 let mut words = [0; 26];
@@ -321,7 +326,7 @@ impl Calls<'_> {
             depth,
             value,
             ..
-        }) = com.get_mut::<Object>(self.objects, args[0])
+        }) = com.get_mut::<Object>(self.objects, args[0].into())
         else {
             return Ok(INVALID);
         };
@@ -337,13 +342,13 @@ impl Calls<'_> {
                 let previous = *depth;
                 if args[1] != 0
                     && com
-                        .add_ref::<ddraw::ComState>(self.objects, args[1])
+                        .add_ref::<ddraw::ComState>(self.objects, args[1].into())
                         .is_none()
                 {
                     return Ok(INVALID);
                 }
                 if let Some(Object::Viewport { depth, .. }) =
-                    com.get_mut::<Object>(self.objects, args[0])
+                    com.get_mut::<Object>(self.objects, args[0].into())
                 {
                     *depth = args[1];
                 }
@@ -361,8 +366,8 @@ impl Calls<'_> {
                 let pointer = if depth == 0 {
                     0
                 } else {
-                    match com.query::<ddraw::ComState>(self.objects, depth, iid) {
-                        Ok(pointer) => pointer,
+                    match com.query::<ddraw::ComState>(self.objects, depth.into(), iid) {
+                        Ok(pointer) => pointer as u32,
                         Err(_) => return Ok(INVALID),
                     }
                 };
@@ -390,7 +395,7 @@ impl Calls<'_> {
                 }
                 let color = dev
                     .material_for_handle(background_value)
-                    .and_then(|pointer| com.get::<Object>(self.objects, pointer))
+                    .and_then(|pointer| com.get::<Object>(self.objects, pointer.into()))
                     .and_then(|object| match object {
                         Object::Material(words) => Some(super::process::argb(
                             words[1..5]
@@ -447,8 +452,11 @@ impl Calls<'_> {
                     let Some(pointer) = dev.material_for_handle(value) else {
                         return Ok(INVALID);
                     };
-                    let Some(Object::Material(words)) =
-                        self.draw.com.unwrap().get::<Object>(self.objects, pointer)
+                    let Some(Object::Material(words)) = self
+                        .draw
+                        .com
+                        .unwrap()
+                        .get::<Object>(self.objects, pointer.into())
                     else {
                         return Ok(INVALID);
                     };

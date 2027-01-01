@@ -203,7 +203,7 @@ pub(super) fn iteration(func: &Func, costs: &[BlockCost]) -> Iteration {
     Iteration {
         words: total.words,
         retired: total.retired as u32,
-        pcs,
+        pcs: pcs.into_iter().map(super::pc32).collect(),
     }
 }
 

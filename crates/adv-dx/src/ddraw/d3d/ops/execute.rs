@@ -72,7 +72,8 @@ impl Calls<'_> {
 
     pub(super) fn execute_buffer(&mut self, method: &str, args: &[u32]) -> Result<u32, CallError> {
         let com = self.draw.com.unwrap();
-        let Some(Object::ExecuteBuffer(buffer)) = com.get_mut::<Object>(self.objects, args[0])
+        let Some(Object::ExecuteBuffer(buffer)) =
+            com.get_mut::<Object>(self.objects, args[0].into())
         else {
             return Ok(INVALID);
         };
@@ -131,7 +132,8 @@ impl Calls<'_> {
     ) -> Result<u32, CallError> {
         let [this, pointer, viewport, flags] = <[u32; 4]>::try_from(args).unwrap();
         let com = self.draw.com.unwrap();
-        let Some(Object::ExecuteBuffer(buffer)) = com.get::<Object>(self.objects, pointer) else {
+        let Some(Object::ExecuteBuffer(buffer)) = com.get::<Object>(self.objects, pointer.into())
+        else {
             return Ok(INVALID);
         };
         if buffer.locked {
@@ -167,7 +169,7 @@ impl Calls<'_> {
         let mut extent = dev.legacy.execute_extent;
         let view = dev.state.as_ref().unwrap().fixed.viewport.rect;
         let Object::Viewport { value, value2, .. } =
-            com.get::<Object>(self.objects, viewport).unwrap()
+            com.get::<Object>(self.objects, viewport.into()).unwrap()
         else {
             unreachable!()
         };
@@ -419,7 +421,9 @@ impl Calls<'_> {
         if pick.is_some() {
             dev.legacy.picked = picked;
         }
-        if let Some(Object::ExecuteBuffer(buffer)) = com.get_mut::<Object>(self.objects, pointer) {
+        if let Some(Object::ExecuteBuffer(buffer)) =
+            com.get_mut::<Object>(self.objects, pointer.into())
+        {
             buffer.execute.dsStatus = D3DSTATUS {
                 dwFlags: 0,
                 dwStatus: status,

@@ -6,11 +6,14 @@ mod multi_stream_tests;
 
 fn setup(env: &mut Env<'_>) -> (u32, Id) {
     let (device, id, _, resource) = super::super::tests::setup(env);
-    let dead = com(env)
+    let dead = env
+        .ext
+        .get::<State>()
+        .com
         .release_internal(&mut env.sys.objects, resource)
         .unwrap()
         .unwrap();
-    super::super::destroy(env, dead);
+    env.with_service_env(|e| super::super::destroy(e, dead));
     (device, id)
 }
 
@@ -25,11 +28,19 @@ fn hardware_mode_rejects_software_buffer_usage_before_publishing_or_retaining_pa
         thunk: 0,
     };
     let (device, id) = setup(&mut env);
-    if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
+    if let Some(Payload::Device(d)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, id)
+    {
         d.creation = super::super::creation::State::new(0, 1, 0, 0x42).unwrap();
     }
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
-    let count = env.sys.objects.alias_count(com(&env).namespace());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
+    let count = env
+        .sys
+        .objects
+        .alias_count(env.ext.get::<State>().com.namespace());
     assert_eq!(
         create_vertex(
             &mut env,
@@ -57,8 +68,16 @@ fn hardware_mode_rejects_software_buffer_usage_before_publishing_or_retaining_pa
         INVALID
     );
     assert_eq!(output.read(env.cpu).unwrap(), 0);
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
-    assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), count);
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(1)
+    );
+    assert_eq!(
+        env.sys
+            .objects
+            .alias_count(env.ext.get::<State>().com.namespace()),
+        count
+    );
 }
 
 #[test]
@@ -72,7 +91,7 @@ fn zero_public_binding_resurrects_parent_once_and_unbinding_reclaims_storage() {
         thunk: 0,
     };
     let (device, device_id) = setup(&mut env);
-    let out = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let out = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(
         create_vertex(
             &mut env,
@@ -87,9 +106,20 @@ fn zero_public_binding_resurrects_parent_once_and_unbinding_reclaims_storage() {
         0
     );
     let vb = out.read(env.cpu).unwrap();
-    let storage = buffer(&env, vb).unwrap().storage;
-    let id = com(&env).identity::<Payload>(&env.sys.objects, vb).unwrap();
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(2));
+    let storage = env.with_service_env(|e| buffer(e, vb).unwrap().storage) as u32;
+    let id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, vb.into())
+        .unwrap();
+    assert_eq!(
+        env.ext
+            .get::<State>()
+            .com
+            .references(&env.sys.objects, device_id),
+        Some(2)
+    );
     assert_eq!(
         set_stream(
             &mut env,
@@ -101,10 +131,16 @@ fn zero_public_binding_resurrects_parent_once_and_unbinding_reclaims_storage() {
         ),
         0
     );
-    assert_eq!(release(&mut env, vb), 0);
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(1));
-    let offset = GuestPtr::new(alloc(&mut env, 4).unwrap());
-    let stride = GuestPtr::new(alloc(&mut env, 4).unwrap());
+    assert_eq!(env.with_service_env(|e| release(e, vb)), 0);
+    assert_eq!(
+        env.ext
+            .get::<State>()
+            .com
+            .references(&env.sys.objects, device_id),
+        Some(1)
+    );
+    let offset = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
+    let stride = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(
         get_stream(&mut env, GuestPtr::new(device), 15, out, offset, stride),
         0
@@ -117,8 +153,14 @@ fn zero_public_binding_resurrects_parent_once_and_unbinding_reclaims_storage() {
         ),
         (vb, 4, 20)
     );
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(2));
-    assert_eq!(release(&mut env, vb), 0);
+    assert_eq!(
+        env.ext
+            .get::<State>()
+            .com
+            .references(&env.sys.objects, device_id),
+        Some(2)
+    );
+    assert_eq!(env.with_service_env(|e| release(e, vb)), 0);
     assert_eq!(
         set_stream(
             &mut env,
@@ -130,7 +172,13 @@ fn zero_public_binding_resurrects_parent_once_and_unbinding_reclaims_storage() {
         ),
         0
     );
-    assert!(com(&env).get_identity(&env.sys.objects, id).is_none());
+    assert!(
+        env.ext
+            .get::<State>()
+            .com
+            .get_identity(&env.sys.objects, id)
+            .is_none()
+    );
     let heap = env.ext.get_mut::<Heaps>();
     let handle = heap.process_heap;
     assert_eq!(heap.size(env.cpu, handle, storage), None);
@@ -162,7 +210,7 @@ fn invalid_lock_output_or_range_does_not_change_existing_locks_or_memory() {
         thunk: 0,
     };
     let (device, _) = setup(&mut env);
-    let out = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let out = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(
         create_vertex(
             &mut env,
@@ -197,10 +245,10 @@ fn invalid_lock_output_or_range_does_not_change_existing_locks_or_memory() {
         assert_eq!(out.read(env.cpu).unwrap(), address);
     }
     assert_eq!(env.cpu.read_u32(0x550000).unwrap(), 0xaabbccdd);
-    assert_eq!(buffer(&env, vb).unwrap().locks, 1);
-    assert_eq!(unlock(&mut env, vb, Kind::Vertex), 0);
-    assert_eq!(unlock(&mut env, vb, Kind::Vertex), 0);
-    assert_eq!(buffer(&env, vb).unwrap().locks, 0);
+    assert_eq!(env.with_service_env(|e| buffer(e, vb).unwrap().locks), 1);
+    assert_eq!(env.with_service_env(|e| unlock(e, vb, Kind::Vertex)), 0);
+    assert_eq!(env.with_service_env(|e| unlock(e, vb, Kind::Vertex)), 0);
+    assert_eq!(env.with_service_env(|e| buffer(e, vb).unwrap().locks), 0);
 }
 
 #[test]
@@ -217,8 +265,8 @@ fn getter_validates_every_output_before_retain_or_partial_publication() {
         thunk: 0,
     };
     let (device, device_id) = setup(&mut env);
-    let out = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
-    let offset = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let out = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
+    let offset = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(
         create_vertex(
             &mut env,
@@ -237,7 +285,7 @@ fn getter_validates_every_output_before_retain_or_partial_publication() {
         set_stream(&mut env, GuestPtr::new(device), 0, GuestPtr::new(vb), 4, 20),
         0
     );
-    assert_eq!(release(&mut env, vb), 0);
+    assert_eq!(env.with_service_env(|e| release(e, vb)), 0);
     out.write(env.cpu, 0xaaaaaaaa).unwrap();
     offset.write(env.cpu, 0xbbbbbbbb).unwrap();
     assert_eq!(
@@ -259,7 +307,13 @@ fn getter_validates_every_output_before_retain_or_partial_publication() {
         ),
         (0xaaaaaaaa, 0xbbbbbbbb, 0xcccccccc)
     );
-    assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(1));
+    assert_eq!(
+        env.ext
+            .get::<State>()
+            .com
+            .references(&env.sys.objects, device_id),
+        Some(1)
+    );
 }
 
 #[test]
@@ -274,30 +328,47 @@ fn index_decode_preserves_signed_base_and_observes_guest_writes_on_cache_hits() 
         ext: &mut m.ext,
         thunk: 0,
     };
-    let original = decode_indices(&mut env, 0x550000, 101, 3, 1, 3, -1).unwrap();
+    let original = env
+        .with_service_env(|e| decode_indices(e, 0x550000, 101, 3, 1, 3, -1))
+        .unwrap();
     assert_eq!(
         (original.first, original.bytes.as_slice()),
         (0, &[0, 1, 2][..])
     );
-    let shifted = decode_indices(&mut env, 0x550000, 101, 3, 1, 3, 7).unwrap();
+    let shifted = env
+        .with_service_env(|e| decode_indices(e, 0x550000, 101, 3, 1, 3, 7))
+        .unwrap();
     assert_eq!(shifted.first, 8);
     assert_eq!(original.bytes.as_ptr(), shifted.bytes.as_ptr());
     env.cpu.write(0x550000, &[3, 0]).unwrap();
-    let changed = decode_indices(&mut env, 0x550000, 101, 3, 1, 3, -1).unwrap();
+    let changed = env
+        .with_service_env(|e| decode_indices(e, 0x550000, 101, 3, 1, 3, -1))
+        .unwrap();
     assert_eq!(
         (changed.first, changed.bytes.as_slice()),
         (1, &[1, 0, 1][..])
     );
     assert_eq!(original.bytes.as_slice(), &[0, 1, 2]);
-    assert!(decode_indices(&mut env, 0x550000, 101, 3, 1, 2, -1).is_err());
-    assert!(decode_indices(&mut env, 0x550000, 101, 3, 1, 3, -4).is_err());
-    assert!(decode_indices(&mut env, 0xffff_fffe, 102, 3, 0, 4, 0).is_err());
+    assert!(
+        env.with_service_env(|e| decode_indices(e, 0x550000, 101, 3, 1, 2, -1))
+            .is_err()
+    );
+    assert!(
+        env.with_service_env(|e| decode_indices(e, 0x550000, 101, 3, 1, 3, -4))
+            .is_err()
+    );
+    assert!(
+        env.with_service_env(|e| decode_indices(e, 0xffff_fffe, 102, 3, 0, 4, 0))
+            .is_err()
+    );
     let wide: Vec<u8> = [5u32, 0x10, 7]
         .iter()
         .flat_map(|n| n.to_le_bytes())
         .collect();
     env.cpu.write(0x550100, &wide).unwrap();
-    let wide = decode_indices(&mut env, 0x550100, 102, 3, 5, 12, 2).unwrap();
+    let wide = env
+        .with_service_env(|e| decode_indices(e, 0x550100, 102, 3, 5, 12, 2))
+        .unwrap();
     assert_eq!((wide.first, wide.bytes.as_slice()), (7, &[0, 11, 2][..]));
 }
 
@@ -312,7 +383,7 @@ fn zero_indexed_up_frees_zero_public_bindings_and_clears_offset_stride_without_g
         thunk: 0,
     };
     let (device, id) = setup(&mut env);
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(
         create_vertex(
             &mut env,
@@ -327,12 +398,17 @@ fn zero_indexed_up_frees_zero_public_bindings_and_clears_offset_stride_without_g
         0
     );
     let vb = output.read(env.cpu).unwrap();
-    let vb_id = com(&env).identity::<Payload>(&env.sys.objects, vb).unwrap();
+    let vb_id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, vb.into())
+        .unwrap();
     assert_eq!(
         set_stream(&mut env, GuestPtr::new(device), 0, GuestPtr::new(vb), 4, 20),
         0
     );
-    assert_eq!(release(&mut env, vb), 0);
+    assert_eq!(env.with_service_env(|e| release(e, vb)), 0);
     assert_eq!(
         create_index(
             &mut env,
@@ -347,13 +423,23 @@ fn zero_indexed_up_frees_zero_public_bindings_and_clears_offset_stride_without_g
         0
     );
     let ib = output.read(env.cpu).unwrap();
-    let ib_id = com(&env).identity::<Payload>(&env.sys.objects, ib).unwrap();
+    let ib_id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, ib.into())
+        .unwrap();
     assert_eq!(
         set_indices(&mut env, GuestPtr::new(device), GuestPtr::new(ib)),
         0
     );
-    assert_eq!(release(&mut env, ib), 0);
-    if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
+    assert_eq!(env.with_service_env(|e| release(e, ib)), 0);
+    if let Some(Payload::Device(d)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, id)
+    {
         d.hot.borrow_mut().scene = true;
     }
     assert!(matches!(
@@ -371,20 +457,37 @@ fn zero_indexed_up_frees_zero_public_bindings_and_clears_offset_stride_without_g
         ),
         Outcome::Return(0)
     ));
-    assert!(com(&env).get_identity(&env.sys.objects, vb_id).is_none());
-    assert!(com(&env).get_identity(&env.sys.objects, ib_id).is_none());
-    let d = super::super::device(&env, device).unwrap();
-    let hot = d.hot.borrow();
-    assert_eq!(
-        (
-            hot.buffers.streams[0].buffer,
-            hot.buffers.streams[0].offset,
-            hot.buffers.streams[0].stride,
-            hot.buffers.indices
-        ),
-        (None, 0, 0, None)
+    assert!(
+        env.ext
+            .get::<State>()
+            .com
+            .get_identity(&env.sys.objects, vb_id)
+            .is_none()
     );
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
+    assert!(
+        env.ext
+            .get::<State>()
+            .com
+            .get_identity(&env.sys.objects, ib_id)
+            .is_none()
+    );
+    env.with_service_env(|e| {
+        let d = super::super::device(e, device).unwrap();
+        let hot = d.hot.borrow();
+        assert_eq!(
+            (
+                hot.buffers.streams[0].buffer,
+                hot.buffers.streams[0].offset,
+                hot.buffers.streams[0].stride,
+                hot.buffers.indices
+            ),
+            (None, 0, 0, None)
+        );
+    });
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(1)
+    );
     assert!(env.ext.get::<State>().gpu.is_none());
 }
 
@@ -467,16 +570,8 @@ fn d3d9_package_d_stream_frequencies_preserve_stateblocks_and_reset() {
     for block in [all, vertex, recorded] {
         f.okay("IDirect3DStateBlock9::Release", &[block]);
     }
-    let parameters = {
-        let e = Env {
-            context: f.m.sys.current,
-            cpu: &mut f.m.cpu,
-            sys: &mut f.m.sys,
-            ext: &mut f.m.ext,
-            thunk: 0,
-        };
-        device(&e, f.device).unwrap().chain.parameters
-    };
+    let parameters =
+        f.m.with_service_env(|e| device(e, f.device).unwrap().chain.parameters);
     let parameters = f.packet(parameters);
     f.okay("IDirect3DDevice9::Reset", &[f.device, parameters]);
     for stream in 0..16 {

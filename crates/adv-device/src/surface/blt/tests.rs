@@ -40,7 +40,7 @@ impl Pixels {
         for y in 0..h {
             for x in 0..w {
                 let raw = self.data[(y * w + x) as usize].to_le_bytes();
-                m.write(layout.row(x, y), &raw[..bytes]).unwrap();
+                m.write_wide(layout.row(x, y), &raw[..bytes]).unwrap();
             }
         }
         id
@@ -229,7 +229,7 @@ fn a_cpu_write_selects_the_cpu_until_its_cells_are_uploaded() {
     let layout = store
         .cpu_access(src, pixel, Access::Write, &mut memory)
         .unwrap();
-    memory.put_u32(layout.pixels, 0xff112233).unwrap();
+    memory.put_u32_wide(layout.pixels, 0xff112233).unwrap();
     let draws = store.gpu.draw_count();
     store.blt(destination, stretch, &mut memory).unwrap();
     assert_eq!(store.gpu.draw_count(), draws);

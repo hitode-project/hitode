@@ -3,9 +3,10 @@
 //! the front end or a pass, so translation asserts success.
 
 use super::ir::{
-    Block, DomainGuardKind, End, Func, Fused, MAX_DOMAIN_GUARDS, MAX_PLAIN_FACTS, Op, RecordId,
-    Source, Type, Value,
+    Arch, Block, DomainGuardKind, End, FlagKind, Func, Fused, IntUnary, MAX_DOMAIN_GUARDS,
+    MAX_PLAIN_FACTS, Op, RecordId, Source, Type, Value,
 };
+use super::recovery::{IrRecord, Location, Recipe};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
@@ -26,8 +27,8 @@ pub(crate) enum Error {
     /// block that does not end by jumping to heads.
     Commit(Block),
     /// A record activated twice, reading a value not available where it
-    /// is activated, incomplete at an exit, or without EFLAGS at the head
-    /// of a charged arrival.
+    /// is activated, incomplete at an exit, without EFLAGS at the head of a
+    /// charged arrival, or holding state its architecture does not have.
     Record(RecordId),
 }
 
@@ -43,7 +44,13 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
     if let Some(b) = blocks.iter().position(|b| b.end == End::Unset) {
         return Err(Error::Shape(Block(b as u32)));
     }
-    let sources = func.entry.iter().map(|s| s.ty());
+    if !func.entry.iter().all(|&source| names(func.arch, source)) {
+        return Err(Error::Type(Block(0)));
+    }
+    if let Some(id) = func.records.iter().position(|r| !recovers(func, r)) {
+        return Err(Error::Record(RecordId(id as u32)));
+    }
+    let sources = func.entry.iter().map(|s| s.ty_for(func.arch));
     if !sources.eq(blocks[0].params.iter().map(|&p| func.ty(p))) {
         return Err(Error::Type(Block(0)));
     }
@@ -87,13 +94,16 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
         Ok(())
     };
     let mut charged = vec![false; blocks.len()];
-    charged[0] = func.resident;
+    // Such a head leaves to canonical state at an exhausted budget.
+    let leaves = func.resident || func.arch == Arch::Amd64;
+    charged[0] = leaves;
     for target in blocks.iter().flat_map(|b| b.end.targets()) {
-        charged[target.block.0 as usize] |= func.resident && target.charge > 0;
+        charged[target.block.0 as usize] |= leaves && target.charge > 0;
     }
     let mut register_only = vec![false; func.types.len()];
     for (&p, source) in blocks[0].params.iter().zip(&func.entry) {
-        register_only[p.0 as usize] = matches!(source, Source::Reg(_) | Source::FsBase);
+        register_only[p.0 as usize] =
+            matches!(source, Source::Reg(_) | Source::FsBase | Source::GsBase);
     }
     if !func.domain_guards.is_empty()
         && blocks
@@ -205,7 +215,101 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
     effects(func)
 }
 
+/// Whether the architecture has the entry source.
+fn names(arch: Arch, source: Source) -> bool {
+    match (arch, source) {
+        (Arch::I386, Source::Reg(i) | Source::Xmm(i)) => i < 8,
+        (Arch::I386, source) => source != Source::GsBase,
+        (Arch::Amd64, Source::Reg(i) | Source::Xmm(i)) => i < 16,
+        (Arch::Amd64, source) => matches!(
+            source,
+            Source::Eflags | Source::FsBase | Source::GsBase | Source::Mxcsr | Source::Frame { .. }
+        ),
+    }
+}
+
+/// Whether a record holds only state of its architecture, at the types an
+/// AMD64 exit writes back.
+fn recovers(func: &Func, record: &IrRecord) -> bool {
+    let banks = match (func.arch, record.banks()) {
+        (Arch::I386, None) => return true,
+        (Arch::Amd64, Some(banks)) => banks,
+        _ => return false,
+    };
+    let holds = |loc: &Option<Location<Value>>, ty: Type| match loc {
+        None | Some(Location::Constant(_)) => true,
+        Some(Location::At(v)) => func.ty(*v) == ty,
+        Some(Location::Recipe(_)) => false,
+    };
+    let [regs, xmm] = &banks;
+    regs.iter().all(|loc| holds(loc, Type::I64))
+        && xmm.iter().all(|loc| holds(loc, Type::V128))
+        && match record.eflags {
+            None | Some(Location::Constant(_)) => true,
+            Some(Location::Recipe(Recipe::Eflags(v))) => func.ty(v) == Type::Flags,
+            Some(Location::At(v)) => func.ty(v) == Type::I32,
+            Some(Location::Recipe(_)) => false,
+        }
+        && record.x87.is_none()
+        && record.mmx_meta.is_none()
+        && record.mmx.iter().all(Option::is_none)
+        && record.frame.iter().all(|&(_, width, loc)| match loc {
+            Location::Constant(_) => matches!(width, 1 | 2 | 4 | 8),
+            Location::At(v) => stores(func.ty(v), width),
+            Location::Recipe(_) => false,
+        })
+}
+
+/// Whether a value of the type has `width` bytes to store.
+fn stores(ty: Type, width: u8) -> bool {
+    match ty {
+        Type::I32 => matches!(width, 1 | 2 | 4),
+        Type::I64 => matches!(width, 1 | 2 | 4 | 8),
+        Type::F64 => width == 8,
+        Type::V128 => matches!(width, 4 | 8 | 16),
+        Type::Flags => false,
+    }
+}
+
 fn typed(func: &Func, op: &Op) -> bool {
+    typed_operands(func, op) && (func.arch == Arch::I386 || typed_widths(func, op))
+}
+
+/// The widths an AMD64 form adds to the operand types: every producer names
+/// the bytes it reads, because an I32 and an I64 both occur.
+fn typed_widths(func: &Func, op: &Op) -> bool {
+    let ty = |v: Value| func.ty(v);
+    match *op {
+        Op::Load { ty, width, .. } => stores(ty, width),
+        Op::Store { width, value, .. } => stores(ty(value), width),
+        Op::IntUnary(IntUnary::Low32 | IntUnary::High32, a) => ty(a) == Type::I64,
+        Op::IntUnary(
+            IntUnary::Widen
+            | IntUnary::SignWiden
+            | IntUnary::SignExtend8
+            | IntUnary::SignExtend16
+            | IntUnary::ByteSwap
+            | IntUnary::ReverseBits
+            | IntUnary::LeadingZeros,
+            a,
+        ) => ty(a) == Type::I32,
+        Op::Flags {
+            kind, width, a, b, ..
+        } if !kind.floating() => {
+            // A shift reads the low byte of its count.
+            let count = matches!(
+                kind,
+                FlagKind::Shl | FlagKind::Shr | FlagKind::Sar | FlagKind::Rol | FlagKind::Ror
+            );
+            let reads = |v: Value, width: u8| stores(ty(v), width) && ty(v) != Type::V128;
+            reads(a, width) && (!kind.reads_b() || reads(b, if count { 1 } else { width }))
+        }
+        _ => true,
+    }
+}
+
+fn typed_operands(func: &Func, op: &Op) -> bool {
+    let address = func.arch.word();
     let is = |v: Value, ty: Type| func.ty(v) == ty;
     let int_ty = |ty: Type| matches!(ty, Type::I32 | Type::I64);
     let int = |v: Value| matches!(func.ty(v), Type::I32 | Type::I64);
@@ -280,8 +384,8 @@ fn typed(func: &Func, op: &Op) -> bool {
             channels,
             channel,
             ..
-        } => is(addr, Type::I32) && (2..=4).contains(&channels) && channel < channels,
-        Op::VecLoadBcast { addr, .. } => is(addr, Type::I32),
+        } => is(addr, address) && (2..=4).contains(&channels) && channel < channels,
+        Op::VecLoadBcast { addr, .. } => is(addr, address),
         Op::VecFma { a, b, c, .. } => is(a, Type::V128) && is(b, Type::V128) && is(c, Type::V128),
         Op::VecUnary(_, a)
         | Op::VecToInt(_, a)
@@ -295,8 +399,8 @@ fn typed(func: &Func, op: &Op) -> bool {
         | Op::Store { addr, .. }
         | Op::Host(addr)
         | Op::Aligned { addr, .. }
-        | Op::Private { addr, .. }
-        | Op::Expect { value: addr, .. } => is(addr, Type::I32),
+        | Op::Private { addr, .. } => is(addr, address),
+        Op::Expect { value, .. } => is(value, address),
         Op::FrameLoad { ty, base, .. } => (int_ty(ty) || ty == Type::F64) && is(base, Type::I64),
         Op::FrameStore { base, value, .. } => {
             (int(value) || is(value, Type::F64)) && is(base, Type::I64)
@@ -304,7 +408,7 @@ fn typed(func: &Func, op: &Op) -> bool {
         Op::X87Load { bits, single, .. } => is(bits, if single { Type::I32 } else { Type::I64 }),
         Op::SseInput { a, b, .. } => is(a, Type::V128) && b.is_none_or(|b| is(b, Type::V128)),
         Op::Constant(..) | Op::Bits { .. } | Op::Validate | Op::ScopeWritten(_) => true,
-        Op::PlainPage { addr, .. } | Op::PageCross { addr, .. } => is(addr, Type::I32),
+        Op::PlainPage { addr, .. } | Op::PageCross { addr, .. } => is(addr, address),
         Op::DomainGuard { kind, .. } => match kind {
             DomainGuardKind::FpWindow {
                 value,
@@ -320,7 +424,7 @@ fn typed(func: &Func, op: &Op) -> bool {
         },
         Op::FrameDisjoint {
             addr, base, lo, hi, ..
-        } => is(addr, Type::I32) && is(base, Type::I32) && lo < hi,
+        } => is(addr, address) && is(base, address) && lo < hi,
     }
 }
 
@@ -367,7 +471,8 @@ fn effects(func: &Func) -> Result<(), Error> {
             }
             pending = match op {
                 Op::Validate | Op::FpValidate { .. } => false,
-                op => pending || op.floating(),
+                // An AMD64 form masks every exception, so nothing fails later.
+                op => pending || op.floating() && func.arch == Arch::I386,
             };
         }
         if pending && matches!(block.end, End::Exit(_)) {
@@ -483,8 +588,8 @@ pub(super) fn dominates(idom: &[Option<usize>], a: usize, mut b: usize) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use super::super::ir::{FpOp, Head, Op, Source, Target};
-    use super::super::recovery::{IrRecord, Location, X87};
+    use super::super::ir::{FpOp, Head, IntOp, Op, Source, Target};
+    use super::super::recovery::{IrRecord, Location, UpperBank, X87};
     use super::*;
 
     fn record(regs: [Option<Value>; 8]) -> IrRecord {
@@ -506,6 +611,7 @@ mod tests {
             xmm: [Some(Location::Constant(0)); 8],
             mmx: [Some(Location::Constant(0)); 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         }
     }
@@ -721,5 +827,165 @@ mod tests {
         let exit = f.record(record([Some(eax); 8]));
         f.end(join, End::Exit(exit));
         assert_eq!(verify(&f), Err(Error::Undominated(product)));
+    }
+
+    /// An AMD64 head that enters every register and exits with `body`'s
+    /// changes to its record.
+    fn wide(body: impl FnOnce(&mut Func, &[Value], &mut IrRecord)) -> Func {
+        let mut f = Func {
+            arch: Arch::Amd64,
+            ..Func::default()
+        };
+        let head = f.block(None);
+        f.entry = (0..16)
+            .map(Source::Reg)
+            .chain((0..16).map(Source::Xmm))
+            .chain([Source::Eflags, Source::GsBase])
+            .collect();
+        let params: Vec<Value> = f
+            .entry
+            .clone()
+            .into_iter()
+            .map(|source| f.param(head, source.ty_for(Arch::Amd64)))
+            .collect();
+        let at = |i: usize| Some(Location::At(params[i]));
+        let mut state = record([None; 8]);
+        state.eip = 0x1_4000_1000;
+        state.x87 = None;
+        state.mmx = [None; 8];
+        state.eflags = Some(Location::Recipe(Recipe::Eflags(params[32])));
+        state.regs = std::array::from_fn(at);
+        state.xmm = std::array::from_fn(|r| at(16 + r));
+        state.upper = Some(Box::new(UpperBank {
+            regs: std::array::from_fn(|r| at(8 + r)),
+            xmm: std::array::from_fn(|r| at(24 + r)),
+        }));
+        let entry = f.record(state.clone());
+        f.blocks[0].head = Some(Head { record: entry });
+        body(&mut f, &params, &mut state);
+        let exit = f.record(state);
+        f.end(head, End::Exit(exit));
+        f
+    }
+
+    // spec: A64-OPT-6
+    #[test]
+    fn a_wide_record_recovers_both_register_banks() {
+        assert_eq!(verify(&wide(|_, _, _| {})), Ok(()));
+        for bit in [3, 8 + 3, 16 + 3, 24 + 3] {
+            let mut f = wide(|_, _, state| {
+                let upper = state.upper.as_mut().unwrap();
+                match bit / 8 {
+                    0 => state.regs[3] = None,
+                    1 => upper.regs[3] = None,
+                    2 => state.xmm[3] = None,
+                    _ => upper.xmm[3] = None,
+                }
+            });
+            let exit = RecordId(1);
+            assert_eq!(verify(&f), Err(Error::Record(exit)));
+            f.kept = 1 << bit;
+            assert_eq!(verify(&f), Ok(()));
+            // The entry leaves with full state too, at an exhausted budget.
+            f.kept = 0;
+            f.records.swap(0, 1);
+            assert_eq!(verify(&f), Err(Error::Record(RecordId(0))));
+        }
+        // The upper bank's values are uses like any other.
+        let late = wide(|f, params, state| {
+            let sum = f.push(Block(0), Op::Int(IntOp::Add, params[8], params[9]));
+            state.upper.as_mut().unwrap().regs[0] = sum.map(Location::At);
+            f.records[0].upper.as_mut().unwrap().regs[0] = sum.map(Location::At);
+        });
+        assert_eq!(verify(&late), Err(Error::Record(RecordId(0))));
+    }
+
+    // spec: A64-OPT-6
+    #[test]
+    fn a_record_holds_the_state_of_its_architecture() {
+        let exit = Err(Error::Record(RecordId(1)));
+        assert_eq!(verify(&wide(|_, _, state| state.upper = None)), exit);
+        let x87 = record([None; 8]).x87;
+        assert_eq!(verify(&wide(|_, _, state| state.x87 = x87)), exit);
+        let mmx = Some(Location::Constant(0));
+        assert_eq!(verify(&wide(|_, _, state| state.mmx[0] = mmx)), exit);
+        let narrow = |f: &mut Func, params: &[Value], state: &mut IrRecord| {
+            let low = f.push(Block(0), Op::IntUnary(IntUnary::Low32, params[0]));
+            state.regs[0] = low.map(Location::At);
+        };
+        assert_eq!(verify(&wide(narrow)), exit);
+
+        let mut f = wide(|_, _, _| {});
+        f.arch = Arch::I386;
+        assert_eq!(verify(&f), Err(Error::Type(Block(0))));
+        let (mut f, body, eax, _) = skeleton();
+        let mut state = record([Some(eax); 8]);
+        state.upper = f.records[0].upper.clone().or(Some(Box::new(UpperBank {
+            regs: [None; 8],
+            xmm: [None; 8],
+        })));
+        let exit = f.record(state);
+        f.end(body, End::Exit(exit));
+        assert_eq!(verify(&f), Err(Error::Record(exit)));
+    }
+
+    #[test]
+    fn a_wide_form_types_addresses_and_flag_widths() {
+        let load = |width, ty, addr| Op::Load {
+            ty,
+            width,
+            addr,
+            checked: false,
+            pc: 0x1_4000_1000,
+            scope: None,
+            clock: false,
+        };
+        let flags = |kind, width, a, b| Op::Flags {
+            kind,
+            width,
+            a,
+            b,
+            prior: None,
+        };
+        let check = |op: &dyn Fn(&mut Func, &[Value]) -> Op| {
+            verify(&wide(|f, params, _| {
+                let op = op(f, params);
+                f.push(Block(0), op);
+            }))
+        };
+        let low =
+            |f: &mut Func, v: Value| f.push(Block(0), Op::IntUnary(IntUnary::Low32, v)).unwrap();
+        let bad = Err(Error::Type(Block(0)));
+        assert_eq!(check(&|_, p| load(8, Type::I64, p[15])), Ok(()));
+        assert_eq!(check(&|_, p| load(8, Type::I32, p[15])), bad);
+        assert_eq!(check(&|f, p| load(4, Type::I32, low(f, p[15]))), bad);
+        assert_eq!(check(&|_, p| flags(FlagKind::Add, 8, p[8], p[9])), Ok(()));
+        assert_eq!(check(&|_, p| flags(FlagKind::Add, 4, p[8], p[9])), Ok(()));
+        assert_eq!(
+            check(&|f, p| flags(FlagKind::Add, 8, p[8], low(f, p[9]))),
+            bad
+        );
+        assert_eq!(
+            check(&|f, p| flags(FlagKind::Shl, 8, p[8], low(f, p[1]))),
+            Ok(())
+        );
+        assert_eq!(
+            check(&|f, p| flags(FlagKind::Logic, 8, low(f, p[8]), p[8])),
+            bad
+        );
+        assert_eq!(check(&|_, p| Op::Snapshot(p[0])), bad);
+        for op in [IntUnary::SignExtend8, IntUnary::ByteSwap] {
+            assert_eq!(check(&|_, p| Op::IntUnary(op, p[0])), bad);
+            assert_eq!(check(&|f, p| Op::IntUnary(op, low(f, p[0]))), Ok(()));
+        }
+        // No operation divides 128 bits by 64.
+        let divide = |dividend, divisor| Op::Div {
+            signed: false,
+            dividend,
+            divisor,
+            proved: false,
+        };
+        assert_eq!(check(&|_, p| divide(p[0], p[1])), bad);
+        assert_eq!(check(&|f, p| divide(p[0], low(f, p[1]))), Ok(()));
     }
 }

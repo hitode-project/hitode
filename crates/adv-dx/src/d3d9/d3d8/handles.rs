@@ -49,7 +49,7 @@ pub(super) fn register(registry: &mut Registry) {
 }
 
 /// Release the handles a destroyed device still owned.
-pub(in crate::d3d9) fn release(env: &mut Env<'_>, handles: Handles) {
+pub(in crate::d3d9) fn release(env: &mut ServiceEnv<'_>, handles: Handles) {
     let mut ids = Vec::new();
     for shader in handles.vertex.into_values() {
         ids.push(shader.declaration);
@@ -57,40 +57,40 @@ pub(in crate::d3d9) fn release(env: &mut Env<'_>, handles: Handles) {
     }
     ids.extend(handles.pixel.into_values().map(|(id, _)| id));
     for token in handles.blocks {
-        ids.extend(com(env).identity::<Payload>(&env.sys.objects, token));
+        ids.extend(com(env).identity::<Payload>(&env.services.objects, token.into()));
     }
     for id in ids {
         discard(env, id);
     }
 }
-pub(super) fn release_blocks(env: &mut Env<'_>, this: GuestPtr<()>) {
-    let Some(blocks) = handles(env, this).map(|h| std::mem::take(&mut h.blocks)) else {
+pub(super) fn release_blocks(env: &mut ServiceEnv<'_>, this: u32) {
+    let Some(blocks) = handles_service(env, this).map(|h| std::mem::take(&mut h.blocks)) else {
         return;
     };
     for token in blocks {
-        if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, token) {
+        if let Some(id) = com(env).identity::<Payload>(&env.services.objects, token.into()) {
             discard(env, id);
         }
     }
 }
-fn discard(env: &mut Env<'_>, id: Id) {
-    if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id) {
+fn discard(env: &mut ServiceEnv<'_>, id: Id) {
+    if let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, id) {
         destroy(env, dead);
     }
 }
 /// Trade the public reference a Direct3D 9 creation returned for an
 /// internal one, which holds no reference on the device.
-fn internalize(env: &mut Env<'_>, pointer: u32) -> Option<Id> {
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
-    if !com(env).retain_internal(&mut env.sys.objects, id) {
+fn internalize(env: &mut ServiceEnv<'_>, pointer: u32) -> Option<Id> {
+    let id = com(env).identity::<Payload>(&env.services.objects, pointer.into())?;
+    if !com(env).retain_internal(&mut env.services.objects, id) {
         super::super::release(env, pointer);
         return None;
     }
     super::super::release(env, pointer);
     Some(id)
 }
-fn handles<'a>(env: &'a mut Env<'_>, this: GuestPtr<()>) -> Option<&'a mut Handles> {
-    device_mut(env, this.addr()).map(|d| &mut d.handles)
+fn handles_service<'a>(env: &'a mut ServiceEnv<'_>, this: u32) -> Option<&'a mut Handles> {
+    device_mut(env, this).map(|d| &mut d.handles)
 }
 /// Run a Direct3D 9 method over `words` copied into guest memory.
 fn with_words<R>(
@@ -99,13 +99,13 @@ fn with_words<R>(
     call: impl FnOnce(&mut Env<'_>, u32) -> R,
 ) -> Option<R> {
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let pointer = alloc(env, bytes.len() as u32)?;
+    let pointer = env.with_service_env(|env| alloc(env, bytes.len() as u32))?;
     if env.cpu.write(pointer, &bytes).is_err() {
-        free(env, pointer);
+        env.with_service_env(|env| free(env, pointer));
         return None;
     }
     let result = call(env, pointer);
-    free(env, pointer);
+    env.with_service_env(|env| free(env, pointer));
     Some(result)
 }
 /// Create a Direct3D 9 object through `create`, which writes its pointer.
@@ -124,7 +124,9 @@ fn create_object(
         Some(0) => {}
         Some(code) => return Err(code),
     }
-    let id = internalize(env, created).ok_or(OUT_OF_MEMORY)?;
+    let id = env
+        .with_service_env(|env| internalize(env, created))
+        .ok_or(OUT_OF_MEMORY)?;
     Ok((created, id))
 }
 
@@ -201,7 +203,9 @@ fn create_vertex(
     output: GuestPtr<u32>,
     _usage: u32,
 ) -> u32 {
-    if output.write(env.cpu, 0).is_err() || device(env, this.addr()).is_none() {
+    if output.write(env.cpu, 0).is_err()
+        || !env.with_service_env(|env| device(env, this.addr()).is_some())
+    {
         return INVALID;
     }
     let tokens = match declaration_tokens(env, input.addr()) {
@@ -246,7 +250,7 @@ fn create_vertex(
         }) {
             Ok(created) => (Some(original), Some(created)),
             Err(code) => {
-                discard(env, declaration);
+                env.with_service_env(|env| discard(env, declaration));
                 return code;
             }
         },
@@ -259,7 +263,12 @@ fn create_vertex(
         function,
         constants: parsed.constants,
     };
-    handles(env, this).unwrap().vertex.insert(handle, shader);
+    env.with_service_env(|env| {
+        handles_service(env, this.addr())
+            .unwrap()
+            .vertex
+            .insert(handle, shader);
+    });
     output.write(env.cpu, handle).map_or(INVALID, |()| 0)
 }
 /// An FVF code, or a handle that binds its declaration, shader and constants.
@@ -272,11 +281,18 @@ fn set_vertex(env: &mut Env<'_>, this: GuestPtr<()>, handle: u32) -> u32 {
         }
         return fixed::set_fvf(env, this, handle);
     }
-    let Some(shader) = handles(env, this).and_then(|h| h.vertex.get(&handle)) else {
+    let Some((shader_pointer, constants)) = env.with_service_env(|env| {
+        handles_service(env, this.addr())
+            .and_then(|h| h.vertex.get(&handle))
+            .map(|shader| {
+                (
+                    shader.shader.map_or(0, |(pointer, _)| pointer),
+                    shader.constants.clone(),
+                )
+            })
+    }) else {
         return INVALID;
     };
-    let shader_pointer = shader.shader.map_or(0, |(pointer, _)| pointer);
-    let constants = shader.constants.clone();
     let code = declaration::set(env, this, GuestPtr::new(handle & !1));
     if code != 0 {
         return code;
@@ -304,32 +320,36 @@ fn set_vertex(env: &mut Env<'_>, this: GuestPtr<()>, handle: u32) -> u32 {
 /// The handle whose declaration is bound, or else the FVF.
 #[win32(d3d8, name = "IDirect3DDevice8::GetVertexShader", level = implement)]
 fn get_vertex(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    let Some(value) = env.with_service_env(|env| {
+        let d = device(env, this.addr())?;
+        let hot = d.hot.borrow();
+        Some(match hot.buffers.declaration {
+            Some(id) => d
+                .handles
+                .vertex
+                .iter()
+                .find(|(_, shader)| shader.declaration == id)
+                .map_or(0, |(&handle, _)| handle),
+            None => hot.fixed.fvf,
+        })
+    }) else {
         return INVALID;
     };
-    let hot = d.hot.borrow();
-    let value = match hot.buffers.declaration {
-        Some(id) => d
-            .handles
-            .vertex
-            .iter()
-            .find(|(_, shader)| shader.declaration == id)
-            .map_or(0, |(&handle, _)| handle),
-        None => hot.fixed.fvf,
-    };
-    drop(hot);
     output.write(env.cpu, value).map_or(INVALID, |()| 0)
 }
 #[win32(d3d8, name = "IDirect3DDevice8::DeleteVertexShader", level = implement)]
 fn delete_vertex(env: &mut Env<'_>, this: GuestPtr<()>, handle: u32) -> u32 {
-    let Some(shader) = handles(env, this).and_then(|h| h.vertex.remove(&handle)) else {
-        return INVALID;
-    };
-    discard(env, shader.declaration);
-    if let Some((_, id)) = shader.shader {
-        discard(env, id);
-    }
-    0
+    env.with_service_env(|env| {
+        let Some(shader) = handles_service(env, this.addr()).and_then(|h| h.vertex.remove(&handle))
+        else {
+            return INVALID;
+        };
+        discard(env, shader.declaration);
+        if let Some((_, id)) = shader.shader {
+            discard(env, id);
+        }
+        0
+    })
 }
 /// Copy `words` for a Get*Function or GetVertexShaderDeclaration: a null
 /// buffer asks for the size; a short one is refused.
@@ -358,10 +378,11 @@ fn vertex_declaration(
     output: GuestPtr<u8>,
     size: GuestPtr<u32>,
 ) -> u32 {
-    let Some(tokens) = handles(env, this)
-        .and_then(|h| h.vertex.get(&handle))
-        .map(|s| s.tokens.clone())
-    else {
+    let Some(tokens) = env.with_service_env(|env| {
+        handles_service(env, this.addr())
+            .and_then(|h| h.vertex.get(&handle))
+            .map(|s| s.tokens.clone())
+    }) else {
         return INVALID;
     };
     copy_tokens(env, &tokens, output, size)
@@ -374,10 +395,11 @@ fn vertex_function(
     output: GuestPtr<u8>,
     size: GuestPtr<u32>,
 ) -> u32 {
-    let Some(function) = handles(env, this)
-        .and_then(|h| h.vertex.get(&handle))
-        .map(|s| s.function.clone().unwrap_or_default())
-    else {
+    let Some(function) = env.with_service_env(|env| {
+        handles_service(env, this.addr())
+            .and_then(|h| h.vertex.get(&handle))
+            .map(|s| s.function.clone().unwrap_or_default())
+    }) else {
         return INVALID;
     };
     copy_tokens(env, &function, output, size)
@@ -390,7 +412,9 @@ fn create_pixel(
     function: GuestPtr<u32>,
     output: GuestPtr<u32>,
 ) -> u32 {
-    if output.write(env.cpu, 0).is_err() || device(env, this.addr()).is_none() {
+    if output.write(env.cpu, 0).is_err()
+        || !env.with_service_env(|env| device(env, this.addr()).is_some())
+    {
         return INVALID;
     }
     let (original, lowered) = match shader_tokens(env, function.addr(), Stage::Pixel) {
@@ -403,34 +427,42 @@ fn create_pixel(
         Ok(created) => created,
         Err(code) => return code,
     };
-    handles(env, this)
-        .unwrap()
-        .pixel
-        .insert(handle, (id, original));
+    env.with_service_env(|env| {
+        handles_service(env, this.addr())
+            .unwrap()
+            .pixel
+            .insert(handle, (id, original));
+    });
     output.write(env.cpu, handle).map_or(INVALID, |()| 0)
 }
 /// The bound handle, without a reference: handles are not interfaces.
 #[win32(d3d8, name = "IDirect3DDevice8::GetPixelShader", level = implement)]
 fn get_pixel(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    let Some(handle) = env.with_service_env(|env| {
+        let d = device(env, this.addr())?;
+        let bound = d.hot.borrow().shaders.pixel;
+        Some(
+            d.handles
+                .pixel
+                .iter()
+                .find(|(_, (id, _))| Some(*id) == bound)
+                .map_or(0, |(&handle, _)| handle),
+        )
+    }) else {
         return INVALID;
     };
-    let bound = d.hot.borrow().shaders.pixel;
-    let handle = d
-        .handles
-        .pixel
-        .iter()
-        .find(|(_, (id, _))| Some(*id) == bound)
-        .map_or(0, |(&handle, _)| handle);
     output.write(env.cpu, handle).map_or(INVALID, |()| 0)
 }
 #[win32(d3d8, name = "IDirect3DDevice8::DeletePixelShader", level = implement)]
 fn delete_pixel(env: &mut Env<'_>, this: GuestPtr<()>, handle: u32) -> u32 {
-    let Some((id, _)) = handles(env, this).and_then(|h| h.pixel.remove(&handle)) else {
-        return INVALID;
-    };
-    discard(env, id);
-    0
+    env.with_service_env(|env| {
+        let Some((id, _)) = handles_service(env, this.addr()).and_then(|h| h.pixel.remove(&handle))
+        else {
+            return INVALID;
+        };
+        discard(env, id);
+        0
+    })
 }
 #[win32(d3d8, name = "IDirect3DDevice8::GetPixelShaderFunction", level = implement)]
 fn pixel_function(
@@ -440,10 +472,11 @@ fn pixel_function(
     output: GuestPtr<u8>,
     size: GuestPtr<u32>,
 ) -> u32 {
-    let Some(tokens) = handles(env, this)
-        .and_then(|h| h.pixel.get(&handle))
-        .map(|(_, tokens)| tokens.clone())
-    else {
+    let Some(tokens) = env.with_service_env(|env| {
+        handles_service(env, this.addr())
+            .and_then(|h| h.pixel.get(&handle))
+            .map(|(_, tokens)| tokens.clone())
+    }) else {
         return INVALID;
     };
     copy_tokens(env, &tokens, output, size)
@@ -457,12 +490,21 @@ fn adopt_block(env: &mut Env<'_>, this: GuestPtr<()>, code: u32, output: GuestPt
     let Ok(token) = output.read(env.cpu) else {
         return INVALID;
     };
-    if internalize(env, token).is_none() {
+    let ok = env.with_service_env(|env| {
+        if internalize(env, token).is_none() {
+            return false;
+        }
+        shaders::stateblocks::detach_device(env, token);
+        handles_service(env, this.addr())
+            .unwrap()
+            .blocks
+            .insert(token);
+        true
+    });
+    if !ok {
         let _ = output.write(env.cpu, 0);
         return OUT_OF_MEMORY;
     }
-    shaders::stateblocks::detach_device(env, token);
-    handles(env, this).unwrap().blocks.insert(token);
     0
 }
 #[win32(d3d8, name = "IDirect3DDevice8::CreateStateBlock", level = implement)]
@@ -476,7 +518,9 @@ fn end_block(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u3
     adopt_block(env, this, code, output)
 }
 fn block(env: &mut Env<'_>, this: GuestPtr<()>, token: u32) -> Option<GuestPtr<()>> {
-    let owned = handles(env, this)?.blocks.contains(&token);
+    let owned = env.with_service_env(|env| {
+        handles_service(env, this.addr()).is_some_and(|h| h.blocks.contains(&token))
+    });
     owned.then(|| GuestPtr::new(token))
 }
 /// The Windows runtime applies a deleted or released token as a no-op.
@@ -490,11 +534,13 @@ fn capture_block(env: &mut Env<'_>, this: GuestPtr<()>, token: u32) -> u32 {
 }
 #[win32(d3d8, name = "IDirect3DDevice8::DeleteStateBlock", level = implement)]
 fn delete_block(env: &mut Env<'_>, this: GuestPtr<()>, token: u32) -> u32 {
-    if !handles(env, this).is_some_and(|h| h.blocks.remove(&token)) {
-        return INVALID;
-    }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, token) {
-        discard(env, id);
-    }
-    0
+    env.with_service_env(|env| {
+        if !handles_service(env, this.addr()).is_some_and(|h| h.blocks.remove(&token)) {
+            return INVALID;
+        }
+        if let Some(id) = com(env).identity::<Payload>(&env.services.objects, token.into()) {
+            discard(env, id);
+        }
+        0
+    })
 }

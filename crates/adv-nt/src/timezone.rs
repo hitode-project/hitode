@@ -3,8 +3,7 @@
 //! Taipei for zh-TW). Otherwise it is the host's, as Wine's
 //! `get_timezone_info` derives it.
 
-use adv_machine::Env;
-
+use crate::host::Caller;
 use crate::nls::Locale;
 use crate::profile::Zone;
 use crate::registry;
@@ -259,7 +258,7 @@ enum Selection {
 
 /// Settles where the process's time zone comes from; a named zone is read
 /// from the registry once, with this year's daylight saving rules.
-pub fn select(env: &mut Env<'_>, zone: &Zone, region: u32) -> Result<(), Error> {
+pub fn select(env: &mut impl Caller, zone: &Zone, region: u32) -> Result<(), Error> {
     let selection = match zone {
         Zone::Region => Selection::Region(region),
         Zone::Host => Selection::Host,
@@ -271,37 +270,37 @@ pub fn select(env: &mut Env<'_>, zone: &Zone, region: u32) -> Result<(), Error> 
             )
         }
     };
-    env.ext.insert(selection);
+    env.ext_mut().insert(selection);
     Ok(())
 }
 
 /// The locale whose region the time zone follows, if it follows one.
-fn followed(env: &Env<'_>) -> Option<u32> {
-    match env.ext.try_get::<Selection>() {
+fn followed(env: &impl Caller) -> Option<u32> {
+    match env.ext().try_get::<Selection>() {
         Some(Selection::Region(locale)) => Some(*locale),
         Some(_) => None,
-        None => env.ext.try_get::<Locale>().map(|locale| locale.0),
+        None => env.ext().try_get::<Locale>().map(|locale| locale.0),
     }
 }
 
 /// The guest's date in seconds since 1970 UTC.
-fn now(env: &Env<'_>) -> libc::time_t {
+fn now(env: &impl Caller) -> libc::time_t {
     // SAFETY: time accepts a null pointer.
     let host = unsafe { libc::time(std::ptr::null_mut()) };
-    host + (env.sys.clock.wall_offset_us / 1_000_000) as libc::time_t
+    host + (env.services().clock.wall_offset_us / 1_000_000) as libc::time_t
 }
 
 /// The guest's current time zone: the chosen one, the region's for East
 /// Asian regions, otherwise the host's.
-pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
-    if let Some(Selection::Zone(zone)) = env.ext.try_get::<Selection>() {
+pub fn current(env: &mut impl Caller) -> Result<TimeZone, Error> {
+    if let Some(Selection::Zone(zone)) = env.ext().try_get::<Selection>() {
         return Ok(zone.clone());
     }
     let locale = followed(env);
     let now = now(env);
     if let Some(regional) = locale.and_then(regional_zone) {
         let year = gmtime(now).tm_year;
-        if let Some(cached) = env.ext.try_get::<Cached>()
+        if let Some(cached) = env.ext().try_get::<Cached>()
             && cached.locale == locale
             && cached.year == year
             && cached.bias == regional.bias_minutes
@@ -323,7 +322,7 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
                 key_name: regional.key_name.encode_utf16().collect(),
             },
         };
-        env.ext.insert(Cached {
+        env.ext_mut().insert(Cached {
             locale,
             year,
             bias: regional.bias_minutes,
@@ -334,7 +333,7 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
 
     let bias = ((mktime(&mut gmtime(now)) - now) / 60) as i32;
     let mut tm = localtime(now);
-    if let Some(cached) = env.ext.try_get::<Cached>()
+    if let Some(cached) = env.ext().try_get::<Cached>()
         && cached.locale == locale
         && cached.year == tm.tm_year
         && cached.bias == bias
@@ -379,7 +378,7 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
     }
 
     find_registry_entry(env, &mut zone, &name, year + 1900)?;
-    env.ext.insert(Cached {
+    env.ext_mut().insert(Cached {
         locale,
         year,
         bias,
@@ -390,12 +389,16 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
 
 /// The guest's current bias from UTC in seconds, daylight saving included,
 /// as the server's `set_user_shared_data_time` computes it.
-pub fn bias_now(env: &Env<'_>) -> libc::time_t {
+pub fn bias_now(env: &impl Caller) -> libc::time_t {
     let now = now(env);
-    if let Some(Selection::Zone(zone)) = env.ext.try_get::<Selection>() {
+    if let Some(Selection::Zone(zone)) = env.ext().try_get::<Selection>() {
         return libc::time_t::from(zone.bias_at(now)) * 60;
     }
-    if let Some(regional) = followed(env).and_then(regional_zone) {
+    default_bias(followed(env), now)
+}
+
+pub(crate) fn default_bias(locale: Option<u32>, now: libc::time_t) -> libc::time_t {
+    if let Some(regional) = locale.and_then(regional_zone) {
         return libc::time_t::from(regional.bias_minutes) * 60;
     }
     let mut bias = mktime(&mut gmtime(now)) - now;
@@ -406,13 +409,13 @@ pub fn bias_now(env: &Env<'_>) -> libc::time_t {
 }
 
 /// Active bias from UTC in minutes (`UTC - Local`), daylight saving included.
-pub fn active_bias_minutes(env: &Env<'_>) -> i32 {
+pub fn active_bias_minutes(env: &impl Caller) -> i32 {
     (bias_now(env) / 60) as i32
 }
 
 /// Reads the specific `Time Zones\<key_name>` entry when present.
 fn read_named_registry_entry(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key_name: &str,
     year: i32,
 ) -> Result<Option<TimeZone>, Error> {
@@ -450,7 +453,7 @@ fn plain_name(explicit: &[u16], primary: &[u16], fallback: &[u16]) -> String {
 
 /// Names `zone` after the registry entry that matches it, if one does.
 fn find_registry_entry(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     zone: &mut TimeZone,
     name: &str,
     year: i32,
@@ -469,7 +472,7 @@ fn find_registry_entry(
 }
 
 fn search(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     zones: u32,
     zone: &TimeZone,
     name: &str,
@@ -498,12 +501,12 @@ fn search(
 
 /// A registry entry, as Wine's `find_reg_tz_info` reads it.
 fn read_entry(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key: u32,
     key_name: Vec<u16>,
     year: i32,
 ) -> Result<Option<TimeZone>, Error> {
-    let read_str = |env: &mut Env<'_>, name: &str| -> Result<Option<Vec<u16>>, Error> {
+    let read_str = |env: &mut _, name: &str| -> Result<Option<Vec<u16>>, Error> {
         if let Some((REG_SZ, data)) = registry::value(env, key, name, VALUE_LIMIT)? {
             let units = data
                 .as_chunks::<2>()
@@ -624,7 +627,7 @@ fn matches_name(name: &str, entry: &TimeZone) -> bool {
     match ZONES.iter().find(|zone| zone.0 == key) {
         Some(&(_, short, past, past_bias)) => {
             short == name
-                && (past == 0 || (mktime(&mut gmtime(past)) - past) / 60 == past_bias.into())
+                && (past == 0 || (mktime(&mut gmtime(past)) - past) / 60 == i64::from(past_bias))
         }
         None => true,
     }

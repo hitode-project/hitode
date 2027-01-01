@@ -5,6 +5,7 @@
 use adv_machine::{Env, Outcome};
 
 use crate::file;
+use crate::host::{Caller, Host, Reply};
 use crate::object::{Attributes, write_u32};
 use crate::section;
 use crate::server;
@@ -23,7 +24,7 @@ pub fn set_locales(ext: &mut adv_machine::Ext, system: u32, region: u32) {
     ext.insert(UiLanguage(region as u16));
 }
 
-const SYSTEM_DIRECTORY: &str = r"\??\C:\windows\system32\";
+pub(crate) const SYSTEM_DIRECTORY: &str = r"\??\C:\windows\system32\";
 const SORTING_DIRECTORY: &str = r"\??\C:\windows\globalization\sorting\";
 
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -55,21 +56,24 @@ pub fn initialize(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let view = section::map_read_only(env, mapping);
         server::close(env, mapping)?;
         write_u32(env, base, view?.0)?;
-        let locale = env
-            .ext
-            .try_get::<DefaultLocales>()
-            .map_or(env.ext.get::<Locale>().0, |locales| locales.0[0]);
+        let locale = system_locale(env);
         write_u32(env, lcid, locale)?;
         Ok(())
     })())
 }
 
-/// NtQueryDefaultLocale(user, *lcid)
-pub fn default_locale(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    let locale = env
-        .ext
+pub(crate) fn system_locale(env: &impl Caller) -> u32 {
+    env.ext()
         .try_get::<DefaultLocales>()
-        .map_or(env.ext.get::<Locale>().0, |locales| {
+        .map_or(env.ext().get::<Locale>().0, |locales| locales.0[0])
+}
+
+/// NtQueryDefaultLocale(user, *lcid)
+pub fn default_locale<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let locale = env
+        .ext()
+        .try_get::<DefaultLocales>()
+        .map_or(env.ext().get::<Locale>().0, |locales| {
             locales.0[usize::from(args[0] as u8 != 0)]
         });
     status::finish(write_u32(env, args[1], locale).map_err(Error::from))
@@ -81,29 +85,7 @@ pub fn section(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         unreachable!()
     };
     status::finish((|| {
-        let mut attributes = Attributes {
-            security: Vec::new(),
-            root: 0,
-            attributes: 0,
-            name: Some(section_name(kind, id)?.encode_utf16().collect()),
-        };
-        let mapping = match section::open_mapping(env, SECTION_MAP_READ, &attributes) {
-            Ok(mapping) => mapping,
-            Err(Error::Status(_)) => {
-                let name = file_name(kind, id).ok_or(status::OBJECT_NAME_NOT_FOUND)?;
-                let directory = if kind == NLS_SECTION_SORTKEYS {
-                    SORTING_DIRECTORY
-                } else {
-                    SYSTEM_DIRECTORY
-                };
-                let file = open_data_file(env, &format!("{directory}{name}.nls"))?;
-                attributes.attributes = OBJ_OPENIF | OBJ_PERMANENT;
-                let mapping = create_section(env, Some(&attributes), file);
-                server::close(env, file)?;
-                mapping?.0
-            }
-            Err(error) => return Err(error),
-        };
+        let mapping = open_nls(env, kind, id)?;
         let view = section::map_read_only(env, mapping);
         server::close(env, mapping)?;
         let (view_base, view_size) = view?;
@@ -113,7 +95,34 @@ pub fn section(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })())
 }
 
-fn open_data_file(env: &mut Env<'_>, name: &str) -> Result<u32, Error> {
+pub(crate) fn open_nls(env: &mut impl Caller, kind: u32, id: u32) -> Result<u32, Error> {
+    let mut attributes = Attributes {
+        security: Vec::new(),
+        root: 0,
+        attributes: 0,
+        name: Some(section_name(kind, id)?.encode_utf16().collect()),
+    };
+    let mapping = match section::open_mapping(env, SECTION_MAP_READ, &attributes) {
+        Ok(mapping) => mapping,
+        Err(Error::Status(_)) => {
+            let name = file_name(kind, id).ok_or(status::OBJECT_NAME_NOT_FOUND)?;
+            let directory = if kind == NLS_SECTION_SORTKEYS {
+                SORTING_DIRECTORY
+            } else {
+                SYSTEM_DIRECTORY
+            };
+            let file = open_data_file(env, &format!("{directory}{name}.nls"))?;
+            attributes.attributes = OBJ_OPENIF | OBJ_PERMANENT;
+            let mapping = create_section(env, Some(&attributes), file);
+            server::close(env, file)?;
+            mapping?.0
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(mapping)
+}
+
+pub(crate) fn open_data_file(env: &mut impl Caller, name: &str) -> Result<u32, Error> {
     file::open_path(
         env,
         name.encode_utf16().collect(),
@@ -123,8 +132,8 @@ fn open_data_file(env: &mut Env<'_>, name: &str) -> Result<u32, Error> {
     )
 }
 
-fn create_section(
-    env: &mut Env<'_>,
+pub(crate) fn create_section(
+    env: &mut impl Caller,
     attributes: Option<&Attributes>,
     file: u32,
 ) -> Result<(u32, Status), Error> {
@@ -166,11 +175,11 @@ fn file_name(kind: u32, id: u32) -> Option<String> {
 }
 
 /// NtQueryInstallUILanguage(*language)
-pub fn install_ui_language(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn install_ui_language<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let language = env
-        .ext
+        .ext()
         .try_get::<InstallLanguage>()
-        .map_or(env.ext.get::<Locale>().0 as u16, |language| language.0);
+        .map_or(env.ext().get::<Locale>().0 as u16, |language| language.0);
     status::finish(
         crate::object::write_bytes(env, args[0], &language.to_le_bytes()).map_err(Error::from),
     )
@@ -180,11 +189,11 @@ struct InstallLanguage(u16);
 struct UiLanguage(u16);
 
 /// NtQueryDefaultUILanguage(*language)
-pub fn default_ui_language(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn default_ui_language<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let language = env
-        .ext
+        .ext()
         .try_get::<UiLanguage>()
-        .map_or(env.ext.get::<Locale>().0 as u16, |language| language.0);
+        .map_or(env.ext().get::<Locale>().0 as u16, |language| language.0);
     status::finish(
         crate::object::write_bytes(env, args[0], &language.to_le_bytes()).map_err(Error::from),
     )

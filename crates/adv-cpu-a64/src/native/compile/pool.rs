@@ -1,8 +1,6 @@
 //! Background preparation of resident and worker forms.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
 use adv_cpu_core::CpuState;
@@ -18,7 +16,7 @@ use crate::translate::lower::resident::RowTarget;
 use crate::translate::opt::computation::Proof;
 use crate::translate::opt::{back, front};
 
-use super::Workspace;
+use super::{Workspace, workers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::native) enum Task {
@@ -303,7 +301,15 @@ fn compile(
                 }
                 Err(front::Reject::Unsupported(index))
             }
-            (None, None) => build(unit, proof.as_ref()).map(|built| {
+            (None, None) => front::build_before_sliced(
+                unit,
+                proof.as_ref(),
+                &at,
+                &|pc| all_checked || checked.contains(&pc),
+                &|pc| refused.contains(&pc),
+                &|id| refused_domains.contains(&id),
+            )
+            .map(|built| {
                 let lower = |built: front::Built| {
                     let entry = &built.func.entry;
                     let lowered =
@@ -311,6 +317,11 @@ fn compile(
                     ResidentForm { built, lowered }
                 };
                 let form = lower(built);
+                // The guards pay only in a shorter iteration, and this form has
+                // none to shorten.
+                if form.lowered.iteration_words == 0 {
+                    return form;
+                }
                 // What a loop holds in registers changes much else, so only the
                 // finished code tells whether the guards pay.
                 let sliced = front::build_sliced(
@@ -320,6 +331,7 @@ fn compile(
                     &|pc| all_checked || checked.contains(&pc),
                     &|pc| refused.contains(&pc),
                     &|id| refused_domains.contains(&id),
+                    form.built.prospects.as_ref(),
                 );
                 let Ok(mut sliced) = sliced.map(lower) else {
                     return form;
@@ -428,25 +440,23 @@ struct Queue {
 
 struct Pool {
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    done: Sender<Compiled>,
-    results: Receiver<Compiled>,
-    ready: Arc<AtomicUsize>,
+    done: Arc<workers::Publish<Compiled>>,
+    results: workers::Results<Compiled>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Pool {
     fn new() -> Self {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
-        let (done, results) = channel();
-        let ready = Arc::new(AtomicUsize::new(0));
-        let count = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
+        let (done, results) = workers::channel();
+        let count = workers::worker_count(4);
         let mut workers = Vec::with_capacity(count);
         for _ in 0..count {
-            let (queue, done, ready_count) = (queue.clone(), done.clone(), ready.clone());
+            let (queue, done) = (queue.clone(), done.clone());
             let worker = std::thread::Builder::new()
                 .name("guest compile".into())
                 .spawn(move || {
-                    set_priority();
+                    adv_sync::background::compilation_priority();
                     let (lock, ready) = &*queue;
                     let mut computation_code = Code::default();
                     let mut summaries = SummaryFactory::new();
@@ -485,7 +495,6 @@ impl Pool {
                             }
                             same
                         };
-                        ready_count.fetch_add(1, Ordering::Release);
                         if done.send(compiled).is_err() {
                             return;
                         }
@@ -501,7 +510,6 @@ impl Pool {
             queue,
             done,
             results,
-            ready,
             workers,
         }
     }
@@ -511,7 +519,6 @@ impl Pool {
         let mut queue = lock.lock().unwrap();
         if let Some(pending) = queue.pending.iter_mut().find(|r| r.eip == request.eip) {
             let old = std::mem::replace(pending, request);
-            self.ready.fetch_add(1, Ordering::Release);
             self.done.send(Compiled::superseded(old)).unwrap();
         } else {
             queue.pending.push_back(request);
@@ -574,9 +581,7 @@ impl Compiler {
         if let Some(ready) = &self.inline {
             ready.len()
         } else {
-            self.pool
-                .as_ref()
-                .map_or(0, |pool| pool.ready.load(Ordering::Acquire))
+            self.pool.as_ref().map_or(0, |pool| pool.results.ready())
         }
     }
 
@@ -606,46 +611,9 @@ impl Compiler {
         if self.pending == 0 {
             return None;
         }
-        let pool = self.pool.as_ref().unwrap();
-        if !wait && pool.ready.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let compiled = if wait {
-            pool.results.recv().ok()
-        } else {
-            match pool.results.try_recv() {
-                Ok(compiled) => Some(compiled),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => panic!("compile threads"),
-            }
-        };
-        if compiled.is_some() {
-            self.pending -= 1;
-            pool.ready.fetch_sub(1, Ordering::Relaxed);
-        }
-        compiled
-    }
-}
-
-/// Lower nice value for background JIT compilation on Linux and Android:
-/// below the interactive owner (`-2`) and normal threads (`0`), above GPU
-/// background compilation (`10`), without core pinning or RT priority (AND-APP-8).
-#[cfg(any(target_os = "android", target_os = "linux"))]
-const COMPILE_NICE: libc::c_int = 5;
-
-/// Below the interactive owner and computation workers, above background work.
-fn set_priority() {
-    #[cfg(target_vendor = "apple")]
-    // SAFETY: sets this thread's own QoS class so background JIT compilation
-    // does not preempt interactive execution or audio/GPU threads on P-cores.
-    unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
-    }
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    // SAFETY: lowers this thread's own scheduling priority (higher nice value);
-    // never pins cores or uses real-time scheduling (AND-APP-8).
-    unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, COMPILE_NICE);
+        let compiled = self.pool.as_ref().unwrap().results.next(wait)?;
+        self.pending -= 1;
+        Some(compiled)
     }
 }
 
@@ -660,22 +628,5 @@ mod tests {
         let queue = pool.queue.clone();
         drop(pool);
         assert_eq!(Arc::strong_count(&queue), 1);
-    }
-
-    // spec: A64A-PLACE-4
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    #[test]
-    fn compile_worker_lowers_nice_without_pinning() {
-        let nice = std::thread::spawn(|| {
-            set_priority();
-            // SAFETY: queries the calling thread's own nice value.
-            unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
-        })
-        .join()
-        .unwrap();
-        assert!(
-            nice >= COMPILE_NICE,
-            "expected nice >= {COMPILE_NICE}, got {nice}"
-        );
     }
 }

@@ -14,11 +14,35 @@ fn env(f: &mut Fixture) -> Env<'_> {
         thunk: 0,
     }
 }
+fn frame_of(f: &mut Fixture, owner: Id) -> &mut Recording {
+    let com = f.m.ext.get::<State>().com;
+    let Some(Payload::Device(d)) = com.get_identity_mut(&mut f.m.sys.objects, owner) else {
+        panic!("missing test device")
+    };
+    &mut d.frame
+}
+fn device_of(f: &Fixture, pointer: u32) -> &Device {
+    let com = f.m.ext.get::<State>().com;
+    let Some(Payload::Device(d)) = com.get::<Payload>(&f.m.sys.objects, pointer.into()) else {
+        panic!("missing test device")
+    };
+    d
+}
+fn device_of_mut(f: &mut Fixture, pointer: u32) -> &mut Device {
+    let com = f.m.ext.get::<State>().com;
+    let Some(Payload::Device(d)) = com.get_mut::<Payload>(&mut f.m.sys.objects, pointer.into())
+    else {
+        panic!("missing test device")
+    };
+    d
+}
 fn id(f: &mut Fixture) -> Id {
     let pointer = f.device;
     let e = env(f);
-    com(&e)
-        .identity::<Payload>(&e.sys.objects, pointer)
+    e.ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&e.sys.objects, pointer.into())
         .unwrap()
 }
 #[derive(Default)]
@@ -70,8 +94,8 @@ fn fixture_with_limits(limits: adv_machine::ObjectLimits) -> Fixture {
         (!p.detached).then_some(p.serial)
     };
     state.provider.completed = |env, serial| {
-        env.sys.frame = serial as u32;
-        env.sys.complete_frame();
+        env.services.frame = serial as u32;
+        env.services.note_frame_completed();
         None
     };
     f
@@ -96,10 +120,13 @@ fn dead_pass_pixels_match_verification_and_near_misses_keep_observed_outputs() {
             f.okay("IDirect3DDevice9::SetRenderTarget", &[d, 0, other]);
             if read {
                 let owner = id(&mut f);
-                let source = device(&env(&mut f), d).unwrap().chain.back_buffer.unwrap();
-                let destination = com(&env(&mut f))
-                    .identity::<Payload>(&f.m.sys.objects, other)
-                    .unwrap();
+                let source = device_of(&f, d).chain.back_buffer.unwrap();
+                let destination =
+                    f.m.ext
+                        .get::<State>()
+                        .com
+                        .identity::<Payload>(&f.m.sys.objects, other.into())
+                        .unwrap();
                 let target = f.target(other);
                 let image = f.image(f.back);
                 let rectangle = Rect {
@@ -108,19 +135,21 @@ fn dead_pass_pixels_match_verification_and_near_misses_keep_observed_outputs() {
                     w: 16,
                     h: 12,
                 };
-                let result = record(
-                    &mut env(&mut f),
-                    owner,
-                    Operation::Copy {
-                        source: image,
-                        mapping: adv_device::gpu::BlitMapping::between(rectangle, rectangle),
-                        destination: target,
-                        region: rectangle,
-                        filter: Filter::Nearest,
-                        resources: [source, destination],
-                        levels: [0; 2],
-                    },
-                );
+                let result = crate::run_service_with(&mut env(&mut f), |e| {
+                    record(
+                        e,
+                        owner,
+                        Operation::Copy {
+                            source: image,
+                            mapping: adv_device::gpu::BlitMapping::between(rectangle, rectangle),
+                            destination: target,
+                            region: rectangle,
+                            filter: Filter::Nearest,
+                            resources: [source, destination],
+                            levels: [0; 2],
+                        },
+                    )
+                });
                 assert_eq!(f.finish(result), 0);
             } else {
                 clear(&mut f, 0xff334455);
@@ -166,7 +195,9 @@ fn clear(f: &mut Fixture, color: u32) {
 }
 fn flush(f: &mut Fixture, reason: Reason) -> Outcome {
     let owner = id(f);
-    barrier(&mut env(f), owner, reason, |_| Outcome::Return(0))
+    crate::run_service_with(&mut env(f), |e| {
+        barrier(e, owner, reason, |_| ServiceOutcome::Return(0))
+    })
 }
 fn draw(f: &mut Fixture) -> fixed::Draw {
     let target = f.target(f.back);
@@ -203,8 +234,8 @@ fn draw(f: &mut Fixture) -> fixed::Draw {
 fn record_draw(f: &mut Fixture, d: fixed::Draw) {
     let owner = id(f);
     assert!(matches!(
-        record(&mut env(f), owner, Operation::Draw(d)),
-        Outcome::Return(0)
+        f.m.with_service_env(|e| record(e, owner, Operation::Draw(d))),
+        ServiceOutcome::Return(0)
     ));
 }
 
@@ -277,11 +308,10 @@ fn queued_offscreen_edits_stage_only_the_locked_pixels() {
         let locked = f.lock(surface, rect, 0);
         f.m.cpu.write_u32(locked.pBits, value).unwrap();
         f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
-        let mut e = env(&mut f);
         let Operation::Upload {
             pixels: Pixels::Staged(staged, _),
             ..
-        } = frame(&mut e, owner).commands().last().unwrap()
+        } = frame_of(&mut f, owner).commands().last().unwrap()
         else {
             panic!("expected a staged upload");
         };
@@ -376,8 +406,7 @@ fn check_readback_tail(batches: usize) {
         record_draw(&mut f, d);
         f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, other]);
         clear(&mut f, 0xff000000);
-        let mut e = env(&mut f);
-        let recording = frame(&mut e, owner);
+        let recording = frame_of(&mut f, owner);
         assert_eq!(recording.core.partial, early);
         assert_eq!(recording.core.commands.len(), if early { 1 } else { 3 });
         f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
@@ -389,8 +418,7 @@ fn check_readback_tail(batches: usize) {
         // A second submission is useful only for a multi-batch tail. Both
         // paths leave the unrelated clear and the last draw for the barrier.
         if early {
-            let mut e = env(&mut f);
-            let recording = frame(&mut e, owner);
+            let recording = frame_of(&mut f, owner);
             assert_eq!(recording.core.commands.len(), 2);
             let prediction = recording.predicted_readback.as_ref().unwrap();
             assert_eq!(prediction.resubmitted, batches > 1);
@@ -428,11 +456,7 @@ fn only_changed_readback_prefixes_submit_before_the_last_draw() {
             record_draw(&mut f, d);
         }
         let owner = id(&mut f);
-        let bounds = frame(&mut env(&mut f), owner)
-            .core
-            .damage
-            .write_bounds(3)
-            .unwrap();
+        let bounds = frame_of(&mut f, owner).core.damage.write_bounds(3).unwrap();
         assert_eq!(bounds.w, if early == 2 { 16 } else { 5 });
         assert_eq!(flushes(&f), early);
         assert_eq!(
@@ -488,8 +512,10 @@ fn render_target_readback_and_gpu_lock_flush_prior_draws() {
     let owner = id(&mut f);
     let resource = {
         let e = env(&mut f);
-        com(&e)
-            .identity::<Payload>(&e.sys.objects, default)
+        e.ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.sys.objects, default.into())
             .unwrap()
     };
     let op = Operation::Upload {
@@ -507,8 +533,8 @@ fn render_target_readback_and_gpu_lock_flush_prior_draws() {
         guest: None,
     };
     assert!(matches!(
-        record(&mut env(&mut f), owner, op),
-        Outcome::Return(0)
+        f.m.with_service_env(|e| record(e, owner, op)),
+        ServiceOutcome::Return(0)
     ));
     let locked = f.lock(default, 0, 0);
     let mut pixel = [0; 4];
@@ -572,8 +598,7 @@ fn repeated_programmable_frame_keeps_captures_without_backend_packing() {
         f.okay("IDirect3DDevice9::EndScene", &[d]);
         let owner = id(&mut f);
         let (bytes, constants) = {
-            let mut e = env(&mut f);
-            let recording = frame(&mut e, owner);
+            let recording = frame_of(&mut f, owner);
             let Operation::Draw(draw) = recording.commands().last().unwrap() else {
                 panic!()
             };
@@ -647,8 +672,7 @@ fn verification_executes_repeats_async_and_counts_real_pixel_mismatches() {
     // than merely asserting that two copies of its own hash agree.
     let owner = id(&mut f);
     let pointer = f.device;
-    device_mut(&mut env(&mut f), pointer)
-        .unwrap()
+    device_of_mut(&mut f, pointer)
         .chain
         .verified
         .as_mut()
@@ -657,7 +681,7 @@ fn verification_executes_repeats_async_and_counts_real_pixel_mismatches() {
     clear(&mut f, 0xff123456);
     present(&mut f);
     assert_eq!(f.m.ext.get::<State>().frames.verification_mismatches, 1);
-    assert!(frame(&mut env(&mut f), owner).readback.is_none());
+    assert!(frame_of(&mut f, owner).readback.is_none());
     assert!(f.m.ext.get::<State>().pending.is_empty());
 }
 
@@ -679,15 +703,15 @@ fn invalid_commands_return_synchronously_and_device_loss_is_sticky_until_reset()
     d.state.viewport.width = 32.;
     let owner = id(&mut f);
     assert!(matches!(
-        record(&mut env(&mut f), owner, Operation::Draw(d)),
-        Outcome::Return(INVALID)
+        f.m.with_service_env(|e| record(e, owner, Operation::Draw(d))),
+        ServiceOutcome::Return(INVALID)
     ));
     drop(pause);
     f.m.ext.get_mut::<Presents>().fail = true;
     let outcome = f.call("IDirect3DDevice9::Present", &[f.device, 0, 0, 0, 0]);
     assert_eq!(f.finish(outcome), DEVICE_LOST);
     let pointer = f.device;
-    assert!(device(&env(&mut f), pointer).unwrap().gpu_lost);
+    assert!(device_of(&f, pointer).gpu_lost);
     let outcome = f.call("IDirect3DDevice9::TestCooperativeLevel", &[f.device]);
     assert_eq!(f.finish(outcome), DEVICE_LOST);
 }
@@ -713,17 +737,15 @@ fn command_and_byte_limits_flush_complete_ordered_work_and_disable_partial_frame
     assert_eq!(f.finish(outcome), 0);
     assert_eq!(f.m.ext.get::<State>().frames.submissions, 4096);
     let owner = id(&mut f);
-    assert!(frame(&mut env(&mut f), owner).core.commands.is_empty());
+    assert!(frame_of(&mut f, owner).core.commands.is_empty());
     present(&mut f);
     assert_eq!(f.m.ext.get::<State>().frames.eliminated_frames, 0);
     // Seed the accumulated byte count near its bound without allocating a huge
     // fixture; the next real vertex payload must trigger exactly one flush.
-    frame(&mut env(&mut f), owner)
-        .core
-        .set_bytes(64 * 1024 * 1024 - 1);
+    frame_of(&mut f, owner).core.set_bytes(64 * 1024 * 1024 - 1);
     let d = draw(&mut f);
     record_draw(&mut f, d);
-    assert!(frame(&mut env(&mut f), owner).core.commands.is_empty());
+    assert!(frame_of(&mut f, owner).core.commands.is_empty());
     assert_eq!(
         f.m.ext.get::<State>().frames.flushes[Reason::Limit as usize],
         2
@@ -738,7 +760,7 @@ fn suspended_rectangle_clear_keeps_its_original_outputs() {
     let owner = id(&mut f);
     let other = f.render_target(16, 12, 21);
     let areas = f.packet([[0i32, 0, 8, 12], [8, 0, 16, 12]]);
-    frame(&mut env(&mut f), owner).force_limit();
+    frame_of(&mut f, owner).force_limit();
     let pause =
         test_support::pause_submissions(f.m.ext.get::<State>().gpu.as_ref().unwrap()).unwrap();
     let result = f.call(
@@ -749,10 +771,16 @@ fn suspended_rectangle_clear_keeps_its_original_outputs() {
     f.okay("IDirect3DDevice9::SetRenderTarget", &[d, 0, other]);
     drop(pause);
     assert_eq!(f.finish(result), 0);
-    let mut e = env(&mut f);
-    let other = com(&e).identity::<Payload>(&e.sys.objects, other).unwrap();
-    let other = key::content(&e, other, None, 0);
-    assert!(frame(&mut e, owner).core.contents.get(&other).is_none());
+    let other = f.m.with_service_env(|e| {
+        let other = e
+            .ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.services.objects, other.into())
+            .unwrap();
+        key::content(e, other, None, 0)
+    });
+    assert!(frame_of(&mut f, owner).core.contents.get(&other).is_none());
     let image = f.image(f.back);
     assert_eq!(f.pixels(&image), [0, 0, 255, 255].repeat(16 * 12));
 }
@@ -789,26 +817,27 @@ fn clear_rectangles_intersect_the_scissor_without_clearing_between_them() {
 fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
     fn check(f: &mut Fixture) -> (u128, u128) {
         let pointer = f.device;
-        let e = env(f);
-        let d = device(&e, pointer).unwrap();
-        let hot = d.hot.borrow();
-        let fresh = hot.fixed.fingerprint();
-        assert_eq!(hot.fixed.key(), fresh);
-        let empty = xxhash_rust::xxh3::Xxh3::new().digest128();
-        let mut uncached = hot.fixed.clone();
-        uncached.invalidate_key();
-        let bound = [hot.texture.is_some(), hot.shaders.textures[1].is_some()];
-        let expected = hash((
-            uncached.draw_key(Some(bound)),
-            hot.shaders.vertex,
-            hot.shaders.pixel,
-            hot.buffers.declaration,
-            empty,
-            empty,
-        ));
-        drop(hot);
-        assert_eq!(draw_key(&e, pointer), expected);
-        assert_eq!(draw_key(&e, pointer), expected);
+        let (fresh, expected) = {
+            let d = device_of(f, pointer);
+            let hot = d.hot.borrow();
+            let fresh = hot.fixed.fingerprint();
+            assert_eq!(hot.fixed.key(), fresh);
+            let empty = xxhash_rust::xxh3::Xxh3::new().digest128();
+            let mut uncached = hot.fixed.clone();
+            uncached.invalidate_key();
+            let bound = [hot.texture.is_some(), hot.shaders.textures[1].is_some()];
+            let expected = hash((
+                uncached.draw_key(Some(bound)),
+                hot.shaders.vertex,
+                hot.shaders.pixel,
+                hot.buffers.declaration,
+                empty,
+                empty,
+            ));
+            (fresh, expected)
+        };
+        assert_eq!(draw_key(&mut env(f), pointer), expected);
+        assert_eq!(draw_key(&mut env(f), pointer), expected);
         (fresh, expected)
     }
     fn changed(f: &mut Fixture, old: &mut (u128, u128)) {
@@ -886,7 +915,7 @@ fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
     assert_eq!(old, original);
     f.okay("IDirect3DStateBlock9::Release", &[block]);
     f.okay("IDirect3DDevice9::EndScene", &[d]);
-    let parameters = device(&env(&mut f), d).unwrap().chain.parameters;
+    let parameters = device_of(&f, d).chain.parameters;
     let parameters = f.packet(parameters);
     f.okay("IDirect3DDevice9::Reset", &[d, parameters]);
     changed(&mut f, &mut old);
@@ -1081,8 +1110,8 @@ fn fingerprints_cover_every_fixed_and_raster_field_including_float_bits() {
 }
 fn fingerprint(f: &mut Fixture, d: fixed::Draw) -> u128 {
     let owner = id(f);
-    let mut e = env(f);
-    let p = key::prepare(&mut e, owner, Operation::Draw(d)).unwrap();
+    let p =
+        f.m.with_service_env(|e| key::prepare(e, owner, Operation::Draw(d)).unwrap());
     hash((p.key, p.reads, p.writes))
 }
 
@@ -1367,7 +1396,7 @@ fn repeat_keeps_refresh_wait_and_reset_release_and_unsupported_capture_commit_co
     let outcome = f.call("IDirect3DDevice9::GetFrontBufferData", &[f.device, 0, 0]);
     assert!(matches!(outcome, Outcome::Return(INVALID)));
     let owner = id(&mut f);
-    assert!(frame(&mut env(&mut f), owner).core.commands.is_empty());
+    assert!(frame_of(&mut f, owner).core.commands.is_empty());
     assert_eq!(
         f.m.ext.get::<State>().frames.flushes[Reason::Readback as usize],
         1
@@ -1386,9 +1415,13 @@ fn repeat_keeps_refresh_wait_and_reset_release_and_unsupported_capture_commit_co
     });
     f.okay("IDirect3DDevice9::Reset", &[f.device, parameters]);
     let pointer = f.device;
-    let e = env(&mut f);
-    let back = device(&e, pointer).unwrap().chain.back_buffer.unwrap();
-    let Some(Payload::Resource(r)) = com(&e).get_identity(&e.sys.objects, back) else {
+    let back = device_of(&f, pointer).chain.back_buffer.unwrap();
+    let Some(Payload::Resource(r)) =
+        f.m.ext
+            .get::<State>()
+            .com
+            .get_identity(&f.m.sys.objects, back)
+    else {
         unreachable!()
     };
     f.back = r.pointer;
@@ -1429,16 +1462,24 @@ fn logical_versions_include_sample_identity_and_contents_and_retire_with_resourc
     let owner = id(&mut f);
     let identity = |f: &mut Fixture, pointer| {
         let e = env(f);
-        com(&e)
+        e.ext
+            .get::<State>()
+            .com
             .identity::<Payload>(&e.sys.objects, pointer)
             .unwrap()
     };
-    let first = identity(&mut f, source);
-    let second = identity(&mut f, other);
+    let first = identity(&mut f, source.into());
+    let second = identity(&mut f, other.into());
     let pointer = f.device;
-    let baseline = draw_key(&env(&mut f), pointer);
+    let baseline = draw_key(&mut env(&mut f), pointer);
     for n in 0..6 {
-        let d = match com(&env(&mut f)).get_identity_mut(&mut f.m.sys.objects, owner) {
+        let d = match f
+            .m
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut f.m.sys.objects, owner)
+        {
             Some(Payload::Device(d)) => d,
             _ => unreachable!(),
         };
@@ -1454,12 +1495,15 @@ fn logical_versions_include_sample_identity_and_contents_and_retire_with_resourc
             };
         }
         assert_eq!(
-            draw_key(&env(&mut f), pointer) != baseline,
+            draw_key(&mut env(&mut f), pointer) != baseline,
             n < 3,
             "unbound shaders cannot observe constant registers"
         );
         if let Some(Payload::Device(d)) =
-            com(&env(&mut f)).get_identity_mut(&mut f.m.sys.objects, owner)
+            f.m.ext
+                .get::<State>()
+                .com
+                .get_identity_mut(&mut f.m.sys.objects, owner)
         {
             let mut hot = d.hot.borrow_mut();
             hot.shaders = shaders::Bindings::default();
@@ -1469,7 +1513,10 @@ fn logical_versions_include_sample_identity_and_contents_and_retire_with_resourc
     let mut keys = Vec::new();
     for resource in [first, second] {
         if let Some(Payload::Device(d)) =
-            com(&env(&mut f)).get_identity_mut(&mut f.m.sys.objects, owner)
+            f.m.ext
+                .get::<State>()
+                .com
+                .get_identity_mut(&mut f.m.sys.objects, owner)
         {
             let mut hot = d.hot.borrow_mut();
             hot.texture = Some(resource);
@@ -1479,17 +1526,15 @@ fn logical_versions_include_sample_identity_and_contents_and_retire_with_resourc
         let mut d = draw(&mut f);
         d.image = Some(f.image(if resource == first { source } else { other }));
         record_draw(&mut f, d);
-        keys.push(
-            frame(&mut env(&mut f), owner)
-                .core
-                .command_identities
-                .clone(),
-        );
+        keys.push(frame_of(&mut f, owner).core.command_identities.clone());
         present(&mut f);
     }
     assert_ne!(keys[0], keys[1]);
     if let Some(Payload::Device(d)) =
-        com(&env(&mut f)).get_identity_mut(&mut f.m.sys.objects, owner)
+        f.m.ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut f.m.sys.objects, owner)
     {
         let mut hot = d.hot.borrow_mut();
         hot.texture = None;
@@ -1500,7 +1545,7 @@ fn logical_versions_include_sample_identity_and_contents_and_retire_with_resourc
     f.okay("IDirect3DSurface9::UnlockRect", &[source]);
     present(&mut f);
     assert!(
-        frame(&mut env(&mut f), owner)
+        frame_of(&mut f, owner)
             .core
             .contents
             .keys()
@@ -1509,7 +1554,7 @@ fn logical_versions_include_sample_identity_and_contents_and_retire_with_resourc
     let outcome = f.call("IDirect3DSurface9::Release", &[source]);
     assert_eq!(f.finish(outcome), 0);
     assert!(
-        !frame(&mut env(&mut f), owner)
+        !frame_of(&mut f, owner)
             .core
             .contents
             .keys()
@@ -1554,7 +1599,7 @@ fn execution_time_device_failure_is_deferred_to_cooperative_level_and_present() 
     let outcome = flush(&mut f, Reason::Readback);
     assert_eq!(f.finish(outcome), 0, "flush defers device loss");
     let owner = id(&mut f);
-    assert!(frame(&mut env(&mut f), owner).core.commands.is_empty());
+    assert!(frame_of(&mut f, owner).core.commands.is_empty());
     let outcome = f.call("IDirect3DDevice9::TestCooperativeLevel", &[f.device]);
     assert_eq!(f.finish(outcome), DEVICE_LOST);
     let outcome = f.call("IDirect3DDevice9::Present", &[f.device, 0, 0, 0, 0]);
@@ -1591,12 +1636,12 @@ fn cancelling_verification_releases_the_map_and_never_republishes_its_completed_
     assert!(matches!(outcome, Outcome::Block { .. }));
     assert_eq!(f.m.ext.get::<Presents>().published, [1]);
     let owner = id(&mut f);
-    assert!(frame(&mut env(&mut f), owner).readback.is_some());
+    assert!(frame_of(&mut f, owner).readback.is_some());
     super::super::cancel_pending(&mut f.m);
     drop(outcome);
     release.send(()).unwrap();
-    assert!(frame(&mut env(&mut f), owner).readback.is_none());
-    assert!(frame(&mut env(&mut f), owner).presented.is_none());
+    assert!(frame_of(&mut f, owner).readback.is_none());
+    assert!(frame_of(&mut f, owner).presented.is_none());
     clear(&mut f, 0xff123456);
     present(&mut f);
     assert_eq!(f.m.ext.get::<Presents>().published, [1, 2]);
@@ -1618,7 +1663,7 @@ fn private_background_presentations_do_not_seed_foreground_elision() {
     }
     assert_eq!(f.m.ext.get::<Presents>().published, [1]);
     let owner = id(&mut f);
-    assert_eq!(frame(&mut env(&mut f), owner).core.last_serial(), None);
+    assert_eq!(frame_of(&mut f, owner).core.last_serial(), None);
     // Handoff can preserve the same maximum serial when the former foreground
     // advanced private frames; regaining the output must still publish once.
     f.m.ext.get_mut::<Presents>().detached = false;
@@ -1673,7 +1718,7 @@ fn transient_vertex_buffer_release_preserves_captured_vertices_and_frame_elision
         assert_eq!(f.finish(outcome), 0);
         let owner = id(&mut f);
         assert_eq!(
-            frame(&mut env(&mut f), owner).core.commands.len(),
+            frame_of(&mut f, owner).core.commands.len(),
             2,
             "transient release must not execute the frame early"
         );
@@ -1719,7 +1764,7 @@ fn releasing_the_last_child_device_owner_flushes_before_indirect_device_teardown
         );
         assert_eq!(f.finish(outcome), 0);
         let pointer = f.device;
-        assert!(device(&env(&mut f), pointer).is_none());
+        assert!(f.m.with_service_env(|e| device(e, pointer).is_none()));
         let mut ticket =
             f.m.ext
                 .get_mut::<State>()
@@ -1822,8 +1867,20 @@ fn d3d9_package_b_swap_chain_identity_references_and_device_lifetime() {
         0
     );
     let e = env(&mut f);
-    assert!(com(&e).get::<Payload>(&e.sys.objects, chain).is_none());
-    assert!(com(&e).get::<Payload>(&e.sys.objects, device).is_none());
+    assert!(
+        e.ext
+            .get::<State>()
+            .com
+            .get::<Payload>(&e.sys.objects, chain.into())
+            .is_none()
+    );
+    assert!(
+        e.ext
+            .get::<State>()
+            .com
+            .get::<Payload>(&e.sys.objects, device.into())
+            .is_none()
+    );
 }
 
 // spec: GFX-SWAP-1
@@ -2036,7 +2093,7 @@ fn d3d9_package_b_swap_chain_present_preserves_pacing_damage_and_capture_boundar
         let result = f.call("IDirect3DSwapChain9::GetFrontBufferData", &[chain, 0]);
         assert!(matches!(result, Outcome::Return(INVALID)));
         let owner = id(&mut f);
-        assert!(frame(&mut env(&mut f), owner).core.commands.is_empty());
+        assert!(frame_of(&mut f, owner).core.commands.is_empty());
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0].3, 1);
@@ -2152,7 +2209,13 @@ fn d3d9_package_b_query_support_metadata_com_and_device_ownership() {
     f.okay("IDirect3DQuery9::Issue", &[q, 1]);
     assert_eq!(package_b_call(&mut f, "IDirect3DQuery9::Release", &[q]), 0);
     let e = env(&mut f);
-    assert!(com(&e).get::<Payload>(&e.sys.objects, device).is_none());
+    assert!(
+        e.ext
+            .get::<State>()
+            .com
+            .get::<Payload>(&e.sys.objects, device.into())
+            .is_none()
+    );
 }
 
 // spec: GFX-QUERY-1, GFX-REC-1, GFX-REC-5
@@ -2167,11 +2230,17 @@ fn event_tracks_its_prefix_across_selective_and_busy_handoffs() {
         package_b_call(f, "IDirect3DQuery9::GetData", &[q, 0, 0, flags])
     };
     let target = |f: &mut Fixture| {
-        let e = env(f);
-        let Some(Payload::Device(d)) = com(&e).get_identity(&e.sys.objects, owner) else {
-            unreachable!()
-        };
-        outputs(&e, d)[0].unwrap()
+        f.m.with_service_env(|e| {
+            let Some(Payload::Device(d)) = e
+                .ext
+                .get::<State>()
+                .com
+                .get_identity(&e.services.objects, owner)
+            else {
+                unreachable!()
+            };
+            outputs(e, d)[0].unwrap()
+        })
     };
     clear(&mut f, 0xff112233);
     let a = target(&mut f);
@@ -2180,12 +2249,12 @@ fn event_tracks_its_prefix_across_selective_and_busy_handoffs() {
     clear(&mut f, 0xffabcdef);
     let b = target(&mut f);
     f.okay("IDirect3DQuery9::Issue", &[second, 1]);
-    submit_prefix(&mut env(&mut f), owner, (a, Handoff::Encode));
+    f.m.with_service_env(|e| submit_prefix(e, owner, (a, Handoff::Encode)));
     assert_eq!(poll(&mut f, first, 0), 0);
     assert_eq!(poll(&mut f, second, 0), 1);
     let pause =
         test_support::pause_submissions(f.m.ext.get::<State>().gpu.as_ref().unwrap()).unwrap();
-    submit_prefix(&mut env(&mut f), owner, (b, Handoff::Submit));
+    f.m.with_service_env(|e| submit_prefix(e, owner, (b, Handoff::Submit)));
     assert_eq!(poll(&mut f, second, 1), 1);
     drop(pause);
     assert_eq!(poll(&mut f, second, 0), 1);
@@ -2220,7 +2289,7 @@ fn d3d9_package_b_event_tracks_issue_boundary_and_flushes_without_guest_waits() 
     f.okay("IDirect3DQuery9::GetData", &[q, output, 4, 0]);
     let owner = id(&mut f);
     assert_eq!(
-        frame(&mut env(&mut f), owner).core.commands.len(),
+        frame_of(&mut f, owner).core.commands.len(),
         1,
         "later work remains recorded"
     );
@@ -2262,7 +2331,8 @@ fn d3d9_package_b_occlusion_sums_bracketed_target_areas_across_flushes() {
     assert_eq!(package_b_call(&mut f, "IDirect3DQuery9::Release", &[q]), 0);
     let owner = id(&mut f);
     let e = env(&mut f);
-    let Some(Payload::Device(d)) = com(&e).get_identity(&e.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = e.ext.get::<State>().com.get_identity(&e.sys.objects, owner)
+    else {
         unreachable!()
     };
     assert_eq!(d.queries.active, 0);
@@ -2377,10 +2447,10 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
     f.m.cpu.write(locked.pBits, &[0x55u8; 64]).unwrap();
     f.okay("IDirect3DTexture9::UnlockRect", &[small, 0]);
     assert!(matches!(
-        dirty::flush(&mut env(&mut f), small),
-        Outcome::Return(0)
+        f.m.with_service_env(|e| dirty::flush(e, small)),
+        ServiceOutcome::Return(0)
     ));
-    let small_key = frame(&mut env(&mut f), owner)
+    let small_key = frame_of(&mut f, owner)
         .commands()
         .find_map(|op| match op {
             Operation::Upload { pixels, .. } => Some(pixels.key()),
@@ -2431,7 +2501,7 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
             &[d, 5, 2, vertices, 28],
         );
         f.okay("IDirect3DDevice9::EndScene", &[d]);
-        let key = frame(&mut env(f), owner)
+        let key = frame_of(f, owner)
             .commands()
             .rev()
             .find_map(|op| match op {
@@ -2477,8 +2547,8 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
     assert_eq!(f.m.ext.get::<Presents>().published, [1, 2, 3, 5]);
 
     f.okay("IDirect3DDevice9::SetTexture", &[d, 0, 0]);
-    assert_eq!(release(&mut env(&mut f), small), 0);
-    assert_eq!(release(&mut env(&mut f), large), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, small)), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, large)), 0);
 }
 
 #[test]
@@ -2862,10 +2932,7 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
     f.okay("IDirect3DSurface9::UnlockRect", &[extra_back]);
     clear(&mut f, 0xff112233);
     f.okay("IDirect3DDevice9::Present", &[device, 0, 0, 0, 0]);
-    let implicit_front = device_mut(&mut env(&mut f), device)
-        .unwrap()
-        .chain
-        .submitted;
+    let implicit_front = device_of_mut(&mut f, device).chain.submitted;
 
     f.okay(
         "IDirect3DDevice9::SetRenderTarget",
@@ -2893,10 +2960,7 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
         INVALID
     );
     assert_eq!(
-        device_mut(&mut env(&mut f), device)
-            .unwrap()
-            .chain
-            .submitted,
+        device_of_mut(&mut f, device).chain.submitted,
         implicit_front
     );
 
@@ -2938,7 +3002,12 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
     // Once released, the device forgets it and non-Ex Reset succeeds again.
     {
         let e = env(&mut f);
-        let Some(Payload::Device(d)) = com(&e).get::<Payload>(&e.sys.objects, device) else {
+        let Some(Payload::Device(d)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get::<Payload>(&e.sys.objects, device.into())
+        else {
             panic!("the device is gone");
         };
         assert!(d.additional.is_empty());
@@ -2974,21 +3043,19 @@ fn additional_swap_chain_flip_rotates_buffers_preserving_identities() {
     f.okay("IDirect3DSwapChain9::GetBackBuffer", &[extra, 1, 0, output]);
     let b1 = f.m.cpu.read_u32(output).unwrap();
     assert_ne!(b0, b1);
-    let before = {
-        let e = env(&mut f);
+    let before = f.m.with_service_env(|e| {
         (
-            resources::resource(&e, b0).unwrap().surface.unwrap(),
-            resources::resource(&e, b1).unwrap().surface.unwrap(),
+            resources::resource(e, b0).unwrap().surface.unwrap(),
+            resources::resource(e, b1).unwrap().surface.unwrap(),
         )
-    };
+    });
     f.okay("IDirect3DSwapChain9::Present", &[extra, 0, 0, 0, 0, 0]);
-    let after = {
-        let e = env(&mut f);
+    let after = f.m.with_service_env(|e| {
         (
-            resources::resource(&e, b0).unwrap().surface.unwrap(),
-            resources::resource(&e, b1).unwrap().surface.unwrap(),
+            resources::resource(e, b0).unwrap().surface.unwrap(),
+            resources::resource(e, b1).unwrap().surface.unwrap(),
         )
-    };
+    });
     assert_ne!(before.0, after.0);
     assert_eq!(after.0, before.1);
     assert_ne!(after.1, before.0);
@@ -3068,7 +3135,7 @@ fn additional_swap_chain_ex_tracks_present_count_and_survives_reset_ex() {
     f.okay("IDirect3DSwapChain9Ex::GetLastPresentCount", &[extra, out]);
     assert_eq!(f.m.cpu.read_u32(out).unwrap(), 1);
     for ptr in [extra, implicit, dev, factory] {
-        assert_eq!(release(&mut env(&mut f), ptr), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, ptr)), 0);
     }
 }
 

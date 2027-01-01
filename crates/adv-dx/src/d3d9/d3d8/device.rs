@@ -54,7 +54,7 @@ fn reset(
     // A reset device starts without state blocks; shader handles survive.
     after(env, outcome, move |env, outcome| {
         if matches!(outcome, Outcome::Return(0)) {
-            handles::release_blocks(env, this);
+            env.with_service_env(|env| handles::release_blocks(env, this.addr()));
         }
         outcome
     })
@@ -89,7 +89,7 @@ fn discard_bytes(env: &mut Env<'_>, this: GuestPtr<()>, _bytes: u32) -> u32 {
 /// Driver statistics: identifiers below 4 are invalid, the rest unreported.
 #[win32(d3d8, name = "IDirect3DDevice8::GetInfo", level = implement)]
 fn info(env: &mut Env<'_>, this: GuestPtr<()>, id: u32, _data: GuestPtr<()>, _size: u32) -> u32 {
-    if device(env, this.addr()).is_none() {
+    if !env.with_service_env(|env| device(env, this.addr()).is_some()) {
         return INVALID;
     }
     if id < 4 { 0x8000_4005 } else { 1 }
@@ -118,7 +118,7 @@ fn process_vertices(
 }
 #[win32(d3d8, name = "IDirect3DDevice8::GetFrontBuffer", level = implement)]
 fn front_buffer(env: &mut Env<'_>, this: GuestPtr<()>, destination: GuestPtr<()>) -> Outcome {
-    if device(env, this.addr()).is_none() {
+    if !env.with_service_env(|env| device(env, this.addr()).is_some()) {
         return Outcome::Return(INVALID);
     }
     readback::front(env, this, 0, destination)

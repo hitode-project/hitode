@@ -50,7 +50,7 @@ fn system_memory_cursor_request_fails_without_retaining_or_discarding_pixels() {
         thunk: 0,
     };
     let (device, owner, _, _) = super::super::tests::setup(&mut env);
-    let output = alloc(&mut env, 8).unwrap();
+    let output = env.with_service_env(|e| alloc(e, 8)).unwrap();
     let before = env.sys.objects.object_count();
     assert_eq!(
         call(
@@ -62,8 +62,11 @@ fn system_memory_cursor_request_fails_without_retaining_or_discarding_pixels() {
         0
     );
     let surface = env.cpu.read_u32(output).unwrap();
-    let identity = com(&env)
-        .identity::<Payload>(&env.sys.objects, surface)
+    let identity = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, surface.into())
         .unwrap();
     assert_eq!(env.sys.objects.object_count(), before + 1);
     assert_eq!(
@@ -93,7 +96,10 @@ fn system_memory_cursor_request_fails_without_retaining_or_discarding_pixels() {
     );
 
     let count = env.sys.objects.object_count();
-    let aliases = env.sys.objects.alias_count(com(&env).namespace());
+    let aliases = env
+        .sys
+        .objects
+        .alias_count(env.ext.get::<State>().com.namespace());
     let refs = env.sys.objects.strong_count(owner);
     for _ in 0..2 {
         assert_eq!(
@@ -103,9 +109,20 @@ fn system_memory_cursor_request_fails_without_retaining_or_discarding_pixels() {
     }
     assert_eq!(env.cpu.read_u32(pixels).unwrap(), 0xff332211);
     assert_eq!(env.sys.objects.object_count(), count);
-    assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), aliases);
+    assert_eq!(
+        env.sys
+            .objects
+            .alias_count(env.ext.get::<State>().com.namespace()),
+        aliases
+    );
     assert_eq!(env.sys.objects.strong_count(owner), refs);
-    assert_eq!(com(&env).references(&env.sys.objects, identity), Some(1));
+    assert_eq!(
+        env.ext
+            .get::<State>()
+            .com
+            .references(&env.sys.objects, identity),
+        Some(1)
+    );
     assert_eq!(env.cpu.read_u32(teb_addr(0) + 0x34).unwrap(), 0x76543210);
     let diagnostics = env.ext.get::<ApiDiagnostics>();
     assert_eq!(diagnostics.stub_calls, 0);
@@ -127,7 +144,13 @@ fn system_memory_cursor_request_fails_without_retaining_or_discarding_pixels() {
         ),
         0
     );
-    assert!(com(&env).get_identity(&env.sys.objects, identity).is_none());
+    assert!(
+        env.ext
+            .get::<State>()
+            .com
+            .get_identity(&env.sys.objects, identity)
+            .is_none()
+    );
     assert_eq!(env.sys.objects.object_count(), before);
 }
 
@@ -143,9 +166,19 @@ fn cursor_validates_interface_owner_dimensions_format_and_hotspot() {
         thunk: 0,
     };
     let (pointer, owner, surface, id) = super::super::tests::setup(&mut env);
-    let factory = device(&env, pointer).unwrap().factory;
-    let factory_pointer = com(&env).canonical(&env.sys.objects, factory).unwrap();
-    if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
+    let factory = env.with_service_env(|e| device(e, pointer).unwrap().factory);
+    let factory_pointer = env
+        .ext
+        .get::<State>()
+        .com
+        .canonical(&env.sys.objects, factory)
+        .unwrap() as u32;
+    if let Some(Payload::Resource(r)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, id)
+    {
         r.desc.Format = 21;
         r.desc.Width = 32;
         r.desc.Height = 32;
@@ -194,7 +227,12 @@ fn cursor_validates_interface_owner_dimensions_format_and_hotspot() {
         (32, 64, 21),
         (32, 32, 22),
     ] {
-        if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
+        if let Some(Payload::Resource(r)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, id)
+        {
             r.desc.Width = width;
             r.desc.Height = height;
             r.desc.Format = format;
@@ -214,7 +252,12 @@ fn cursor_validates_interface_owner_dimensions_format_and_hotspot() {
         (resources::Kind::Surface, factory),
         (resources::Kind::Texture, owner),
     ] {
-        if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
+        if let Some(Payload::Resource(r)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, id)
+        {
             r.desc.Width = 32;
             r.desc.Height = 32;
             r.desc.Format = 21;

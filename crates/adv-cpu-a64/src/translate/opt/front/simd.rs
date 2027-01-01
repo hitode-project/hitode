@@ -22,7 +22,7 @@ impl Front<'_> {
             && s.mem.disp.is_multiple_of(16);
         if s.memory() && s.aligned && !constant {
             let addr = self.address(s.mem)?;
-            let pc = self.unit.trace.insts[self.index].pc;
+            let pc = self.unit.trace.insts[self.index].pc.into();
             self.func.push(self.block, Op::Aligned { addr, pc });
         }
         if s.kind == Kind::StoreControl {

@@ -104,44 +104,54 @@ pub(super) fn apply_clip_plane(f: &mut fixed::CachedFixed, index: u32, values: [
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetClipPlane",level=state)]
 fn set_clip_plane(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, plane: GuestPtr<f32>) -> u32 {
-    if index >= 6 || device(env, this.addr()).is_none() {
-        return INVALID;
-    }
-    let Ok(values) = GuestPtr::<[f32; 4]>::new(plane.addr()).read(env.cpu) else {
-        return INVALID;
-    };
+    env.with_service_env(|env| {
+        if index >= 6 || device(env, this.addr()).is_none() {
+            return INVALID;
+        }
+        let Ok(values) = env.vm.mem().read_pod::<[f32; 4]>(u64::from(plane.addr())) else {
+            return INVALID;
+        };
+        change_clip_plane(env, this.addr(), index, values)
+    })
+}
+/// Set plane `index`, which must be below six.
+pub(super) fn change_clip_plane(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    index: u32,
+    values: [f32; 4],
+) -> u32 {
     if values.iter().any(|v| !v.is_finite()) {
         return INVALID;
     }
-    fixed::update_fixed(
-        env,
-        this.addr(),
-        Ok(Setting::ClipPlane(index as usize, values)),
-    )
+    fixed::update_fixed(env, this, Ok(Setting::ClipPlane(index as usize, values)))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetClipPlane",level=implement)]
 fn get_clip_plane(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, plane: GuestPtr<f32>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
-    };
-    let Some(values) = d
-        .hot
-        .borrow()
-        .fixed
-        .clip_planes
-        .get(index as usize)
-        .copied()
-    else {
-        return INVALID;
-    };
-    GuestPtr::<[f32; 4]>::new(plane.addr())
-        .write(env.cpu, values)
-        .map_or(INVALID, |()| 0)
+    env.with_service_env(|env| {
+        let Some(d) = device(env, this.addr()) else {
+            return INVALID;
+        };
+        let Some(values) = d
+            .hot
+            .borrow()
+            .fixed
+            .clip_planes
+            .get(index as usize)
+            .copied()
+        else {
+            return INVALID;
+        };
+        env.vm
+            .mem_mut()
+            .write_pod(u64::from(plane.addr()), values)
+            .map_or(INVALID, |()| 0)
+    })
 }
 
 /// Whether a draw takes this path: a shader is bound, or the fixed pixel
 /// stages combine a second stage, which only the assembled program draws.
-pub(super) fn active(env: &Env<'_>, pointer: u32) -> bool {
+pub(super) fn active(env: &ServiceEnv<'_>, pointer: u32) -> bool {
     device(env, pointer).is_some_and(|d| {
         let hot = d.hot.borrow();
         hot.shaders.vertex.is_some()
@@ -194,9 +204,10 @@ fn format(kind: u8) -> Result<AttributeFormat, u32> {
         _ => return Err(INVALID),
     })
 }
-fn inputs(env: &Env<'_>, hot: &HotDevice, vs: &Shader) -> Result<Vec<Input>, u32> {
+fn inputs(env: &ServiceEnv<'_>, hot: &HotDevice, vs: &Shader) -> Result<Vec<Input>, u32> {
     if let Some(id) = hot.buffers.declaration {
-        let Some(Payload::Declaration(decl)) = com(env).get_identity(&env.sys.objects, id) else {
+        let Some(Payload::Declaration(decl)) = com(env).get_identity(&env.services.objects, id)
+        else {
             return Err(INVALID);
         };
         return declaration_inputs(&decl.elements, vs);
@@ -255,7 +266,7 @@ struct StageProgram {
     parsed: std::sync::Arc<Shader>,
     translation: std::sync::Arc<Translation>,
 }
-fn stage(env: &Env<'_>, id: Option<Id>) -> Result<Option<StageProgram>, u32> {
+fn stage(env: &ServiceEnv<'_>, id: Option<Id>) -> Result<Option<StageProgram>, u32> {
     id.map(|id| {
         let s = shaders::bound(env, id).ok_or(INVALID)?;
         Ok(StageProgram {
@@ -275,12 +286,13 @@ pub(super) fn sampler_slot(sampler: u32) -> Option<usize> {
 }
 // POSITIONT bypasses vertex processing even while a shader remains bound.
 // The binding itself stays visible to getters and state blocks.
-fn vertex_shader(env: &Env<'_>, hot: &HotDevice) -> Result<Option<Id>, u32> {
+fn vertex_shader(env: &ServiceEnv<'_>, hot: &HotDevice) -> Result<Option<Id>, u32> {
     let Some(vertex) = hot.shaders.vertex else {
         return Ok(None);
     };
     let transformed = if let Some(id) = hot.buffers.declaration {
-        let Some(Payload::Declaration(declaration)) = com(env).get_identity(&env.sys.objects, id)
+        let Some(Payload::Declaration(declaration)) =
+            com(env).get_identity(&env.services.objects, id)
         else {
             return Err(INVALID);
         };
@@ -352,7 +364,7 @@ pub(super) struct ShaderPlan {
     samplers: Samplers,
 }
 
-fn shader_plan(env: &Env<'_>, hot: &HotDevice) -> Result<Rc<ShaderPlan>, u32> {
+fn shader_plan(env: &ServiceEnv<'_>, hot: &HotDevice) -> Result<Rc<ShaderPlan>, u32> {
     let stages = hot.stages();
     let key = ShaderKey {
         shaders: [hot.shaders.vertex, hot.shaders.pixel],
@@ -381,7 +393,7 @@ fn shader_plan(env: &Env<'_>, hot: &HotDevice) -> Result<Rc<ShaderPlan>, u32> {
     Ok(plan)
 }
 
-pub(super) fn sample_mask(env: &Env<'_>, hot: &HotDevice) -> Result<u32, u32> {
+pub(super) fn sample_mask(env: &ServiceEnv<'_>, hot: &HotDevice) -> Result<u32, u32> {
     if hot.shaders.vertex.is_none() && hot.shaders.pixel.is_none() {
         return Ok(hot.stages().sample_mask());
     }
@@ -395,7 +407,7 @@ enum VertexKey {
 }
 
 fn vertex_layout(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     hot: &HotDevice,
     vs: Option<&StageProgram>,
     fixed: Option<fixed_core::VertexLayout>,
@@ -417,11 +429,11 @@ fn vertex_layout(
 }
 
 pub(super) fn prepare(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     kind: i32,
     count: u32,
-    up: Option<(GuestPtr<u8>, u32)>,
+    up: Option<(u64, u32)>,
     indices: Option<&buffers::Indices>,
     start: u32,
 ) -> Result<fixed::Draw, u32> {
@@ -441,7 +453,7 @@ pub(super) fn prepare(
                     .join("; ")
             })
             .unwrap_or_default();
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::DrawPrimitive",
             &format!("programmable shader/declaration unavailable: {detail}"),
@@ -522,11 +534,11 @@ pub(super) fn raster_parameters(
 }
 
 fn prepare_checked(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     kind: i32,
     count: u32,
-    up: Option<(GuestPtr<u8>, u32)>,
+    up: Option<(u64, u32)>,
     indices: Option<&buffers::Indices>,
     start: u32,
 ) -> Result<fixed::Draw, u32> {
@@ -836,7 +848,7 @@ fn prepare_checked(
     Ok(draw)
 }
 fn texture(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     hot: &HotDevice,
     slot: usize,
     state: &adv_device::gpu::DrawState,
@@ -853,7 +865,7 @@ fn texture(
             sampler: state.sampler,
         });
     };
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
         return Err(INVALID);
     };
     if resources::sampling_blocked(env, r) {

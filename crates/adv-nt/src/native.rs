@@ -103,6 +103,8 @@ pub use fonts::FontFrontend;
 mod imm;
 mod imports;
 mod input;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+pub use input::queue_key_state;
 pub use input::{
     UserServices, WINDOW_SURFACE_ALPHA_MASK, WINDOW_SURFACE_BOUNDS, WINDOW_SURFACE_COLOR_KEY,
     WINDOW_SURFACE_MUTEX, WINDOW_SURFACE_RECT, WINDOW_SURFACE_SHAPE_BITMAP,

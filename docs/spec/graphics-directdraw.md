@@ -102,6 +102,9 @@ Failed SetColorKey calls retain the previous key. A destination-keyed Blt return
 **Verification**: Test
 **Basis**: Measured on Windows 11 DirectDraw 7.
 
+While a DC is leased, another `GetDC` MUST return `DDERR_DCALREADYCREATED` and `Lock` MUST return `DDERR_SURFACEBUSY`.
+`ReleaseDC` MUST reject a handle from another surface with `DDERR_INVALIDPARAMS`. Destroying the last owner MUST discard any outstanding DC.
+
 ### GFX-DDRAW-14 Surface storage
 
 **Rule**: `CreateSurface` MUST map more guest storage when no free block of the surface store holds the surface. It MUST return `E_OUTOFMEMORY` only when no mapping is possible. Released storage MUST be reused before the store maps more.

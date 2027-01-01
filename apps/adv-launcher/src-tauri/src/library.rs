@@ -1248,6 +1248,10 @@ impl Library {
     }
 }
 type Known = Vec<(PathBuf, String, String)>;
+/// How programs beside a game are named. Unity's crash handler is larger than
+/// the game's own program.
+const NOT_MAIN: [&str; 5] = ["setup", "install", "unins", "config", "unitycrashhandler"];
+
 fn inspect(known: &Known, folder: &Path) -> io::Result<FolderInspection> {
     let folder = fs::canonicalize(folder)?;
     let mut exes = Vec::new();
@@ -1285,11 +1289,18 @@ fn inspect(known: &Known, folder: &Path) -> io::Result<FolderInspection> {
     }
     exes.sort_by_key(|e| std::cmp::Reverse(e.size));
     registry_files.sort_by_key(|name| registry_file_rank(name));
-    let suggested = exes.iter().position(|e| {
-        e.supported()
-            && !prefixed(&e.path, &["setup", "install", "unins", "config"])
-            && !packaged(&folder.join(&e.path))
-    });
+    let main: Vec<usize> = (0..exes.len())
+        .filter(|&i| {
+            let e = &exes[i];
+            e.supported() && !prefixed(&e.path, &NOT_MAIN) && !packaged(&folder.join(&e.path))
+        })
+        .collect();
+    // A game that ships both widths needs no download for its 32-bit one.
+    let suggested = main
+        .iter()
+        .copied()
+        .find(|&i| cfg!(windows) || exes[i].arch == "x86")
+        .or(main.first().copied());
     let name = folder.file_name().unwrap_or_default();
     let title = name.to_string_lossy().into();
     let existing = known.iter().find(|(known, _, _)| *known == folder);
@@ -1613,6 +1624,10 @@ pub(crate) fn machine(path: &Path) -> &'static str {
         _ => "other",
     }
 }
+/// Whether the shared runtime can run programs of this [`machine`].
+pub(crate) fn translated(machine: &str) -> bool {
+    matches!(machine, "x86" | "x64")
+}
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExeCandidate {
@@ -1625,7 +1640,7 @@ pub struct ExeCandidate {
 
 impl ExeCandidate {
     fn supported(&self) -> bool {
-        cfg!(windows) || self.arch == "x86"
+        cfg!(windows) || translated(self.arch)
     }
 }
 
@@ -2686,10 +2701,13 @@ mod tests {
             Some(&found.exes[expected].path)
         );
         fs::remove_file(dir.join("game_chs.EXE")).unwrap();
-        assert_eq!(
-            scan(&lib.known(), dir.clone(), 1).unwrap()[0].setup,
-            !cfg!(windows)
-        );
+        // Without a 32-bit one the 64-bit program is the game, and not the
+        // larger crash handler beside it.
+        pe(&dir, "UnityCrashHandler64.exe", 0x8664, 400);
+        let row = &scan(&lib.known(), dir.clone(), 1).unwrap()[0];
+        assert!(!row.setup);
+        assert_eq!(row.exe.as_ref().map(|e| e.path.as_str()), Some("large.exe"));
+        fs::remove_file(dir.join("UnityCrashHandler64.exe")).unwrap();
         fs::remove_file(dir.join("large.exe")).unwrap();
         fs::remove_file(dir.join("odd.exe")).unwrap();
         fs::remove_file(dir.join("invalid.exe")).unwrap();

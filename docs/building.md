@@ -76,8 +76,8 @@ mobile device. With one platform, `-- COMMAND` runs a custom command in
 
 Release CI and the local packaging script run [compact.py](../tools/wine/compact.py)
 on the pinned Wine distribution. It removes trailing COFF tables from eligible
-PE32 images, checks section contents and updates PE checksums and identity
-hashes. An explicit local `ADV_WINE_DIST` passes through unchanged.
+PE32 and PE32+ images, checks section contents and updates PE checksums and
+identity hashes. An explicit local `ADV_WINE_DIST` passes through unchanged.
 
 Cargo groups related files into independent XZ streams in one `wine.xz` asset.
 It shares the verified archive and block index under `$CARGO_HOME/hitode/wine`
@@ -103,7 +103,9 @@ No page fault or ordinary file read runs a decoder. The installation stays
 locked for the process lifetime. At the next process start, a cache over
 80 MiB can reclaim cold files toward 70 MiB, keeping startup files, the
 requested working set and verified files marked read-only by the guest.
-The player replaces damaged read-only cache entries before starting Wine.
+With the [Win64 layer](#wine-media-distribution) installed the limits are 192 and
+176 MiB. The player replaces damaged read-only cache entries before starting
+Wine.
 
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.
@@ -269,13 +271,114 @@ cargo test --release -p adv-runtime --features gpu,media --test wine_media
 cargo test --release -p adv-runtime --test wine_midi --test wine_dmusic
 ```
 
+### Unified Win64+WoW64 distribution
+
+To build a Wine 11.0 distribution with AMD64 (`x86_64-windows`, `x86_64-unix`),
+WoW64 (`i386-windows` including `wineboot.exe` and `apisetschema.dll`), and
+32-bit Unix (`i386-unix` including `win32u.so` and `ws2_32.so`) modules, use a
+Linux `x86_64` host with `gcc` (with 32-bit `-m32` multilib support), `make`,
+`flex`, `bison`, `patch`, `python3`, `strip`, 64-bit and i386 FreeType
+development headers, `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-strip`,
+`i686-w64-mingw32-gcc`, and `i686-w64-mingw32-strip`. Fetch the pinned source
+archive from [wine.json](../tools/release/wine.json) and run
+[build-win64.sh](../tools/wine/build-win64.sh) into a new work directory and an
+empty, non-symlink output directory.
+
+```sh
+python3 tools/release/fetch_wine.py OUT source
+tools/wine/build-win64.sh OUT/wine-11.0.tar.xz WORK DIST "$(nproc)"
+```
+
+By default `build-win64.sh` applies `tools/wine/patches/*.patch`, configures
+both `--enable-win64 --enable-archs=x86_64,i386` and a companion scalar-SSE
+i386 build (supplying `i386-windows/wineboot.exe`, `apisetschema.dll`, and
+`lib/wine/i386-unix/*.so`), preserves unstripped binaries under
+`WORK/debug-dist` for [identity.py](../tools/wine/identity.py), strips debug
+information from staged PE and ELF files, generates `share/hitode/prefix` with
+[prefix-template.sh](../tools/wine/prefix-template.sh), and writes
+`share/hitode/win64-dist.json` with [win64_dist.py](../tools/wine/win64_dist.py).
+Pass `--win64-only` for a standalone `x86_64` build, or use
+[build-ntdll64.sh](../tools/wine/build-ntdll64.sh) for a loader `ntdll`
+component pair. Both build scripts refuse non-Linux `x86_64` hosts before
+starting a build.
+
+Verify a staged Win64 or unified Win64+WoW64 distribution on any host without
+executing its binaries:
+
+```sh
+python3 tools/wine/win64_dist.py verify DIST
+python3 tools/wine/win64_dist.py verify --layout unified --require-prefix-template DIST
+```
+
+Test a unified distribution next to the i386 one that the player bundles:
+
+```sh
+ADV_WINE_DIST=DIST ADV_WINE_BUNDLED_DIST=I386_DIST \
+  cargo test -p adv-runtime --features gpu,media --test win64
+```
+
+The default player bundles i386 and offers the Win64 layer as a download.
+With a unified `ADV_WINE_DIST`, the player can run both architectures out of
+the box. A separately installed Win64 layer takes precedence until removed.
+To build that layer, install the [x64 text reader](#text-reader-dll) into the unified
+distribution first, then refresh its manifest and pack the layer:
+
+```sh
+python3 tools/wine/win64_dist.py create --layout unified --require-prefix-template DIST
+python3 tools/wine/win64_dist.py pack-x64 DIST OUT
+```
+
+`OUT/hitode-wine-x64-<version>.tar.xz` holds what the i386 distribution lacks:
+`lib/wine/x86_64-windows`, `lib/wine/x86_64-unix`,
+`share/hitode/identity/x86_64-windows`, `share/hitode/licenses/LunaHook64`
+and the `#arch=win64` prefix template in
+`share/hitode/prefix`. Its modules lose their COFF tables through the same
+[compact.py](../tools/wine/compact.py) step as the bundled i386 half. DIST keeps
+them. The same files give the same archive. The command prints the archive's size
+and SHA-256.
+
+The archive is an ordinary tar file in several xz streams. The first stream
+holds the folders and `share/hitode/wine-x64.json`, which lists every file with
+its size and SHA-256 and every other stream with its range, SHA-256 and files.
+Each other stream is a block of whole files that decodes on its own. The packer
+pins the modules that [layout.rs](../apps/adv-launcher/src-tauri/build/layout.rs)
+names for the i386 half with `LunaHook64.dll` in place of `LunaHook32.dll`,
+their static dependencies and everything that is not a
+Windows module. Pinned files and deferred ones never share a block.
+
+The launcher keeps the archive beside the files. Installation checks each
+block's digest, unpacks the pinned files and leaves the other modules sparse,
+as for the bundled half. The first open of such a module, by a program or by
+the host through the combined installation's links, unpacks it and its
+dependencies. The layer has a limit of its own: beyond its pinned files it keeps
+128 MiB of the others, and reclaims them toward 112 MiB.
+
+To publish it, upload the archive to a release and set the launcher's
+[pinned URL and SHA-256](configuration.md#environment-variables). The template
+links modules of both widths, so pack a build whose i386 half has the modules of
+the [pinned distribution](../tools/release/wine.json).
+
 ## Text reader DLL
 
-Pinned Wine includes `LunaHook32.dll`. Rebuild it only when updating
-[the adapter](../tools/text_reader/CMakeLists.txt) or LunaHook. Use an x86
-MSVC developer prompt with Ninja and CMake 3.20+. Set `LUNATRANSLATOR` to
-[the pinned checkout](https://github.com/HIllya51/LunaTranslator/tree/1cafa7beee2548a8ad82ff26151bab092378fc88)
-and `ADV_WINE_DIST` to an independent copy of the complete stripped installation.
+The player bundles `LunaHook32.dll` with i386 Wine. Only the downloaded Win64
+layer carries `LunaHook64.dll`. Both use [the same adapter](../tools/text_reader/CMakeLists.txt)
+and [pinned LunaTranslator revision](https://github.com/HIllya51/LunaTranslator/tree/1cafa7beee2548a8ad82ff26151bab092378fc88).
+Use an MSVC developer prompt with Ninja and CMake 3.20+. Set `ADV_WINE_DIST`
+to an independent copy of the distribution for that width.
+
+For the Win64 layer, use an x64 prompt and a unified distribution. The build
+checks the archive's SHA-256, compiles from it and installs it alongside the
+GPLv3 license, attribution and adapter sources in `share/hitode/licenses/LunaHook64/`.
+
+```bat
+curl.exe -fL https://codeload.github.com/HIllya51/LunaTranslator/tar.gz/1cafa7beee2548a8ad82ff26151bab092378fc88 --create-dirs -o target/scratch/LunaTranslator.tar.gz
+cmake -S tools/text_reader -B target/scratch/text_reader64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DLUNATRANSLATOR_ARCHIVE=target/scratch/LunaTranslator.tar.gz
+cmake --build target/scratch/text_reader64
+cmake --install target/scratch/text_reader64 --prefix "%ADV_WINE_DIST%"
+```
+
+For the bundled reader, use an x86 prompt and the stripped i386 distribution.
+Set `LUNATRANSLATOR` to the pinned checkout.
 
 ```bat
 python tools/fixtures/check_hcode.py "%LUNATRANSLATOR%"
@@ -284,12 +387,13 @@ cmake --build target/scratch/text_reader
 cmake --install target/scratch/text_reader --prefix "%ADV_WINE_DIST%"
 ```
 
-On the test host, point `ADV_WINE_DIST` at that installation and run
-`cargo test -p adv-shell --lib subtitles`. For upstream updates, check the
-character tables, license, `upstream_revision` and modification notice.
-Include the GPLv3 license, attribution and adapter sources in
-`share/hitode/licenses/LunaHook/`. Publish the distribution with its
+Keep the bundled reader's license, attribution and adapter sources in
+`share/hitode/licenses/LunaHook/`. Publish the i386 distribution with its
 LunaTranslator source archive and update [the Wine pin](../tools/release/wine.json).
+
+On the test host, point `ADV_WINE_DIST` at the installation and run
+`cargo test -p adv-shell --lib subtitles`. For upstream updates, check the
+character tables, license, `upstream_revision`, archive digest and modification notice.
 
 ## NAS save repository
 

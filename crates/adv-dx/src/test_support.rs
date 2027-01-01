@@ -2,13 +2,65 @@
 #![cfg(test)]
 #![allow(dead_code)]
 use adv_abi::{Conv, Env, Outcome, Registry};
-use adv_cpu::backend::{Backend, GuestExt};
+use adv_cpu::backend::{Backend, Guest, GuestExt, MemFault, Prot, Reg};
 use adv_machine::{Machine, Wait, layout::teb};
 use adv_os::{
     Heaps, OsConfig, Vfs,
     com::{ClassFactories, Iid},
     vfs::FileObj,
 };
+
+/// A guest that records what a handler reads or probes, for refusals whose
+/// result does not say whether the caller's memory was touched first.
+pub struct ReadLog<'a> {
+    cpu: &'a mut dyn Guest,
+    reads: std::cell::RefCell<Vec<(u32, u32)>>,
+}
+
+impl<'a> ReadLog<'a> {
+    pub fn new(cpu: &'a mut dyn Guest) -> Self {
+        let reads = Default::default();
+        Self { cpu, reads }
+    }
+    /// The address and length of each access that overlaps `len` bytes at `at`.
+    pub fn within(&self, at: u32, len: u32) -> Vec<(u32, u32)> {
+        let end = |at: u32, len: u32| u64::from(at) + u64::from(len);
+        let mut reads = self.reads.borrow().clone();
+        reads.retain(|&(from, size)| {
+            u64::from(from) < end(at, len) && u64::from(at) < end(from, size)
+        });
+        reads
+    }
+}
+
+impl Guest for ReadLog<'_> {
+    fn reg(&self, r: Reg) -> u32 {
+        self.cpu.reg(r)
+    }
+    fn set_reg(&mut self, r: Reg, value: u32) {
+        self.cpu.set_reg(r, value);
+    }
+    fn read(&self, at: u32, data: &mut [u8]) -> Result<(), MemFault> {
+        self.reads.borrow_mut().push((at, data.len() as u32));
+        self.cpu.read(at, data)
+    }
+    fn write(&mut self, at: u32, data: &[u8]) -> Result<(), MemFault> {
+        self.cpu.write(at, data)
+    }
+    fn accessible(&self, at: u32, len: u32, prot: Prot) -> bool {
+        self.reads.borrow_mut().push((at, len));
+        self.cpu.accessible(at, len, prot)
+    }
+    fn map(&mut self, at: u32, len: u32, prot: Prot) -> Result<(), MemFault> {
+        self.cpu.map(at, len, prot)
+    }
+    fn protect(&mut self, at: u32, len: u32, prot: Prot) -> Result<(), MemFault> {
+        self.cpu.protect(at, len, prot)
+    }
+    fn unmap(&mut self, at: u32, len: u32) -> Result<(), MemFault> {
+        self.cpu.unmap(at, len)
+    }
+}
 
 pub fn install<B: Backend>(machine: &mut Machine<B>) {
     let mut heaps = Heaps::default();
@@ -115,7 +167,6 @@ fn open(env: &mut Env<'_>) -> Outcome {
 
 #[cfg(feature = "gpu")]
 pub mod dc {
-    use super::*;
     use adv_dx::interop::MemoryDc;
     use std::collections::BTreeMap;
 
@@ -128,7 +179,7 @@ pub mod dc {
         MemoryDc {
             create: |env, surface, then| {
                 let mut bytes = vec![0; (surface.pitch * surface.height) as usize];
-                env.cpu.read(surface.pixels, &mut bytes).unwrap();
+                env.vm.mem().read(surface.pixels, &mut bytes).unwrap();
                 let state = env.ext.get_or_default::<State>();
                 state.next += 1;
                 let dc = state.next;
@@ -136,15 +187,16 @@ pub mod dc {
                 then(env, Ok(dc))
             },
             flush: |env, dc, surface, then| {
-                let bytes = &env.ext.get::<State>().pixels[&dc];
-                let result = if env.cpu.accessible(
+                let bytes = env.ext.get::<State>().pixels[&dc].clone();
+                let result = if env.vm.mem().accessible(
                     surface.pixels,
-                    bytes.len() as u32,
+                    bytes.len(),
                     adv_cpu::backend::Prot::WRITE,
                 ) {
-                    env.cpu
-                        .write(surface.pixels, bytes)
-                        .map_err(|error| error.to_string())
+                    env.vm
+                        .mem_mut()
+                        .write(surface.pixels, &bytes)
+                        .map_err(|error| format!("{error:?}"))
                 } else {
                     Err("DC writeback is not writable".into())
                 };
@@ -157,7 +209,7 @@ pub mod dc {
             discard,
         }
     }
-    fn discard(env: &mut Env<'_>, dc: u32) {
+    fn discard(env: &mut adv_machine::ServiceEnv<'_>, dc: u32) {
         env.ext.get_mut::<State>().pixels.remove(&dc).unwrap();
     }
 }

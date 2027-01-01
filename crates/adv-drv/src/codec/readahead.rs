@@ -42,33 +42,39 @@ impl Page {
     }
 
     pub(super) fn locate(self, ranges: &[(ReadSource, u32)]) -> Option<ReadSource> {
-        let mut bytes = [0; 8192];
-        for (source, length) in ranges {
-            let mut scanned = 0;
-            let length = *length as usize;
-            while length - scanned >= PAGE_HEADER {
-                let count = bytes.len().min(length - scanned);
-                let offset = source.offset + scanned as u64;
-                if source
-                    .file
-                    .read_exact_at(&mut bytes[..count], offset)
-                    .is_err()
-                {
-                    break;
-                }
-                if let Some(delta) = bytes[..count].windows(PAGE_HEADER).position(|header| {
-                    header.starts_with(b"OggS\0") && header[14..26] == self.identity
-                }) {
-                    return Some(ReadSource {
-                        file: source.file.clone(),
-                        offset: offset + delta as u64,
-                    });
-                }
-                scanned += count - (PAGE_HEADER - 1);
-            }
-        }
-        None
+        locate(ranges, |header| header[14..26] == self.identity)
     }
+}
+
+/// The latest observed page whose complete header satisfies `same`.
+fn locate(ranges: &[(ReadSource, u32)], same: impl Fn(&[u8]) -> bool) -> Option<ReadSource> {
+    let mut bytes = [0; 8192];
+    for (source, length) in ranges {
+        let mut scanned = 0;
+        let length = *length as usize;
+        while length - scanned >= PAGE_HEADER {
+            let count = bytes.len().min(length - scanned);
+            let offset = source.offset + scanned as u64;
+            if source
+                .file
+                .read_exact_at(&mut bytes[..count], offset)
+                .is_err()
+            {
+                break;
+            }
+            if let Some(delta) = bytes[..count]
+                .windows(PAGE_HEADER)
+                .position(|header| header.starts_with(b"OggS\0") && same(header))
+            {
+                return Some(ReadSource {
+                    file: source.file.clone(),
+                    offset: offset + delta as u64,
+                });
+            }
+            scanned += count - (PAGE_HEADER - 1);
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -77,6 +83,25 @@ pub(super) struct Tail {
     pub serial: u32,
     pub sequence: u32,
     pub eos: bool,
+}
+
+impl Tail {
+    /// The end of the accepted page `sequence` within observed file reads.
+    pub(super) fn after(ranges: &[(ReadSource, u32)], serial: u32, sequence: u32) -> Option<Self> {
+        let source = locate(ranges, |header| {
+            word(header, 14) == serial && word(header, 18) == sequence
+        })?;
+        let mut header = [0; PAGE_HEADER];
+        source.file.read_exact_at(&mut header, source.offset).ok()?;
+        let mut laces = vec![0; header[26].into()];
+        source
+            .file
+            .read_exact_at(&mut laces, source.offset + PAGE_HEADER as u64)
+            .ok()?;
+        let body: u32 = laces.iter().map(|&lace| u32::from(lace)).sum();
+        let len = (PAGE_HEADER + laces.len()) as u32 + body;
+        Some(Page::new(&header, len)?.tail(source)).filter(|tail| !tail.eos)
+    }
 }
 
 pub(super) struct Packets {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::record::List;
 use adv_abi::types::D3D11_BOX;
+use bindings::{groups, owned, state, state_mut};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -14,6 +15,12 @@ pub(in crate::d3d11) struct Recording {
 
 enum Operation {
     Call(Command),
+    Update {
+        resource: u32,
+        subresource: u32,
+        area: Option<D3D11_BOX>,
+        bytes: Vec<u8>,
+    },
     ResetCounters(Vec<(u32, u32)>),
     Write {
         resource: u32,
@@ -25,10 +32,12 @@ enum Operation {
 struct Mapping {
     storage: map::Storage,
     mapped: Option<u32>,
+    /// Whether the list has contents of the storage, which a map can add to.
+    recorded: bool,
 }
 
 struct Command {
-    binding: u32,
+    method: &'static str,
     arguments: Box<[u32]>,
     data: Vec<(usize, Vec<u8>)>,
     state: Option<Snapshot>,
@@ -36,57 +45,106 @@ struct Command {
 
 pub(in crate::d3d11::glue::context) fn record(
     env: &mut Env<'_>,
-    method: &str,
+    method: &'static str,
 ) -> Result<(), Error> {
     if method == "flush" {
         return Ok(());
     }
+    let context = env.arg(0);
     let function = env.sys.thunks.get(env.thunk).f;
-    let arguments = (0..u32::from(function.conv.argc()))
+    let arguments: Vec<u32> = (0..u32::from(function.conv.argc()))
         .map(|i| env.arg(i))
         .collect();
+    env.with_service_env(|env| {
+        if method == "update_resource" {
+            return record_update_win32(env, context, &arguments);
+        }
+        let mut data = Vec::new();
+        let mut capture = |slot: usize, bytes: u32| -> Result<(), Error> {
+            let pointer = arguments[slot];
+            if pointer != 0 && bytes != 0 {
+                data.push((slot, array(env, pointer, bytes)?));
+            }
+            Ok(())
+        };
+        match method {
+            "copy_region" => capture(8, size_of::<D3D11_BOX>() as u32)?,
+            "clear_color" | "clear_uav_uint" | "clear_uav_float" => capture(2, 16)?,
+            "clear_view" => {
+                capture(2, 16)?;
+                let bytes = arguments[4]
+                    .checked_mul(size_of::<RECT>() as u32)
+                    .ok_or(Error::InvalidArgument)?;
+                capture(3, bytes)?;
+            }
+            _ => (),
+        }
+        record_args(env, context, method, arguments, data)
+    })
+}
+
+fn record_update_win32(
+    env: &mut ServiceEnv<'_>,
+    context: u32,
+    arguments: &[u32],
+) -> Result<(), Error> {
+    let resource_ptr = arguments[1];
+    let subresource = arguments[2];
+    let area = (arguments[3] != 0)
+        .then(|| read::<D3D11_BOX>(env, arguments[3]))
+        .transpose()?;
+    let Some(update) = gpu::Update::new(env, context, (resource_ptr, subresource), area)? else {
+        return Ok(());
+    };
+    let rows = update.rows(env, arguments[4].into(), (arguments[5], arguments[6]))?;
+    record_update(env, context, (resource_ptr, subresource), area, rows)
+}
+
+/// Record a deferred-context command with pre-decoded arguments and captured
+/// pointer payloads.
+pub(in crate::d3d11::glue::context) fn record_args(
+    env: &mut ServiceEnv<'_>,
+    context: u32,
+    method: &'static str,
+    arguments: Vec<u32>,
+    data: Vec<(usize, Vec<u8>)>,
+) -> Result<(), Error> {
+    if method == "flush" {
+        return Ok(());
+    }
     let mut command = Command {
-        binding: env.thunk,
-        arguments,
-        data: Vec::new(),
+        method,
+        arguments: arguments.into(),
+        data,
         state: None,
     };
     let mut references = BTreeSet::new();
     let objects: &[usize] = match method {
-        "copy_region" => {
-            command.capture(env, 8, size_of::<D3D11_BOX>() as u32)?;
-            &[1, 6]
-        }
-        "update_resource" => {
-            command.capture_update(env)?;
-            &[1]
-        }
+        "copy_region" => &[1, 6],
         "copy_resource" => &[1, 2],
         "resolve" | "copy_structure_count" => &[1, 3],
-        "clear_color" | "clear_uav_uint" | "clear_uav_float" => {
-            command.capture(env, 2, 16)?;
-            &[1]
-        }
-        "clear_view" => {
-            command.capture(env, 2, 16)?;
-            let bytes = command.arguments[4]
-                .checked_mul(size_of::<RECT>() as u32)
-                .ok_or(Error::InvalidArgument)?;
-            command.capture(env, 3, bytes)?;
-            &[1]
-        }
-        "clear_depth" | "generate_mips" | "begin_query" | "end_query" | "set_min_lod" => &[1],
-        "draw_indirect" | "draw_indexed_indirect" | "dispatch_indirect" => &[1],
+        "clear_color"
+        | "clear_uav_uint"
+        | "clear_uav_float"
+        | "clear_view"
+        | "clear_depth"
+        | "generate_mips"
+        | "begin_query"
+        | "end_query"
+        | "set_min_lod"
+        | "draw_indirect"
+        | "draw_indexed_indirect"
+        | "dispatch_indirect" => &[1],
         _ => &[],
     };
     for &slot in objects {
         let pointer = command.arguments[slot];
-        owned(env, pointer).ok_or(Error::InvalidArgument)?;
+        owned(env, context, pointer).ok_or(Error::InvalidArgument)?;
         references.insert(pointer);
     }
     if matches!(method, "begin_query" | "end_query") {
         let pointer = command.arguments[1];
-        let query = owned(env, pointer)
+        let query = owned(env, context, pointer)
             .and_then(Object::query)
             .ok_or(Error::InvalidArgument)?;
         let begin = method == "begin_query";
@@ -94,7 +152,7 @@ pub(in crate::d3d11::glue::context) fn record(
             query.kind,
             crate::d3d11::object::query::Kind::Event | crate::d3d11::object::query::Kind::Timestamp
         );
-        let recording = recording_mut(env);
+        let recording = recording_mut(env, context);
         recording.queries.insert(pointer);
         if begin && range {
             recording.open_queries.insert(pointer);
@@ -103,122 +161,124 @@ pub(in crate::d3d11::glue::context) fn record(
         }
     }
     if method.starts_with("draw") || method.starts_with("dispatch") {
-        command.state = Some(state(env)?.snapshot());
+        command.state = Some(state(env, context)?.snapshot());
     }
-    retain(env, references)?;
-    recording_mut(env).list.push(Operation::Call(command));
+    retain(env, context, references)?;
+    recording_mut(env, context)
+        .list
+        .push(Operation::Call(command));
+    Ok(())
+}
+
+/// Capture the rows while the caller still owns the source.
+pub(in crate::d3d11::glue::context) fn record_update(
+    env: &mut ServiceEnv<'_>,
+    context: u32,
+    (resource, subresource): (u32, u32),
+    area: Option<D3D11_BOX>,
+    rows: crate::d3d11::resource::GuestRows,
+) -> Result<(), Error> {
+    let bytes = rows.packed(env.vm.mem())?;
+    retain_binding(env, context, resource)?;
+    recording_mut(env, context).list.push(Operation::Update {
+        resource,
+        subresource,
+        area,
+        bytes,
+    });
     Ok(())
 }
 
 impl Command {
-    fn capture(&mut self, env: &Env<'_>, slot: usize, bytes: u32) -> Result<(), Error> {
-        let pointer = self.arguments[slot];
-        if pointer != 0 && bytes != 0 {
-            self.data.push((slot, array(env, pointer, bytes)?));
-        }
-        Ok(())
-    }
-
-    fn capture_update(&mut self, env: &Env<'_>) -> Result<(), Error> {
-        let resource = owned(env, self.arguments[1])
-            .and_then(Object::resource)
-            .ok_or(Error::InvalidArgument)?;
-        let subresource = self.arguments[2];
-        if subresource >= resource.subresources() {
-            return Err(Error::InvalidArgument);
-        }
-        let extent = if self.arguments[3] != 0 {
-            let area: D3D11_BOX = read(env, self.arguments[3])?;
-            self.capture(env, 3, size_of::<D3D11_BOX>() as u32)?;
-            [
-                area.right.saturating_sub(area.left),
-                area.bottom.saturating_sub(area.top),
-                area.back.saturating_sub(area.front),
-            ]
-        } else {
-            match resource {
-                Resource::Buffer(buffer) => [buffer.size(), 1, 1],
-                Resource::Texture(texture) => texture.extent(subresource % texture.levels()),
-            }
-        };
-        if extent.contains(&0) {
-            return Ok(());
-        }
-        let bytes = match resource {
-            Resource::Buffer(_) => extent[0],
-            Resource::Texture(texture) => {
-                let format = texture.format();
-                let row = u64::from(extent[0].div_ceil(u32::from(format.alignment[0])))
-                    * u64::from(format.aligned_unit_bytes);
-                let rows = extent[1].div_ceil(u32::from(format.alignment[1]));
-                let bytes = row
-                    + u64::from(rows - 1) * u64::from(self.arguments[5])
-                    + u64::from(extent[2] - 1) * u64::from(self.arguments[6]);
-                u32::try_from(bytes).map_err(|_| Error::InvalidArgument)?
-            }
-        };
-        self.capture(env, 4, bytes)
-    }
-
-    fn run(&self, env: &mut Env<'_>, context: u32) -> Result<(), Error> {
-        let mut arguments = self.arguments.to_vec();
-        arguments[0] = context;
-        let scratch_size: usize = self
-            .data
+    fn payload<T: Pod>(&self, slot: usize) -> Option<T> {
+        self.data
             .iter()
-            .map(|(_, bytes)| bytes.len().next_multiple_of(4))
-            .sum();
-        let scratch = if scratch_size == 0 {
-            0
-        } else {
-            let heaps = env.ext.get_mut::<adv_os::Heaps>();
-            heaps
-                .alloc(
-                    env.cpu,
-                    &mut env.sys.vm,
-                    heaps.process_heap,
-                    u32::try_from(scratch_size).map_err(|_| ObjectError::Exhausted)?,
-                    false,
-                )
-                .ok_or(ObjectError::Exhausted)?
-        };
-        let result = (|| {
-            let mut address = scratch;
-            for (slot, bytes) in &self.data {
-                env.cpu
-                    .write(address, bytes)
-                    .map_err(|_| Error::InvalidArgument)?;
-                arguments[*slot] = address;
-                address += bytes.len().next_multiple_of(4) as u32;
+            .find(|(s, _)| *s == slot)
+            .map(|(_, bytes)| bytemuck::pod_read_unaligned(bytes))
+    }
+
+    fn payload_slice<T: Pod>(&self, slot: usize) -> Vec<T> {
+        self.data
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, bytes)| {
+                bytes
+                    .chunks_exact(size_of::<T>())
+                    .map(bytemuck::pod_read_unaligned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn run(&self, env: &mut ServiceEnv<'_>, context: u32) -> Result<(), Error> {
+        let previous = self.state.as_ref().map(|snapshot| {
+            state_mut(env, context)
+                .ok()
+                .unwrap()
+                .replace_groups(snapshot.clone())
+        });
+        let a = &self.arguments;
+        let result = with_context(env, context, |env| match self.method {
+            "draw" => gpu::draw_args(env, a[1], a[2]),
+            "draw_indexed" => gpu::draw_indexed_args(env, a[1], a[2], a[3] as i32),
+            "draw_instanced" => gpu::draw_instanced_args(env, a[1], a[2], a[3], a[4]),
+            "draw_indexed_instanced" => {
+                gpu::draw_indexed_instanced_args(env, a[1], a[2], a[3], a[4] as i32, a[5])
             }
-            let previous = self.state.as_ref().map(|snapshot| {
-                state_mut(env)
-                    .ok()
-                    .unwrap()
-                    .replace_groups(snapshot.clone())
-            });
-            let result = env.invoke_host_u32(self.binding, arguments, |_, result| {
-                Outcome::Return(result.value())
-            });
-            if let Some(previous) = previous {
-                state_mut(env).ok().unwrap().replace_groups(previous);
+            "draw_indirect" => gpu::draw_indirect_args(env, a[1], a[2]),
+            "draw_indexed_indirect" => gpu::draw_indexed_indirect_args(env, a[1], a[2]),
+            "draw_auto" => gpu::draw_auto_args(env),
+            "dispatch" => gpu::dispatch_args(env, a[1], a[2], a[3]),
+            "dispatch_indirect" => gpu::dispatch_indirect_args(env, a[1], a[2]),
+            "copy_resource" => gpu::copy_resource_args(env, a[1], a[2]),
+            "copy_region" => gpu::copy_region_args(
+                env,
+                a[1],
+                a[2],
+                [a[3], a[4], a[5]],
+                a[6],
+                a[7],
+                self.payload::<D3D11_BOX>(8),
+            ),
+            "clear_color" => {
+                let color = self.payload::<[f32; 4]>(2).unwrap_or([0.0; 4]);
+                gpu::clear_color_args(env, a[1], color)
             }
-            match result {
-                Outcome::Return(_) => Ok(()),
-                _ => Err(Error::InvalidArgument),
+            "clear_depth" => gpu::clear_depth_args(env, a[1], a[2], a[3], a[4]),
+            "clear_uav_uint" => {
+                let values = self.payload::<[u32; 4]>(2).unwrap_or([0; 4]);
+                gpu::clear_uav_args(env, a[1], values, true)
             }
-        })();
-        if scratch != 0 {
-            free(env, scratch);
+            "clear_uav_float" => {
+                let values = self.payload::<[u32; 4]>(2).unwrap_or([0; 4]);
+                gpu::clear_uav_args(env, a[1], values, false)
+            }
+            "clear_view" => {
+                let color = self.payload::<[f32; 4]>(2).unwrap_or([0.0; 4]);
+                let rects = self.payload_slice::<RECT>(3);
+                gpu::clear_view_args(env, a[1], color, &rects)
+            }
+            "resolve" => gpu::resolve_args(env, a[1], a[2], a[3], a[4], a[5]),
+            "generate_mips" => gpu::generate_mips_args(env, a[1]),
+            "copy_structure_count" => gpu::copy_structure_count_args(env, a[1], a[2], a[3]),
+            "begin_query" => gpu::begin_query_args(env, a[1]),
+            "end_query" => gpu::end_query_args(env, a[1]),
+            "set_min_lod" => bindings::set_min_lod(env, context, a[1], f32::from_bits(a[2])),
+            _ => Err(Error::InvalidArgument),
+        });
+        if let Some(previous) = previous {
+            state_mut(env, context)
+                .ok()
+                .unwrap()
+                .replace_groups(previous);
         }
         result
     }
 }
 
-fn recording_mut<'a>(env: &'a mut Env<'_>) -> &'a mut Recording {
-    let context = env.arg(0);
+fn recording_mut<'a>(env: &'a mut ServiceEnv<'_>, context: u32) -> &'a mut Recording {
     table(env)
-        .get_mut(&mut env.sys.objects, context)
+        .get_mut(&mut env.services.objects, context)
         .unwrap()
         .context_data_mut()
         .unwrap()
@@ -228,62 +288,81 @@ fn recording_mut<'a>(env: &'a mut Env<'_>) -> &'a mut Recording {
         .unwrap()
 }
 
-fn retain(env: &mut Env<'_>, references: BTreeSet<u32>) -> Result<(), Error> {
+fn retain(env: &mut ServiceEnv<'_>, context: u32, references: BTreeSet<u32>) -> Result<(), Error> {
     for pointer in references {
-        retain_binding(env, pointer)?;
+        retain_binding(env, context, pointer)?;
     }
     Ok(())
 }
 
 pub(in crate::d3d11::glue::context) fn retain_binding(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
+    context: u32,
     pointer: u32,
 ) -> Result<(), Error> {
-    if recording_mut(env).references.insert(pointer) {
-        table(env).retain_bound(&mut env.sys.objects, pointer)?;
+    if !recording_mut(env, context).references.contains(&pointer) {
+        table(env).retain_bound(&mut env.services.objects, pointer)?;
+        recording_mut(env, context).references.insert(pointer);
     }
     Ok(())
 }
 
-pub(super) fn retain_current_bindings(env: &mut Env<'_>) -> Result<(), Error> {
+pub(in crate::d3d11::glue::context) fn retain_current_bindings(
+    env: &mut ServiceEnv<'_>,
+    context: u32,
+) -> Result<(), Error> {
     let mut references = BTreeSet::new();
-    groups(env)?.for_each_binding(|pointer| {
+    groups(env, context)?.for_each_binding(|pointer| {
         references.insert(pointer);
     });
-    retain(env, references)
+    retain(env, context, references)
 }
 
 pub(in crate::d3d11::glue::context) fn replay(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
+    context: u32,
     pointer: u32,
 ) -> Result<(), Error> {
-    let list = owned(env, pointer).unwrap().command_list().unwrap();
-    if current(env).is_some() {
+    let list = owned(env, context, pointer)
+        .unwrap()
+        .command_list()
+        .unwrap();
+    if current(env, context).is_some() {
         let commands = list.recording.list.clone();
         let references = list.recording.references.clone();
         let queries = list.recording.queries.clone();
-        if !recording_mut(env).open_queries.is_disjoint(&queries) {
+        if !recording_mut(env, context)
+            .open_queries
+            .is_disjoint(&queries)
+        {
             return Ok(());
         }
-        retain(env, references)?;
-        let recording = recording_mut(env);
+        retain(env, context, references)?;
+        let recording = recording_mut(env, context);
         recording.queries.extend(queries);
         recording.list.splice(&commands);
     } else {
         if list.recording.queries.iter().any(|&pointer| {
-            owned(env, pointer)
+            owned(env, context, pointer)
                 .and_then(Object::query)
                 .is_some_and(|query| query.active.is_some())
         }) {
             return Ok(());
         }
         let commands = list.recording.list.clone();
-        let context = env.arg(0);
         for operation in commands.iter() {
             match operation {
                 Operation::Call(command) => command.run(env, context)?,
+                Operation::Update {
+                    resource,
+                    subresource,
+                    area,
+                    bytes,
+                } => {
+                    gpu::update_packed(env, context, (*resource, *subresource), *area, bytes)?;
+                }
                 Operation::ResetCounters(counters) => {
-                    gpu::reset_counter_values(env, counters.iter().copied())?
+                    gpu::reset_counter_values(env, context, counters.iter().copied())?
                 }
                 Operation::Write {
                     resource,
@@ -299,26 +378,22 @@ pub(in crate::d3d11::glue::context) fn replay(
 }
 
 pub(in crate::d3d11::glue::context) fn record_counters(
-    env: &mut Env<'_>,
-    pointers: &[u32],
-    initial: u32,
+    env: &mut ServiceEnv<'_>,
+    context: u32,
+    counters: impl Iterator<Item = (u32, u32)>,
 ) -> Result<(), Error> {
-    let values = array::<u32>(env, initial, pointers.len() as u32)?;
-    let counters: Vec<_> = pointers
-        .iter()
-        .copied()
-        .zip(values)
+    let counters: Vec<_> = counters
         .filter(|&(pointer, value)| {
             value != u32::MAX
-                && owned(env, pointer)
+                && owned(env, context, pointer)
                     .and_then(Object::view)
                     .is_some_and(|(_, view)| view.has_counter())
         })
         .collect();
     if !counters.is_empty() {
         let references = counters.iter().map(|(pointer, _)| *pointer).collect();
-        retain(env, references)?;
-        recording_mut(env)
+        retain(env, context, references)?;
+        recording_mut(env, context)
             .list
             .push(Operation::ResetCounters(counters));
     }
@@ -326,7 +401,7 @@ pub(in crate::d3d11::glue::context) fn record_counters(
 }
 
 impl Recording {
-    pub(in crate::d3d11) fn release_mappings(&mut self) -> impl Iterator<Item = u32> + use<> {
+    pub(in crate::d3d11) fn release_mappings(&mut self) -> impl Iterator<Item = u64> + use<> {
         std::mem::take(&mut self.mappings)
             .into_values()
             .map(|mapping| mapping.storage.allocation())
@@ -334,13 +409,14 @@ impl Recording {
 }
 
 pub(in crate::d3d11::glue::context) fn map_resource(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
+    context: u32,
     pointer: u32,
     subresource: u32,
     mode: u32,
     flags: u32,
-) -> Result<D3D11_MAPPED_SUBRESOURCE, Error> {
-    let resource = owned(env, pointer)
+) -> Result<map::MappedSubresource, Error> {
+    let resource = owned(env, context, pointer)
         .and_then(Object::resource)
         .ok_or(Error::InvalidArgument)?;
     if !matches!(
@@ -349,32 +425,33 @@ pub(in crate::d3d11::glue::context) fn map_resource(
     ) {
         return Err(Error::InvalidArgument);
     }
-    if !recording_mut(env).mappings.contains_key(&pointer) {
+    if !recording_mut(env, context).mappings.contains_key(&pointer) {
         if mode != 4 {
             return Err(Error::InitialDiscardRequired);
         }
         let layouts = map::Layouts::new(resource, NonZeroU32::new(128).unwrap())
             .ok_or(ObjectError::Exhausted)?;
-        let heaps = env.ext.get_mut::<adv_os::Heaps>();
-        let address = heaps
-            .alloc(
-                env.cpu,
-                &mut env.sys.vm,
-                heaps.process_heap,
-                layouts.size(),
-                true,
-            )
-            .ok_or(ObjectError::Exhausted)?;
-        retain(env, [pointer].into())?;
-        recording_mut(env).mappings.insert(
+        let (address, reused) = alloc_storage(env, layouts.size()).ok_or(ObjectError::Exhausted)?;
+        if reused {
+            let _ = env.vm.mem_mut().fill(address, 0, layouts.size() as usize);
+        }
+        if let Err(error) = retain_binding(env, context, pointer) {
+            free_storage(env, address);
+            return Err(error);
+        }
+        recording_mut(env, context).mappings.insert(
             pointer,
             Mapping {
                 storage: layouts.attach(address),
                 mapped: None,
+                recorded: false,
             },
         );
     }
-    let mapping = recording_mut(env).mappings.get_mut(&pointer).unwrap();
+    let mapping = recording_mut(env, context)
+        .mappings
+        .get_mut(&pointer)
+        .unwrap();
     let mapped = mapping
         .storage
         .map(subresource, mode, flags, false, |_, _, _| Ok(()))?;
@@ -383,14 +460,15 @@ pub(in crate::d3d11::glue::context) fn map_resource(
 }
 
 pub(in crate::d3d11::glue::context) fn unmap_resource(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
+    context: u32,
     pointer: u32,
     subresource: u32,
 ) -> Result<(), Error> {
-    let resource = owned(env, pointer)
+    let resource = owned(env, context, pointer)
         .and_then(Object::resource)
         .ok_or(Error::InvalidArgument)?;
-    let Some(mapping) = recording_mut(env).mappings.get_mut(&pointer) else {
+    let Some(mapping) = recording_mut(env, context).mappings.get_mut(&pointer) else {
         return Ok(());
     };
     if mapping.mapped != Some(subresource) {
@@ -403,8 +481,14 @@ pub(in crate::d3d11::glue::context) fn unmap_resource(
         Resource::Buffer(_) => 1,
         Resource::Texture(texture) => texture.extent(subresource % texture.levels())[2],
     };
-    let bytes = array(env, layout.slice(base, 0), layout.depth_pitch() * depth)?;
-    recording_mut(env).list.push(Operation::Write {
+    let len = (layout.depth_pitch() * depth) as usize;
+    let mut bytes = vec![0u8; len];
+    read_bytes_into(env, layout.slice(base, 0), &mut bytes)?;
+    let recording = recording_mut(env, context);
+    if let Some(mapping) = recording.mappings.get_mut(&pointer) {
+        mapping.recorded = true;
+    }
+    recording.list.push(Operation::Write {
         resource: pointer,
         subresource,
         bytes,
@@ -412,34 +496,29 @@ pub(in crate::d3d11::glue::context) fn unmap_resource(
     Ok(())
 }
 
-pub(super) fn finish(env: &mut Env<'_>) -> Result<(), Error> {
-    let pending: Vec<_> = recording_mut(env)
+pub(super) fn finish(env: &mut ServiceEnv<'_>, context: u32) -> Result<(), Error> {
+    let pending: Vec<_> = recording_mut(env, context)
         .mappings
         .iter()
         .filter_map(|(&pointer, mapping)| mapping.mapped.map(|subresource| (pointer, subresource)))
         .collect();
     for (pointer, subresource) in pending {
-        unmap_resource(env, pointer, subresource)?;
+        unmap_resource(env, context, pointer, subresource)?;
     }
-    let queries = std::mem::take(&mut recording_mut(env).open_queries);
-    if !queries.is_empty() {
-        let binding = env
-            .sys
-            .thunks
-            .published_index(DLL, "ID3D11DeviceContext2::End")
-            .unwrap();
-        for pointer in queries {
-            recording_mut(env).list.push(Operation::Call(Command {
-                binding,
+    let queries = std::mem::take(&mut recording_mut(env, context).open_queries);
+    for pointer in queries {
+        recording_mut(env, context)
+            .list
+            .push(Operation::Call(Command {
+                method: "end_query",
                 arguments: Box::new([0, pointer]),
                 data: Vec::new(),
                 state: None,
             }));
-        }
     }
-    let mappings = recording_mut(env).release_mappings();
-    for pointer in mappings {
-        free(env, pointer);
+    let mappings = recording_mut(env, context).release_mappings();
+    for addr in mappings {
+        free_storage(env, addr);
     }
     Ok(())
 }

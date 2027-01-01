@@ -137,7 +137,7 @@ impl Calls<'_> {
         let com = self.draw.com.unwrap();
         let Some(Object::VertexBuffer {
             desc, data, locked, ..
-        }) = com.get::<Object>(self.objects, dst)
+        }) = com.get::<Object>(self.objects, dst.into())
         else {
             return Ok(INVALID);
         };
@@ -175,7 +175,7 @@ impl Calls<'_> {
         } else {
             let Some(Object::VertexBuffer {
                 desc, data, locked, ..
-            }) = com.get::<Object>(self.objects, source)
+            }) = com.get::<Object>(self.objects, source.into())
             else {
                 return Ok(INVALID);
             };
@@ -337,7 +337,7 @@ impl Calls<'_> {
             value,
             value2,
             ..
-        }) = com.get::<Object>(self.objects, viewport)
+        }) = com.get::<Object>(self.objects, viewport.into())
         else {
             return Ok(0x88760306);
         };

@@ -5,12 +5,20 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, atomic::Ordering};
 
 use adv_abi::{Conv, Registry};
-use adv_cpu::backend::{Backend, GuestExt};
+use adv_cpu::{GuestMemExt, GuestVa, backend::Backend};
 use adv_device::xaudio2::{self as device, Command};
-use adv_machine::{CtxId, Env, Machine, Object, Outcome, Wait};
+use adv_machine::amd64::{Placement, RX, Vm64};
+use adv_machine::layout::PAGE;
+use adv_machine::{
+    CallAbi, CtxId, Env, Ext, GuestVm, Machine, Object, Outcome, Resume, ServiceEnv,
+    ServiceOutcome, Services, Vm32, Wait,
+};
 
 pub const MODULES: [&str; 3] = ["xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll"];
 const INVALID: u32 = 0x8896_0001;
+/// Sets an AMD64 engine's id apart from the ids that the other audio fronts of
+/// its process give the mixer.
+const SOURCES64: u64 = 0xfff0_0000;
 const STATE_POLL_READS: u32 = 16;
 const STATE_POLL_TICK_US: u64 = 1000;
 const IUNKNOWN: [u8; 16] = adv_abi::com::IUNKNOWN;
@@ -47,54 +55,56 @@ const IIDS: [[u8; 16]; 3] = [
         0x0d,
     ],
 ];
-const ENGINE: [(&str, u8); 16] = [
-    ("Engine::QueryInterface", 3),
-    ("Engine::AddRef", 1),
-    ("Engine::Release", 1),
-    ("Engine::RegisterForCallbacks", 2),
-    ("Engine::UnregisterForCallbacks", 2),
-    ("Engine::CreateSourceVoice", 8),
-    ("Engine::CreateSubmixVoice", 8),
-    ("Engine::CreateMasteringVoice", 8),
-    ("Engine::StartEngine", 1),
-    ("Engine::StopEngine", 1),
-    ("Engine::CommitChanges", 2),
-    ("Engine::GetPerformanceData", 2),
-    ("Engine::SetDebugConfiguration", 3),
-    ("Engine::GetDeviceCount", 2),
-    ("Engine::GetDeviceDetails", 3),
-    ("Engine::Initialize", 3),
+/// Name, argument count, and which arguments after `this` are pointers.
+type Method = (&'static str, u8, &'static [usize]);
+const ENGINE: [Method; 16] = [
+    ("Engine::QueryInterface", 3, &[1, 2]),
+    ("Engine::AddRef", 1, &[]),
+    ("Engine::Release", 1, &[]),
+    ("Engine::RegisterForCallbacks", 2, &[1]),
+    ("Engine::UnregisterForCallbacks", 2, &[1]),
+    ("Engine::CreateSourceVoice", 8, &[1, 2, 5, 6, 7]),
+    ("Engine::CreateSubmixVoice", 8, &[1, 6, 7]),
+    ("Engine::CreateMasteringVoice", 8, &[1, 5, 6]),
+    ("Engine::StartEngine", 1, &[]),
+    ("Engine::StopEngine", 1, &[]),
+    ("Engine::CommitChanges", 2, &[]),
+    ("Engine::GetPerformanceData", 2, &[1]),
+    ("Engine::SetDebugConfiguration", 3, &[1, 2]),
+    ("Engine::GetDeviceCount", 2, &[1]),
+    ("Engine::GetDeviceDetails", 3, &[2]),
+    ("Engine::Initialize", 3, &[]),
 ];
-const VOICE: [(&str, u8); 29] = [
-    ("Voice::GetVoiceDetails", 2),
-    ("Voice::SetOutputVoices", 2),
-    ("Voice::SetEffectChain", 2),
-    ("Voice::EnableEffect", 3),
-    ("Voice::DisableEffect", 3),
-    ("Voice::GetEffectState", 3),
-    ("Voice::SetEffectParameters", 5),
-    ("Voice::GetEffectParameters", 4),
-    ("Voice::SetFilterParameters", 3),
-    ("Voice::GetFilterParameters", 2),
-    ("Voice::SetOutputFilterParameters", 4),
-    ("Voice::GetOutputFilterParameters", 3),
-    ("Voice::SetVolume", 3),
-    ("Voice::GetVolume", 2),
-    ("Voice::SetChannelVolumes", 4),
-    ("Voice::GetChannelVolumes", 3),
-    ("Voice::SetOutputMatrix", 6),
-    ("Voice::GetOutputMatrix", 5),
-    ("Voice::DestroyVoice", 1),
-    ("Voice::Start", 3),
-    ("Voice::Stop", 3),
-    ("Voice::SubmitSourceBuffer", 3),
-    ("Voice::FlushSourceBuffers", 1),
-    ("Voice::Discontinuity", 1),
-    ("Voice::ExitLoop", 2),
-    ("Voice::GetState", 3),
-    ("Voice::SetFrequencyRatio", 3),
-    ("Voice::GetFrequencyRatio", 2),
-    ("Voice::SetSourceSampleRate", 2),
+const VOICE: [Method; 29] = [
+    ("Voice::GetVoiceDetails", 2, &[1]),
+    ("Voice::SetOutputVoices", 2, &[1]),
+    ("Voice::SetEffectChain", 2, &[1]),
+    ("Voice::EnableEffect", 3, &[]),
+    ("Voice::DisableEffect", 3, &[]),
+    ("Voice::GetEffectState", 3, &[2]),
+    ("Voice::SetEffectParameters", 5, &[2]),
+    ("Voice::GetEffectParameters", 4, &[2]),
+    ("Voice::SetFilterParameters", 3, &[1]),
+    ("Voice::GetFilterParameters", 2, &[1]),
+    ("Voice::SetOutputFilterParameters", 4, &[1, 2]),
+    ("Voice::GetOutputFilterParameters", 3, &[1, 2]),
+    ("Voice::SetVolume", 3, &[]),
+    ("Voice::GetVolume", 2, &[1]),
+    ("Voice::SetChannelVolumes", 4, &[2]),
+    ("Voice::GetChannelVolumes", 3, &[2]),
+    ("Voice::SetOutputMatrix", 6, &[1, 4]),
+    ("Voice::GetOutputMatrix", 5, &[1, 4]),
+    ("Voice::DestroyVoice", 1, &[]),
+    ("Voice::Start", 3, &[]),
+    ("Voice::Stop", 3, &[]),
+    ("Voice::SubmitSourceBuffer", 3, &[1, 2]),
+    ("Voice::FlushSourceBuffers", 1, &[]),
+    ("Voice::Discontinuity", 1, &[]),
+    ("Voice::ExitLoop", 2, &[]),
+    ("Voice::GetState", 3, &[1]),
+    ("Voice::SetFrequencyRatio", 3, &[]),
+    ("Voice::GetFrequencyRatio", 2, &[1]),
+    ("Voice::SetSourceSampleRate", 2, &[]),
 ];
 const FACTORY: [(&str, u8); 5] = [
     ("Factory::QueryInterface", 3),
@@ -104,22 +114,25 @@ const FACTORY: [(&str, u8); 5] = [
     ("Factory::LockServer", 2),
 ];
 
+/// Handles a call from a process of either width.
+pub type Handler = fn(&mut ServiceEnv<'_>) -> ServiceOutcome;
+
 struct Engine {
     generation: u64,
     version: usize,
-    original: u32,
+    original: u64,
     references: u32,
     control: device::Control,
     fallback: bool,
-    callbacks: Vec<u32>,
+    callbacks: Vec<u64>,
     running: bool,
-    matrices: Vec<(u32, u32, u32, Vec<f32>)>,
+    matrices: Vec<(u32, u64, u64, Vec<f32>)>,
     pending: Vec<(u32, Command)>,
 }
 struct Voice {
     generation: u64,
-    engine: u32,
-    original: u32,
+    engine: u64,
+    original: u64,
     kind: u32,
     channels: usize,
     rate: u32,
@@ -132,17 +145,66 @@ struct Voice {
     volumes: Vec<f32>,
     ratio: f32,
     sends: Vec<device::Send>,
-    effects: Vec<(u32, bool, usize)>,
+    effects: Vec<(u64, bool, usize)>,
     parameters: BTreeMap<u32, Vec<u8>>,
     buffers: VecDeque<Submitted>,
-    fallback_allocations: Vec<u32>,
+    fallback_allocations: Vec<u64>,
     decoder: Option<device::SourceDecoder>,
 }
 struct Submitted {
     token: u32,
-    descriptor: [u32; 9],
+    descriptor: Descriptor,
     data: SubmittedData,
     wma: Vec<u8>,
+}
+/// `XAUDIO2_BUFFER`. Every structure of xaudio2.h is packed, so its pointers
+/// follow the 32-bit fields without padding in either width.
+#[derive(Clone, Copy)]
+struct Descriptor {
+    flags: u32,
+    bytes: u32,
+    data: u64,
+    begin: u32,
+    length: u32,
+    loop_begin: u32,
+    loop_length: u32,
+    loop_count: u32,
+    context: u64,
+}
+impl Descriptor {
+    fn size(env: &ServiceEnv<'_>) -> u64 {
+        28 + 2 * width(env)
+    }
+    fn read(env: &ServiceEnv<'_>, at: u64) -> Result<Self, String> {
+        let [flags, bytes] = [read(env, at)?, read(env, at + 4)?];
+        let rest = at + 8 + width(env);
+        let words = words(env, rest, 5)?;
+        Ok(Self {
+            flags,
+            bytes,
+            data: read_pointer(env, at + 8)?,
+            begin: words[0],
+            length: words[1],
+            loop_begin: words[2],
+            loop_length: words[3],
+            loop_count: words[4],
+            context: read_pointer(env, rest + 20)?,
+        })
+    }
+    fn write(&self, env: &mut ServiceEnv<'_>, at: u64) -> Result<(), String> {
+        put(env, at, &[self.flags, self.bytes])?;
+        write_pointer(env, at + 8, self.data)?;
+        let rest = at + 8 + width(env);
+        let words = [
+            self.begin,
+            self.length,
+            self.loop_begin,
+            self.loop_length,
+            self.loop_count,
+        ];
+        put(env, rest, &words)?;
+        write_pointer(env, rest + 20, self.context)
+    }
 }
 enum SubmittedData {
     Owned(Vec<u8>),
@@ -156,13 +218,13 @@ enum Effect {
 }
 #[derive(Default)]
 struct State {
-    engines: BTreeMap<u32, Engine>,
-    voices: BTreeMap<u32, Voice>,
-    effects: BTreeMap<u32, Effect>,
-    tables: [[u32; 4]; 3],
-    factory: u32,
-    factories: BTreeMap<u32, (usize, u32)>,
-    worker: u32,
+    engines: BTreeMap<u64, Engine>,
+    voices: BTreeMap<u64, Voice>,
+    effects: BTreeMap<u64, Effect>,
+    tables: [[u64; 4]; 3],
+    factory: u64,
+    factories: BTreeMap<u64, (usize, u32)>,
+    worker: u64,
     worker_event: u32,
     callbacks: VecDeque<device::Callback>,
     next_buffer: u32,
@@ -170,16 +232,72 @@ struct State {
     pending_callbacks: VecDeque<device::Callback>,
     worker_started: bool,
     voice_state_poll: Option<VoiceStatePoll>,
+    blocks: Blocks,
+    amd64: Option<Amd64>,
 }
+
+/// What only an AMD64 process has.
+struct Amd64 {
+    /// Guest entries that call [`FLOATS`] of the voice they are given, with
+    /// the second integer argument moved to XMM1.
+    floats: [u64; 2],
+    /// Voices whose looping PCM the worker reads again. The session has no
+    /// access to this guest's memory.
+    refreshes: Vec<u64>,
+}
+
+/// The voice methods with a `float` argument: SetVolume and SetFrequencyRatio.
+const FLOATS: [usize; 2] = [12, 26];
+
+/// Small blocks of an i386 process, whose own storage comes in whole pages.
+#[derive(Default)]
+struct Blocks {
+    free: BTreeMap<u32, Vec<u64>>,
+    sizes: BTreeMap<u64, u32>,
+}
+impl Blocks {
+    const CHUNK: u32 = 0x10000;
+    const LARGEST: u32 = 0x1000;
+
+    fn take(&mut self, vm: &mut dyn GuestVm, size: u32) -> Option<u64> {
+        let size = size.max(16).checked_next_power_of_two()?;
+        let free = self.free.entry(size).or_default();
+        if free.is_empty() {
+            let chunk = vm.alloc_storage(Self::CHUNK, PAGE).ok()?;
+            free.extend(
+                (0..Self::CHUNK / size)
+                    .rev()
+                    .map(|i| chunk + u64::from(i * size)),
+            );
+        }
+        let at = free.pop()?;
+        vm.mem_mut().fill(at, 0, size as usize).ok()?;
+        self.sizes.insert(at, size);
+        Some(at)
+    }
+
+    /// False for an address that is no block.
+    fn put(&mut self, at: u64) -> bool {
+        let Some(size) = self.sizes.remove(&at) else {
+            return false;
+        };
+        self.free.entry(size).or_default().push(at);
+        true
+    }
+}
+
+/// `XAUDIO2_VOICE_STATE`: the buffer context, the queued buffers and the
+/// samples played.
+type VoiceState = (u64, u32, u64);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VoiceStateRead {
     context: CtxId,
     caller: u32,
     voice: u64,
-    output: u32,
-    fields: usize,
-    words: [u32; 4],
+    output: u64,
+    samples: bool,
+    state: VoiceState,
 }
 
 struct VoiceStatePoll {
@@ -214,7 +332,7 @@ fn voice_poll_deadline(
 
 pub fn register(registry: &mut Registry) {
     for (version, module) in MODULES.into_iter().enumerate() {
-        for (index, (name, mut argc)) in ENGINE.into_iter().enumerate() {
+        for (index, (name, mut argc, _)) in ENGINE.into_iter().enumerate() {
             if version == 0 && index == 7 {
                 argc = 7;
             }
@@ -222,11 +340,11 @@ pub fn register(registry: &mut Registry) {
                 module,
                 name,
                 Conv::Stdcall { argc },
-                engine_method,
+                |env| i386(env, engine_method),
                 ((version as u64) << 32) | index as u64,
             );
         }
-        for (index, (name, mut argc)) in VOICE.into_iter().enumerate() {
+        for (index, (name, mut argc, _)) in VOICE.into_iter().enumerate() {
             if version == 0 && index == 25 {
                 argc = 2;
             }
@@ -234,7 +352,7 @@ pub fn register(registry: &mut Registry) {
                 module,
                 name,
                 Conv::Stdcall { argc },
-                voice_method,
+                voice_i386,
                 ((version as u64) << 32) | index as u64,
             );
         }
@@ -242,14 +360,14 @@ pub fn register(registry: &mut Registry) {
             module,
             "XAudio2Create",
             Conv::Stdcall { argc: 3 },
-            create_export,
+            create_i386,
             version as u64,
         );
         registry.add_with_data(
             module,
             "XAudio2CreateWithVersionInfo",
             Conv::Stdcall { argc: 4 },
-            create_export,
+            create_i386,
             version as u64,
         );
         for (index, (name, argc)) in [
@@ -275,7 +393,7 @@ pub fn register(registry: &mut Registry) {
                 module,
                 name,
                 conv,
-                export,
+                export_i386,
                 ((version as u64) << 32) | index as u64,
             );
         }
@@ -285,7 +403,7 @@ pub fn register(registry: &mut Registry) {
             MODULES[0],
             name,
             Conv::Stdcall { argc },
-            factory_method,
+            |env| i386(env, factory_method),
             index as u64,
         );
     }
@@ -293,68 +411,130 @@ pub fn register(registry: &mut Registry) {
         MODULES[0],
         "CallbackWorker",
         Conv::Stdcall { argc: 1 },
-        worker,
+        |env| run(env, 0, worker),
     );
     registry.add(
         MODULES[0],
         "Master::GetChannelMask",
         Conv::Stdcall { argc: 2 },
-        |env| {
-            let this = env.arg(0);
-            let out = env.arg(1);
-            let original = env.ext.get::<State>().voices[&this].original;
-            forward(
-                env,
-                original,
-                19,
-                vec![original, out],
-                Box::new(|_, hr| Outcome::Return(hr)),
-            )
-        },
+        |env| run(env, 2, channel_mask),
     );
 }
 
-fn alloc(env: &mut Env<'_>, size: u32) -> Result<u32, String> {
-    (env.ext.get::<Host>().allocator.allocate)(env, size)
-        .ok_or_else(|| "guest allocation failed".into())
+/// Run a handler for the i386 process that called with `argc` arguments.
+fn run(
+    env: &mut Env<'_>,
+    argc: u32,
+    handler: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> Outcome {
+    let args: Vec<_> = (0..argc).map(|i| env.arg(i).into()).collect();
+    (env.ext.get::<Host>().run)(env, &args, Box::new(handler))
 }
-fn free(env: &mut Env<'_>, at: u32) {
-    (env.ext.get::<Host>().allocator.free)(env, at);
-}
-fn read(env: &Env<'_>, at: u32) -> Result<u32, String> {
-    env.cpu.read_u32(at).map_err(|e| e.to_string())
-}
-fn write(env: &mut Env<'_>, at: u32, value: u32) -> Result<(), String> {
-    env.cpu.write_u32(at, value).map_err(|e| e.to_string())
-}
-fn bytes(env: &Env<'_>, at: u32, size: usize) -> Result<Vec<u8>, String> {
-    let mut b = vec![0; size];
-    env.cpu.read(at, &mut b).map_err(|e| e.to_string())?;
-    Ok(b)
-}
-fn words(env: &Env<'_>, at: u32, count: usize) -> Result<Vec<u32>, String> {
-    (0..count).map(|i| read(env, at + 4 * i as u32)).collect()
-}
-fn put(env: &mut Env<'_>, at: u32, words: &[u32]) -> Result<(), String> {
-    for (i, &word) in words.iter().enumerate() {
-        write(env, at + 4 * i as u32, word)?;
-    }
-    Ok(())
-}
-fn guid(env: &Env<'_>, at: u32) -> Result<[u8; 16], String> {
-    Ok(bytes(env, at, 16)?.try_into().unwrap())
-}
-fn finish(result: Result<u32, String>) -> Outcome {
-    match result {
-        Ok(value) => Outcome::Return(value),
-        Err(error) => Outcome::Fail(format!("XAudio2: {error}")),
-    }
-}
+/// The version and index that a thunk was registered with.
 fn data(env: &Env<'_>) -> (usize, usize) {
     let data = env.sys.thunks.get(env.thunk).f.data;
     ((data >> 32) as usize, data as u32 as usize)
 }
-fn command(env: &mut Env<'_>, engine: u32, set: u32, command: Command) {
+fn i386(env: &mut Env<'_>, method: fn(&mut ServiceEnv<'_>, usize) -> ServiceOutcome) -> Outcome {
+    let index = data(env).1;
+    let argc = env.sys.thunks.get(env.thunk).f.conv.argc();
+    run(env, argc.into(), move |env| method(env, index))
+}
+fn voice_i386(env: &mut Env<'_>) -> Outcome {
+    if data(env).1 == 25
+        && let Some(outcome) = park_poll(env)
+    {
+        return outcome;
+    }
+    i386(env, voice_method)
+}
+fn create_i386(env: &mut Env<'_>) -> Outcome {
+    let version = data(env).1;
+    run(env, 3, move |env| create_export(env, version))
+}
+fn export_i386(env: &mut Env<'_>) -> Outcome {
+    let (version, index) = data(env);
+    let argc = env.sys.thunks.get(env.thunk).f.conv.argc();
+    run(env, argc.into(), move |env| export(env, version, index))
+}
+
+/// The bytes of a pointer.
+fn width(env: &ServiceEnv<'_>) -> u64 {
+    if env.is_64() { 8 } else { 4 }
+}
+fn arg(env: &ServiceEnv<'_>, index: u32) -> u64 {
+    (env.ext.get::<Host>().arg)(env, index)
+}
+/// The arguments of a method. The upper half of a 32-bit one is undefined.
+fn arguments(env: &ServiceEnv<'_>, argc: u8, pointers: &[usize]) -> Vec<u64> {
+    let narrow = |index: usize, value: u64| {
+        if index == 0 || pointers.contains(&index) {
+            value
+        } else {
+            value & 0xffff_ffff
+        }
+    };
+    (0..argc)
+        .map(|index| narrow(index.into(), arg(env, index.into())))
+        .collect()
+}
+fn alloc(env: &mut ServiceEnv<'_>, size: u32) -> Result<u64, String> {
+    let at = if env.is_64() || size > Blocks::LARGEST {
+        env.vm.alloc_storage(size, 16).ok()
+    } else {
+        let blocks = &mut env.ext.get_mut::<State>().blocks;
+        blocks.take(env.vm, size)
+    };
+    at.ok_or_else(|| "guest allocation failed".into())
+}
+fn free(env: &mut ServiceEnv<'_>, at: u64) {
+    if !env.ext.get_mut::<State>().blocks.put(at) {
+        env.vm.free_storage(at);
+    }
+}
+fn read(env: &ServiceEnv<'_>, at: u64) -> Result<u32, String> {
+    env.mem().read_u32(at).map_err(|e| e.to_string())
+}
+fn read_pointer(env: &ServiceEnv<'_>, at: u64) -> Result<u64, String> {
+    env.mem().read_ptr(at).map_err(|e| e.to_string())
+}
+fn write(env: &mut ServiceEnv<'_>, at: u64, value: u32) -> Result<(), String> {
+    env.mem_mut()
+        .write_u32(at, value)
+        .map_err(|e| e.to_string())
+}
+fn write_pointer(env: &mut ServiceEnv<'_>, at: u64, value: u64) -> Result<(), String> {
+    env.mem_mut()
+        .write_ptr(at, value)
+        .map_err(|e| e.to_string())
+}
+fn write_bytes(env: &mut ServiceEnv<'_>, at: u64, bytes: &[u8]) -> Result<(), String> {
+    env.mem_mut().write(at, bytes).map_err(|e| e.to_string())
+}
+fn bytes(env: &ServiceEnv<'_>, at: u64, size: usize) -> Result<Vec<u8>, String> {
+    let mut b = vec![0; size];
+    env.mem().read(at, &mut b).map_err(|e| e.to_string())?;
+    Ok(b)
+}
+fn words(env: &ServiceEnv<'_>, at: u64, count: usize) -> Result<Vec<u32>, String> {
+    (0..count).map(|i| read(env, at + 4 * i as u64)).collect()
+}
+fn put(env: &mut ServiceEnv<'_>, at: u64, words: &[u32]) -> Result<(), String> {
+    for (i, &word) in words.iter().enumerate() {
+        write(env, at + 4 * i as u64, word)?;
+    }
+    Ok(())
+}
+fn guid(env: &ServiceEnv<'_>, at: u64) -> Result<[u8; 16], String> {
+    Ok(bytes(env, at, 16)?.try_into().unwrap())
+}
+fn finish(result: Result<u32, String>) -> ServiceOutcome {
+    match result {
+        Ok(value) => ServiceOutcome::Return(value),
+        Err(error) => ServiceOutcome::Fail(format!("XAudio2: {error}")),
+    }
+}
+fn command(env: &mut ServiceEnv<'_>, engine: u64, set: u32, command: Command) {
     env.ext
         .get_mut::<State>()
         .engines
@@ -364,10 +544,10 @@ fn command(env: &mut Env<'_>, engine: u32, set: u32, command: Command) {
         .send(set, command);
     env.ext
         .get::<adv_device::AudioControl>()
-        .sync_clock(env.sys.clock.now_us());
+        .sync_clock(env.services.clock.now_us());
 }
-fn method(env: &Env<'_>, object: u32, index: usize) -> Result<u32, String> {
-    read(env, read(env, object)? + 4 * index as u32)
+fn method(env: &ServiceEnv<'_>, object: u64, index: usize) -> Result<u64, String> {
+    read_pointer(env, read_pointer(env, object)? + width(env) * index as u64)
 }
 fn engine_slot(version: usize, index: usize) -> usize {
     if version == 0 {
@@ -380,144 +560,276 @@ fn engine_slot(version: usize, index: usize) -> usize {
         index
     }
 }
-pub type Then = Box<dyn FnOnce(&mut Env<'_>, u32) -> Outcome>;
+pub type Then = Box<dyn FnOnce(&mut ServiceEnv<'_>, u32) -> ServiceOutcome>;
+type Deferred = Box<dyn FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome>;
 #[derive(Clone, Copy)]
 pub struct Host {
-    pub allocator: crate::interop::GuestAllocator,
-    pub original: fn(&mut Env<'_>, usize, &'static str, Vec<u32>, Then) -> Outcome,
-    pub export: fn(&Env<'_>, &str, &str) -> Result<u32, String>,
+    /// Run a handler for an i386 process, with these arguments for `arg`.
+    pub run: fn(&mut Env<'_>, &[u64], Deferred) -> Outcome,
+    pub arg: fn(&ServiceEnv<'_>, u32) -> u64,
+    /// The whole result of a guest call.
+    pub returned: fn(&ServiceEnv<'_>, Resume) -> u64,
+    pub original: fn(&mut ServiceEnv<'_>, usize, &'static str, Vec<u64>, Then) -> ServiceOutcome,
+    pub export: fn(&ServiceEnv<'_>, &str, &str) -> Result<u64, String>,
 }
-fn kernel(env: &Env<'_>, name: &str) -> Result<u32, String> {
+fn kernel(env: &ServiceEnv<'_>, name: &str) -> Result<u64, String> {
     (env.ext.get::<Host>().export)(env, "kernel32.dll", name)
 }
 fn original(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     version: usize,
     name: &'static str,
-    args: Vec<u32>,
+    args: Vec<u64>,
     then: Then,
-) -> Outcome {
+) -> ServiceOutcome {
     (env.ext.get::<Host>().original)(env, version, name, args, then)
 }
 
 fn forward(
-    env: &mut Env<'_>,
-    object: u32,
+    env: &mut ServiceEnv<'_>,
+    object: u64,
     index: usize,
-    mut args: Vec<u32>,
+    args: Vec<u64>,
     then: Then,
-) -> Outcome {
+) -> ServiceOutcome {
+    let target = method(env, object, index);
+    forward_to(target, object, args, then)
+}
+fn forward_to(
+    target: Result<u64, String>,
+    object: u64,
+    mut args: Vec<u64>,
+    then: Then,
+) -> ServiceOutcome {
     args[0] = object;
-    match method(env, object, index) {
-        Ok(target) => Outcome::call(target, args, move |env, result| then(env, result.value())),
+    match target {
+        Ok(target) => ServiceOutcome::call(target, CallAbi::Windows, args, move |env, result| {
+            then(env, result.value())
+        }),
         Err(error) => finish(Err(error)),
     }
 }
 
-pub fn install<B: Backend>(machine: &mut Machine<B>, host: Host) -> Result<(), String> {
-    let mut state = State::default();
-    for (version, module) in MODULES.into_iter().enumerate() {
-        let mut table = |methods: &[(&str, u8)]| -> Result<u32, String> {
-            let page = machine
-                .sys
-                .vm
-                .alloc(&mut machine.cpu, 4096, adv_cpu::backend::Prot::RW)
+/// The guest entries that the tables hold.
+struct Entries {
+    engine: [Vec<u64>; 3],
+    voice: [Vec<u64>; 3],
+    channel_mask: u64,
+    factory: Vec<u64>,
+    worker: u64,
+}
+
+fn install_state(
+    vm: &mut dyn GuestVm,
+    services: &mut Services,
+    entries: Entries,
+) -> Result<State, String> {
+    let mut state = State {
+        worker: entries.worker,
+        ..State::default()
+    };
+    let mut table = |methods: &[u64]| -> Result<u64, String> {
+        let page = vm.alloc_storage(PAGE, PAGE).map_err(|e| e.to_string())?;
+        let width = u64::from(vm.mem().ptr_width());
+        for (i, &entry) in methods.iter().enumerate() {
+            vm.mem_mut()
+                .write_ptr(page + width * i as u64, entry)
                 .map_err(|e| e.to_string())?;
-            for (i, (name, _)) in methods.iter().enumerate() {
-                let entry = machine
-                    .sys
-                    .thunks
-                    .publish(&mut machine.cpu, module, name)
-                    .map_err(|e| e.to_string())?;
-                machine
-                    .cpu
-                    .write_u32(page + 4 * i as u32, entry)
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(page)
-        };
-        let engine: Vec<_> = if version == 0 {
-            ENGINE[..3]
-                .iter()
-                .chain(ENGINE[13..].iter())
-                .chain(ENGINE[3..13].iter())
-                .copied()
-                .collect()
-        } else {
-            ENGINE[..13].to_vec()
-        };
-        state.tables[version][0] = table(&engine)?;
-        state.tables[version][1] = table(&VOICE)?;
-        state.tables[version][2] = table(&VOICE[..19])?;
-        let mut master = VOICE[..19].to_vec();
-        if version > 0 {
-            master.push(("Master::GetChannelMask", 2));
         }
-        // The channel-mask thunk is shared by all versions.
-        if version > 0 {
-            let page = table(&VOICE[..19])?;
-            let entry = machine
-                .sys
-                .thunks
-                .publish(&mut machine.cpu, MODULES[0], "Master::GetChannelMask")
-                .map_err(|e| e.to_string())?;
-            machine
-                .cpu
-                .write_u32(page + 76, entry)
-                .map_err(|e| e.to_string())?;
-            state.tables[version][3] = page;
+        Ok(page)
+    };
+    for version in 0..MODULES.len() {
+        let engine = &entries.engine[version];
+        let engine = if version == 0 {
+            [&engine[..3], &engine[13..], &engine[3..13]].concat()
         } else {
-            state.tables[version][3] = table(&master)?;
+            engine[..13].to_vec()
+        };
+        let voice = &entries.voice[version];
+        let mut master = voice[..19].to_vec();
+        if version > 0 {
+            master.push(entries.channel_mask);
         }
+        state.tables[version] = [
+            table(&engine)?,
+            table(voice)?,
+            table(&voice[..19])?,
+            table(&master)?,
+        ];
     }
-    let page = machine
-        .sys
-        .vm
-        .alloc(&mut machine.cpu, 4096, adv_cpu::backend::Prot::RW)
-        .map_err(|e| e.to_string())?;
-    for (i, (name, _)) in FACTORY.into_iter().enumerate() {
-        let entry = machine
-            .sys
-            .thunks
-            .publish(&mut machine.cpu, MODULES[0], name)
-            .map_err(|e| e.to_string())?;
-        machine
-            .cpu
-            .write_u32(page + 4 * i as u32, entry)
-            .map_err(|e| e.to_string())?;
-    }
-    state.factory = page;
-    state.worker = machine
-        .sys
-        .thunks
-        .publish(&mut machine.cpu, MODULES[0], "CallbackWorker")
-        .map_err(|e| e.to_string())?;
-    state.worker_event = machine.sys.objects.insert(Object::Event {
+    state.factory = table(&entries.factory)?;
+    state.worker_event = services.objects.insert(Object::Event {
         manual_reset: true,
         signaled: false,
     });
+    Ok(state)
+}
+
+pub fn install<B: Backend>(machine: &mut Machine<B>, host: Host) -> Result<(), String> {
+    let mut publish = |module: &str, names: &[&str]| -> Result<Vec<u64>, String> {
+        names
+            .iter()
+            .map(|name| {
+                let thunks = &mut machine.sys.thunks;
+                let entry = thunks.publish(&mut machine.cpu, module, name);
+                entry.map(u64::from).map_err(|e| e.to_string())
+            })
+            .collect()
+    };
+    let mut entries = Entries {
+        engine: Default::default(),
+        voice: Default::default(),
+        channel_mask: publish(MODULES[0], &["Master::GetChannelMask"])?[0],
+        factory: publish(MODULES[0], &FACTORY.map(|method| method.0))?,
+        worker: publish(MODULES[0], &["CallbackWorker"])?[0],
+    };
+    for (version, module) in MODULES.into_iter().enumerate() {
+        entries.engine[version] = publish(module, &ENGINE.map(|method| method.0))?;
+        entries.voice[version] = publish(module, &VOICE.map(|method| method.0))?;
+    }
+    let mut vm = Vm32::new(&mut machine.sys.vm, &mut machine.cpu);
+    let state = install_state(&mut vm, &mut machine.sys.services, entries)?;
     machine.ext.insert(state);
     machine.ext.insert(host);
     Ok(())
 }
 
-fn create_export(env: &mut Env<'_>) -> Outcome {
-    let version = env.sys.thunks.get(env.thunk).f.data as usize;
-    let args = (0..3).map(|i| env.arg(i)).collect();
+macro_rules! indexed {
+    ($method:ident: $($index:literal)*) => {
+        [$((|env| $method(env, $index)) as Handler),*]
+    };
+}
+macro_rules! exports {
+    ($version:literal) => {
+        [
+            (
+                "XAudio2Create",
+                (|env| create_export(env, $version)) as Handler,
+            ),
+            ("XAudio2CreateWithVersionInfo", |env| {
+                create_export(env, $version)
+            }),
+            ("DllCanUnloadNow", |env| export(env, $version, 0)),
+            ("DllGetClassObject", |env| export(env, $version, 1)),
+            ("CreateAudioReverb", |env| export(env, $version, 4)),
+            ("CreateAudioVolumeMeter", |env| export(env, $version, 5)),
+            ("CreateFX", |env| export(env, $version, 6)),
+        ]
+    };
+}
+/// The exports of each module that an AMD64 process enters. Its others
+/// forward to Wine's module.
+type Exports = [Vec<(&'static str, GuestVa)>; 3];
+
+/// Serve the AMD64 process of `vm`. `publish` makes traps for handlers.
+pub fn install64(
+    vm: &mut Vm64,
+    services: &mut Services,
+    ext: &mut Ext,
+    host: Host,
+    publish: impl Fn(&mut Vm64, &mut Ext, &[Handler]) -> Result<Vec<GuestVa>, String>,
+) -> Result<Exports, String> {
+    let engine: [Handler; 16] = indexed!(engine_method: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    let voice: [Handler; 29] = indexed!(voice_method:
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28);
+    let factory: [Handler; 5] = indexed!(factory_method: 0 1 2 3 4);
+    let mut traps = |handlers: &[Handler]| -> Result<Vec<u64>, String> {
+        Ok(publish(vm, ext, handlers)?
+            .into_iter()
+            .map(|at| at.0)
+            .collect())
+    };
+    let engine = traps(&engine)?;
+    let mut voice = traps(&voice)?;
+    let [channel_mask, worker] = traps(&[channel_mask, worker])?.try_into().unwrap();
+    let factory = traps(&factory)?;
+    let mut exports = Exports::default();
+    for (version, table) in [exports!(0), exports!(1), exports!(2)]
+        .into_iter()
+        .enumerate()
+    {
+        let entries = traps(&table.map(|export| export.1))?;
+        let names = table.map(|export| export.0).into_iter();
+        exports[version] = names.zip(entries.into_iter().map(GuestVa)).collect();
+    }
+    let calls = floats64(vm, FLOATS.map(|index| (index, voice[index])))?;
+    for (index, (entry, _)) in FLOATS.into_iter().zip(calls) {
+        voice[index] = entry;
+    }
+    let entries = Entries {
+        engine: std::array::from_fn(|_| engine.clone()),
+        voice: std::array::from_fn(|_| voice.clone()),
+        channel_mask,
+        factory,
+        worker,
+    };
+    let mut state = install_state(vm, services, entries)?;
+    state.amd64 = Some(Amd64 {
+        floats: calls.map(|call| call.1),
+        refreshes: Vec::new(),
+    });
+    ext.insert(state);
+    ext.insert(host);
+    Ok(exports)
+}
+
+/// Guest code that moves the `float` argument of the voice methods `(index,
+/// trap)`: from XMM1 for the trap, and to XMM1 for the object's own method.
+fn floats64(vm: &mut Vm64, methods: [(usize, u64); 2]) -> Result<[(u64, u64); 2], String> {
+    const STUB: usize = 32;
+    let mut code = Vec::new();
+    for (index, trap) in methods {
+        let start = code.len();
+        code.extend([0x66, 0x0f, 0x7e, 0xca]); // movd edx, xmm1
+        code.extend([0x48, 0xb8]); // mov rax, trap
+        code.extend(trap.to_le_bytes());
+        code.extend([0xff, 0xe0]); // jmp rax
+        code.resize(start + STUB, 0xcc);
+        code.extend([0x66, 0x0f, 0x6e, 0xca]); // movd xmm1, edx
+        code.extend([0x48, 0x8b, 0x01]); // mov rax, [rcx]
+        code.extend([0xff, 0xa0]); // jmp [rax + 8 * index]
+        code.extend((8 * index as u32).to_le_bytes());
+        code.resize(start + 2 * STUB, 0xcc);
+    }
+    let failed = |e| format!("XAudio2 entries: {e:?}");
+    let size = code.len() as u64;
+    let base = vm
+        .allocate(Placement::ApertureTopDown, size)
+        .map_err(failed)?;
+    vm.memory.write(base.0, &code).map_err(failed)?;
+    vm.protect(base, size, RX).map_err(failed)?;
+    Ok([0, 2].map(|stub| {
+        let at = base.0 + stub * STUB as u64;
+        (at, at + STUB as u64)
+    }))
+}
+
+fn channel_mask(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
+    let this = arg(env, 0);
+    let out = arg(env, 1);
+    let original = env.ext.get::<State>().voices[&this].original;
+    forward(
+        env,
+        original,
+        19,
+        vec![original, out],
+        Box::new(|_, hr| ServiceOutcome::Return(hr)),
+    )
+}
+
+fn create_export(env: &mut ServiceEnv<'_>, version: usize) -> ServiceOutcome {
+    let args = arguments(env, 3, &[]);
     create(env, version, args)
 }
-fn create(env: &mut Env<'_>, version: usize, args: Vec<u32>) -> Outcome {
+fn create(env: &mut ServiceEnv<'_>, version: usize, args: Vec<u64>) -> ServiceOutcome {
     let out = args[0];
     if version == 0 {
         let scratch = match alloc(env, 64) {
             Ok(at) => at,
             Err(error) => return finish(Err(error)),
         };
-        let prepared = env
-            .cpu
-            .write(scratch, &CLASSES[0])
-            .and_then(|()| env.cpu.write(scratch + 16, &ICLASSFACTORY))
-            .map_err(|e| e.to_string());
+        let prepared = write_bytes(env, scratch, &CLASSES[0])
+            .and_then(|()| write_bytes(env, scratch + 16, &ICLASSFACTORY));
         if let Err(error) = prepared {
             return finish(Err(error));
         }
@@ -529,11 +841,11 @@ fn create(env: &mut Env<'_>, version: usize, args: Vec<u32>) -> Outcome {
             Box::new(move |env, hr| {
                 if hr != 0 {
                     free(env, scratch);
-                    return Outcome::Return(hr);
+                    return ServiceOutcome::Return(hr);
                 }
-                let factory = read(env, scratch + 32).unwrap();
-                if let Err(error) = env.cpu.write(scratch + 16, &IIDS[0]) {
-                    return finish(Err(error.to_string()));
+                let factory = read_pointer(env, scratch + 32).unwrap();
+                if let Err(error) = write_bytes(env, scratch + 16, &IIDS[0]) {
+                    return finish(Err(error));
                 }
                 forward(
                     env,
@@ -549,7 +861,7 @@ fn create(env: &mut Env<'_>, version: usize, args: Vec<u32>) -> Outcome {
                             Box::new(move |env, _| {
                                 free(env, scratch);
                                 if hr != 0 {
-                                    Outcome::Return(hr)
+                                    ServiceOutcome::Return(hr)
                                 } else {
                                     wrap_engine(env, version, out)
                                 }
@@ -569,19 +881,19 @@ fn create(env: &mut Env<'_>, version: usize, args: Vec<u32>) -> Outcome {
                 if hr == 0 {
                     wrap_engine(env, version, out)
                 } else {
-                    Outcome::Return(hr)
+                    ServiceOutcome::Return(hr)
                 }
             }),
         )
     }
 }
-fn wrap_engine(env: &mut Env<'_>, version: usize, out: u32) -> Outcome {
+fn wrap_engine(env: &mut ServiceEnv<'_>, version: usize, out: u64) -> ServiceOutcome {
     let prepared = (|| {
-        let original = read(env, out)?;
-        let object = alloc(env, 4)?;
+        let original = read_pointer(env, out)?;
+        let object = alloc(env, 8)?;
         let table = env.ext.get::<State>().tables[version][0];
-        write(env, object, table)?;
-        write(env, out, object)?;
+        write_pointer(env, object, table)?;
+        write_pointer(env, out, object)?;
         Ok((object, original))
     })();
     let (object, original) = match prepared {
@@ -600,7 +912,7 @@ fn wrap_engine(env: &mut Env<'_>, version: usize, out: u32) -> Outcome {
             .stream()
             .execution_wake(),
     );
-    let source = source(env, object);
+    let source = source(env, object, generation);
     env.ext
         .get::<adv_device::AudioControl>()
         .add_xaudio(source, graph);
@@ -626,7 +938,7 @@ fn wrap_engine(env: &mut Env<'_>, version: usize, out: u32) -> Outcome {
         vec![original],
         Box::new(move |env, _| {
             if env.ext.get::<State>().worker_started {
-                return Outcome::Return(0);
+                return ServiceOutcome::Return(0);
             }
             env.ext.get_mut::<State>().worker_started = true;
             let entry = env.ext.get::<State>().worker;
@@ -634,13 +946,17 @@ fn wrap_engine(env: &mut Env<'_>, version: usize, out: u32) -> Outcome {
                 Ok(t) => t,
                 Err(error) => return finish(Err(error)),
             };
-            Outcome::call(target, vec![0, 0, entry, 0, 0, 0], |env, result| {
-                if result.value() == 0 {
-                    return Outcome::Return(0x8007_000e);
+            let args = [0, 0, entry, 0, 0, 0];
+            ServiceOutcome::call(target, CallAbi::Windows, args, |env, result| {
+                let thread = (env.ext.get::<Host>().returned)(env, result);
+                if thread == 0 {
+                    return ServiceOutcome::Return(0x8007_000e);
                 }
                 match kernel(env, "CloseHandle") {
                     Ok(target) => {
-                        Outcome::call(target, vec![result.value()], |_, _| Outcome::Return(0))
+                        ServiceOutcome::call(target, CallAbi::Windows, [thread], |_, _| {
+                            ServiceOutcome::Return(0)
+                        })
                     }
                     Err(error) => finish(Err(error)),
                 }
@@ -648,17 +964,15 @@ fn wrap_engine(env: &mut Env<'_>, version: usize, out: u32) -> Outcome {
         }),
     )
 }
-fn activate_effect(env: &mut Env<'_>, class: usize, iid: u32, out: u32) -> Outcome {
-    let scratch = match alloc(env, 36) {
+fn activate_effect(env: &mut ServiceEnv<'_>, class: usize, iid: u64, out: u64) -> ServiceOutcome {
+    let scratch = match alloc(env, 40) {
         Ok(at) => at,
         Err(error) => return finish(Err(error)),
     };
-    if let Err(error) = env
-        .cpu
-        .write(scratch, &CLASSES[class])
-        .and_then(|()| env.cpu.write(scratch + 16, &ICLASSFACTORY))
+    if let Err(error) = write_bytes(env, scratch, &CLASSES[class])
+        .and_then(|()| write_bytes(env, scratch + 16, &ICLASSFACTORY))
     {
-        return finish(Err(error.to_string()));
+        return finish(Err(error));
     }
     original(
         env,
@@ -668,9 +982,9 @@ fn activate_effect(env: &mut Env<'_>, class: usize, iid: u32, out: u32) -> Outco
         Box::new(move |env, hr| {
             if hr != 0 {
                 free(env, scratch);
-                return Outcome::Return(hr);
+                return ServiceOutcome::Return(hr);
             }
-            let factory = read(env, scratch + 32).unwrap();
+            let factory = read_pointer(env, scratch + 32).unwrap();
             forward(
                 env,
                 factory,
@@ -685,7 +999,7 @@ fn activate_effect(env: &mut Env<'_>, class: usize, iid: u32, out: u32) -> Outco
                         Box::new(move |env, _| {
                             free(env, scratch);
                             if hr == 0
-                                && let Ok(effect) = read(env, out)
+                                && let Ok(effect) = read_pointer(env, out)
                             {
                                 env.ext.get_mut::<State>().effects.insert(
                                     effect,
@@ -696,7 +1010,7 @@ fn activate_effect(env: &mut Env<'_>, class: usize, iid: u32, out: u32) -> Outco
                                     },
                                 );
                             }
-                            Outcome::Return(hr)
+                            ServiceOutcome::Return(hr)
                         }),
                     )
                 }),
@@ -704,12 +1018,18 @@ fn activate_effect(env: &mut Env<'_>, class: usize, iid: u32, out: u32) -> Outco
         }),
     )
 }
-fn source(env: &Env<'_>, object: u32) -> u64 {
-    (u64::from(env.sys.pid) << 32) | u64::from(object)
+/// The mixer's id of an engine. An AMD64 object is identified within its
+/// process by its generation.
+fn source(env: &ServiceEnv<'_>, object: u64, generation: u64) -> u64 {
+    let object = if env.is_64() {
+        SOURCES64 | generation & !SOURCES64 & 0xffff_ffff
+    } else {
+        object
+    };
+    (u64::from(env.services.pid) << 32) | object
 }
 
-fn export(env: &mut Env<'_>) -> Outcome {
-    let (version, index) = data(env);
+fn export(env: &mut ServiceEnv<'_>, version: usize, index: usize) -> ServiceOutcome {
     let names = [
         "DllCanUnloadNow",
         "DllGetClassObject",
@@ -722,22 +1042,22 @@ fn export(env: &mut Env<'_>) -> Outcome {
         "X3DAudioInitialize",
     ];
     if index == 0 {
-        return Outcome::Return(1);
+        return ServiceOutcome::Return(1);
     }
     if index == 1
-        && let Ok(class) = guid(env, env.arg(0))
+        && let Ok(class) = guid(env, arg(env, 0))
         && CLASSES.contains(&class)
     {
         return finish((|| {
-            let iid = guid(env, env.arg(1))?;
-            let out = env.arg(2);
+            let iid = guid(env, arg(env, 1))?;
+            let out = arg(env, 2);
             if iid != ICLASSFACTORY && iid != IUNKNOWN {
-                write(env, out, 0)?;
+                write_pointer(env, out, 0)?;
                 return Ok(0x8000_4002);
             }
-            let object = alloc(env, 4)?;
-            write(env, object, env.ext.get::<State>().factory)?;
-            write(env, out, object)?;
+            let object = alloc(env, 8)?;
+            write_pointer(env, object, env.ext.get::<State>().factory)?;
+            write_pointer(env, out, object)?;
             env.ext.get_mut::<State>().factories.insert(
                 object,
                 (CLASSES.iter().position(|c| *c == class).unwrap(), 1),
@@ -752,7 +1072,7 @@ fn export(env: &mut Env<'_>) -> Outcome {
         6 => 4,
         _ => 5,
     };
-    let args: Vec<_> = (0..argc as u32).map(|i| env.arg(i)).collect();
+    let args: Vec<_> = (0..argc).map(|i| arg(env, i)).collect();
     let effect = match index {
         4 => Some(Effect::Reverb),
         5 => Some(Effect::Meter),
@@ -781,23 +1101,22 @@ fn export(env: &mut Env<'_>) -> Outcome {
         Box::new(move |env, hr| {
             if hr == 0
                 && let Some(effect) = effect
-                && let Ok(pointer) = read(env, out)
+                && let Ok(pointer) = read_pointer(env, out)
             {
                 env.ext.get_mut::<State>().effects.insert(pointer, effect);
             }
-            Outcome::Return(hr)
+            ServiceOutcome::Return(hr)
         }),
     )
 }
-fn factory_method(env: &mut Env<'_>) -> Outcome {
-    let index = env.sys.thunks.get(env.thunk).f.data as usize;
+fn factory_method(env: &mut ServiceEnv<'_>, index: usize) -> ServiceOutcome {
     match index {
         0 => finish((|| {
-            let iid = guid(env, env.arg(1))?;
-            let out = env.arg(2);
+            let iid = guid(env, arg(env, 1))?;
+            let out = arg(env, 2);
             if iid == IUNKNOWN || iid == ICLASSFACTORY {
-                write(env, out, env.arg(0))?;
-                let this = env.arg(0);
+                let this = arg(env, 0);
+                write_pointer(env, out, this)?;
                 env.ext
                     .get_mut::<State>()
                     .factories
@@ -806,12 +1125,12 @@ fn factory_method(env: &mut Env<'_>) -> Outcome {
                     .1 += 1;
                 Ok(0)
             } else {
-                write(env, out, 0)?;
+                write_pointer(env, out, 0)?;
                 Ok(0x8000_4002)
             }
         })()),
         1 | 2 => {
-            let this = env.arg(0);
+            let this = arg(env, 0);
             let factory = env.ext.get_mut::<State>().factories.get_mut(&this).unwrap();
             if index == 1 {
                 factory.1 += 1;
@@ -823,44 +1142,43 @@ fn factory_method(env: &mut Env<'_>) -> Outcome {
                 env.ext.get_mut::<State>().factories.remove(&this);
                 free(env, this);
             }
-            Outcome::Return(references)
+            ServiceOutcome::Return(references)
         }
         3 => {
-            if let Err(error) = write(env, env.arg(3), 0) {
+            let out = arg(env, 3);
+            if let Err(error) = write_pointer(env, out, 0) {
                 return finish(Err(error));
             }
-            if env.arg(1) != 0 {
-                return Outcome::Return(0x8004_0110);
+            if arg(env, 1) != 0 {
+                return ServiceOutcome::Return(0x8004_0110);
             }
-            let class = env.ext.get::<State>().factories[&env.arg(0)].0;
+            let class = env.ext.get::<State>().factories[&arg(env, 0)].0;
             if class >= 2 {
-                let out = env.arg(3);
-                let iid = env.arg(2);
+                let iid = arg(env, 2);
                 return activate_effect(env, class, iid, out);
             }
-            let iid = guid(env, env.arg(2));
+            let iid = guid(env, arg(env, 2));
             if !matches!(iid,Ok(iid) if iid==IUNKNOWN || iid==IIDS[0]) {
-                return Outcome::Return(0x8000_4002);
+                return ServiceOutcome::Return(0x8000_4002);
             }
-            create(env, 0, vec![env.arg(3), 0, 0xffff_ffff])
+            create(env, 0, vec![out, 0, 0xffff_ffff])
         }
-        _ => Outcome::Return(0),
+        _ => ServiceOutcome::Return(0),
     }
 }
 
-fn engine_method(env: &mut Env<'_>) -> Outcome {
-    let (version, index) = data(env);
-    let this = env.arg(0);
+fn engine_method(env: &mut ServiceEnv<'_>, index: usize) -> ServiceOutcome {
+    let this = arg(env, 0);
     let Some(engine) = env.ext.get::<State>().engines.get(&this) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
-    let original = engine.original;
+    let (original, version, generation) = (engine.original, engine.version, engine.generation);
     if index == 0 {
         return finish((|| {
-            let iid = guid(env, env.arg(1))?;
-            let out = env.arg(2);
+            let iid = guid(env, arg(env, 1))?;
+            let out = arg(env, 2);
             if iid == IUNKNOWN || iid == IIDS[version] {
-                write(env, out, this)?;
+                write_pointer(env, out, this)?;
                 env.ext
                     .get_mut::<State>()
                     .engines
@@ -869,7 +1187,7 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
                     .references += 1;
                 Ok(0)
             } else {
-                write(env, out, 0)?;
+                write_pointer(env, out, 0)?;
                 Ok(0x8000_4002)
             }
         })());
@@ -877,18 +1195,18 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
     if index == 1 {
         let engine = env.ext.get_mut::<State>().engines.get_mut(&this).unwrap();
         engine.references += 1;
-        return Outcome::Return(engine.references);
+        return ServiceOutcome::Return(engine.references);
     }
     if index == 2 {
         let engine = env.ext.get_mut::<State>().engines.get_mut(&this).unwrap();
         engine.references -= 1;
         let references = engine.references;
         if references != 0 {
-            return Outcome::Return(references);
+            return ServiceOutcome::Return(references);
         }
         env.ext
             .get::<adv_device::AudioControl>()
-            .remove_pcm(source(env, this));
+            .remove_pcm(source(env, this, generation));
         env.ext.get_mut::<State>().engines.remove(&this);
         let voices: Vec<_> = env
             .ext
@@ -908,14 +1226,14 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
             original,
             2,
             vec![original],
-            Box::new(|_, _| Outcome::Return(0)),
+            Box::new(|_, _| ServiceOutcome::Return(0)),
         );
     }
     if (5..=7).contains(&index) {
         return create_voice(env, this, index);
     }
-    let argc = ENGINE[index].1;
-    let args: Vec<_> = (0..argc as u32).map(|i| env.arg(i)).collect();
+    let (_, argc, pointers) = ENGINE[index];
+    let args = arguments(env, argc, pointers);
     let saved = args.clone();
     if index == 8 || index == 9 {
         let running = index == 8;
@@ -927,7 +1245,7 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
             .running = running;
         if !env.ext.get::<State>().engines[&this].fallback {
             command(env, this, 0, Command::Engine(running));
-            return Outcome::Return(0);
+            return ServiceOutcome::Return(0);
         }
     }
     forward(
@@ -937,7 +1255,7 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
         args,
         Box::new(move |env, hr| {
             if hr != 0 && index != 11 {
-                return Outcome::Return(hr);
+                return ServiceOutcome::Return(hr);
             }
             match index {
                 3 | 4 => {
@@ -953,6 +1271,7 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
                     command(env, this, 0, Command::Callbacks(callbacks));
                 }
                 10 => {
+                    let commit = saved[1] as u32;
                     let mut committed = Vec::new();
                     env.ext
                         .get_mut::<State>()
@@ -961,7 +1280,7 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
                         .unwrap()
                         .matrices
                         .retain_mut(|(set, voice, destination, matrix)| {
-                            if saved[1] == 0 || saved[1] == *set {
+                            if commit == 0 || commit == *set {
                                 committed.push((*voice, *destination, std::mem::take(matrix)));
                                 false
                             } else {
@@ -987,7 +1306,7 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
                         .unwrap()
                         .pending
                         .retain_mut(|(set, change)| {
-                            if saved[1] == 0 || saved[1] == *set {
+                            if commit == 0 || commit == *set {
                                 ready.push(std::mem::replace(change, Command::Commit(0)));
                                 false
                             } else {
@@ -997,7 +1316,7 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
                     for change in ready {
                         apply_cache(env, change);
                     }
-                    command(env, this, 0, Command::Commit(saved[1]));
+                    command(env, this, 0, Command::Commit(commit));
                 }
                 11 => {
                     if !env.ext.get::<State>().engines[&this].fallback {
@@ -1019,23 +1338,23 @@ fn engine_method(env: &mut Env<'_>) -> Outcome {
                         original,
                         engine_slot(version, 9),
                         vec![original],
-                        Box::new(move |_, _| Outcome::Return(hr)),
+                        Box::new(move |_, _| ServiceOutcome::Return(hr)),
                     );
                 }
                 _ => {}
             }
-            Outcome::Return(hr)
+            ServiceOutcome::Return(hr)
         }),
     )
 }
 
 fn native_sends(
-    env: &Env<'_>,
-    engine: u32,
-    at: u32,
+    env: &ServiceEnv<'_>,
+    engine: u64,
+    at: u64,
     channels: usize,
 ) -> Result<Vec<device::Send>, String> {
-    let destinations: Vec<(u32, u32)> = if at == 0 {
+    let destinations: Vec<(u64, u32)> = if at == 0 {
         env.ext
             .get::<State>()
             .voices
@@ -1044,11 +1363,14 @@ fn native_sends(
             .map(|(&id, _)| (id, 0))
             .collect()
     } else {
+        // XAUDIO2_SEND_DESCRIPTOR: Flags, pOutputVoice.
         let count = read(env, at)?;
-        let ptr = read(env, at + 4)?;
-        (0..count)
+        let ptr = read_pointer(env, at + 4)?;
+        let stride = 4 + width(env);
+        (0..u64::from(count))
             .map(|i| -> Result<_, String> {
-                Ok((read(env, ptr + 8 * i + 4)?, read(env, ptr + 8 * i)?))
+                let at = ptr + stride * i;
+                Ok((read_pointer(env, at + 4)?, read(env, at)?))
             })
             .collect::<Result<_, _>>()?
     };
@@ -1073,44 +1395,51 @@ fn native_sends(
     }
     Ok(sends)
 }
-fn translate_sends(env: &mut Env<'_>, at: u32) -> Result<u32, String> {
+fn translate_sends(env: &mut ServiceEnv<'_>, at: u64) -> Result<u64, String> {
     if at == 0 {
         return Ok(0);
     }
     let count = read(env, at)?;
-    let ptr = read(env, at + 4)?;
-    let copy = alloc(env, 8 + 8 * count)?;
-    put(env, copy, &[count, copy + 8])?;
-    for i in 0..count {
-        let flags = read(env, ptr + 8 * i)?;
-        let voice = read(env, ptr + 8 * i + 4)?;
+    let ptr = read_pointer(env, at + 4)?;
+    let stride = 4 + width(env);
+    let copy = alloc(env, (stride * (1 + u64::from(count))) as u32)?;
+    write(env, copy, count)?;
+    write_pointer(env, copy + 4, copy + stride)?;
+    for i in 0..u64::from(count) {
+        let flags = read(env, ptr + stride * i)?;
+        let voice = read_pointer(env, ptr + stride * i + 4)?;
         let original = env
             .ext
             .get::<State>()
             .voices
             .get(&voice)
             .map_or(voice, |v| v.original);
-        put(env, copy + 8 + 8 * i, &[flags, original])?;
+        let entry = copy + stride * (1 + i);
+        write(env, entry, flags)?;
+        write_pointer(env, entry + 4, original)?;
     }
     Ok(copy)
 }
-fn chain(env: &Env<'_>, at: u32) -> Result<Vec<(u32, bool, usize)>, String> {
+fn chain(env: &ServiceEnv<'_>, at: u64) -> Result<Vec<(u64, bool, usize)>, String> {
     if at == 0 {
         return Ok(Vec::new());
     }
+    // XAUDIO2_EFFECT_DESCRIPTOR: pEffect, InitialState, OutputChannels.
     let count = read(env, at)?;
-    let ptr = read(env, at + 4)?;
-    (0..count)
+    let ptr = read_pointer(env, at + 4)?;
+    let width = width(env);
+    (0..u64::from(count))
         .map(|i| {
+            let at = ptr + (width + 8) * i;
             Ok((
-                read(env, ptr + 12 * i)?,
-                read(env, ptr + 12 * i + 4)? != 0,
-                read(env, ptr + 12 * i + 8)? as usize,
+                read_pointer(env, at)?,
+                read(env, at + width)? != 0,
+                read(env, at + width + 4)? as usize,
             ))
         })
         .collect()
 }
-fn supported(env: &Env<'_>, voice: &Voice) -> bool {
+fn supported(env: &ServiceEnv<'_>, voice: &Voice) -> bool {
     let mut channels = voice.channels;
     for (effect, _, output) in &voice.effects {
         let Some(kind) = env.ext.get::<State>().effects.get(effect) else {
@@ -1128,7 +1457,7 @@ fn supported(env: &Env<'_>, voice: &Voice) -> bool {
     true
 }
 
-fn effects(env: &Env<'_>, voice: &Voice) -> Vec<device::Effect> {
+fn effects(env: &ServiceEnv<'_>, voice: &Voice) -> Vec<device::Effect> {
     voice
         .effects
         .iter()
@@ -1150,15 +1479,19 @@ fn effects(env: &Env<'_>, voice: &Voice) -> Vec<device::Effect> {
         })
         .collect()
 }
-fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
+fn create_voice(env: &mut ServiceEnv<'_>, engine: u64, index: usize) -> ServiceOutcome {
     let version = env.ext.get::<State>().engines[&engine].version;
     let original = env.ext.get::<State>().engines[&engine].original;
     let kind = (index - 5) as u32;
     if kind == 0 {
         env.ext.get::<adv_device::AudioControl>().warm();
     }
-    let argc = if version == 0 && index == 7 { 7 } else { 8 };
-    let mut args: Vec<_> = (0..argc as u32).map(|i| env.arg(i)).collect();
+    let (_, mut argc, mut pointers) = ENGINE[index];
+    if version == 0 && index == 7 {
+        // The device is an index instead of an identifier.
+        (argc, pointers) = (7, &[1, 6]);
+    }
+    let mut args = arguments(env, argc, pointers);
     let saved = args.clone();
     let send_at = if index != 7 { args[6] } else { 0 };
     let chain_at = if index != 7 { args[7] } else { args[6] };
@@ -1178,7 +1511,7 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
                 } else {
                     args[2] as usize
                 },
-                if args[3] == 0 { 44100 } else { args[3] },
+                if args[3] == 0 { 44100 } else { args[3] as u32 },
                 Vec::new(),
             )
         };
@@ -1206,14 +1539,14 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
                 free(env, translated);
             }
             if hr != 0 {
-                return Outcome::Return(hr);
+                return ServiceOutcome::Return(hr);
             }
             let prepared = (|| {
-                let original = read(env, out)?;
-                let pointer = alloc(env, 4)?;
+                let original = read_pointer(env, out)?;
+                let pointer = alloc(env, 8)?;
                 let table = env.ext.get::<State>().tables[version][kind as usize + 1];
-                write(env, pointer, table)?;
-                write(env, out, pointer)?;
+                write_pointer(env, pointer, table)?;
+                write_pointer(env, out, pointer)?;
                 Ok((pointer, original))
             })();
             let (pointer, original) = match prepared {
@@ -1230,7 +1563,7 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
                 kind,
                 channels,
                 rate,
-                flags: if kind == 0 { saved[3] } else { saved[4] },
+                flags: if kind == 0 { saved[3] } else { saved[4] } as u32,
                 format,
                 state: state.clone(),
                 volume: 1.0,
@@ -1238,7 +1571,7 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
                 volumes: vec![1.0; chain.last().map_or(channels, |e| e.2)],
                 ratio: 1.0,
                 max_ratio: if kind == 0 {
-                    f32::from_bits(saved[4])
+                    f32::from_bits(saved[4] as u32)
                 } else {
                     1.0
                 },
@@ -1256,7 +1589,7 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
                 rate,
                 match kind {
                     0 => 0,
-                    1 => u64::from(saved[5]) + 1,
+                    1 => saved[5] + 1,
                     _ => u64::MAX,
                 },
                 if kind == 0 { saved[5] } else { 0 },
@@ -1296,13 +1629,13 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
                                 device_voice.sends =
                                     env.ext.get::<State>().voices[&pointer].sends.clone();
                                 command(env, engine, 0, Command::Create(Box::new(device_voice)));
-                                Outcome::Return(0)
+                                ServiceOutcome::Return(0)
                             }),
                         )
                     } else if !native {
-                        fallback(env, engine, Box::new(|_, _| Outcome::Return(0)))
+                        fallback(env, engine, Box::new(|_, _| ServiceOutcome::Return(0)))
                     } else {
-                        Outcome::Return(0)
+                        ServiceOutcome::Return(0)
                     }
                 }),
             )
@@ -1310,73 +1643,95 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
     )
 }
 
-fn voice_state_words(state: &device::State, fields: usize) -> [u32; 4] {
+fn voice_state(state: &device::State, samples: bool) -> VoiceState {
     let count = state.queued.load(Ordering::Acquire);
     let context = state.context.load(Ordering::Acquire);
-    let samples = if fields == 4 {
+    let samples = if samples {
         state.samples.load(Ordering::Acquire)
     } else {
         0
     };
-    [context, count, samples as u32, (samples >> 32) as u32]
+    (context, count, samples)
 }
 
-fn get_voice_state(env: &mut Env<'_>, this: u32, version: usize) -> Outcome {
-    let output = env.arg(1);
-    let fields = if version > 0 && env.arg(2) & 0x100 != 0 {
-        2
-    } else {
-        4
-    };
-    let voice = &env.ext.get::<State>().voices[&this];
-    let words = voice_state_words(&voice.state, fields);
-    if !env.sys.clock.is_virtual() {
-        let read = VoiceStateRead {
-            context: env.context,
-            caller: env.caller(),
-            voice: voice.generation,
-            output,
-            fields,
-            words,
-        };
-        let now = env.sys.clock.now_us();
-        let state = env.ext.get_mut::<State>();
-        if let Some(deadline) =
-            voice_poll_deadline(&mut state.voice_state_poll, read, env.sys.host_calls, now)
-        {
-            // Repeated identical reads have caught up with device time. Park just
-            // this caller and read the live state again when it resumes.
-            let shared = state.voices[&this].state.clone();
-            return Outcome::Block {
-                wait: Wait::Until(deadline),
-                then: Box::new(move |env, _| {
-                    let words = voice_state_words(&shared, fields);
-                    finish(put(env, output, &words[..fields]).map(|()| 0))
-                }),
-                allow_time_skip: false,
-            };
+fn put_voice_state(
+    env: &mut ServiceEnv<'_>,
+    output: u64,
+    state: &device::State,
+    samples: bool,
+) -> ServiceOutcome {
+    let (context, count, played) = voice_state(state, samples);
+    let result = write_pointer(env, output, context).and_then(|()| {
+        let at = output + width(env);
+        write(env, at, count)?;
+        if samples {
+            put(env, at + 4, &[played as u32, (played >> 32) as u32])?;
         }
-    }
-    finish(put(env, output, &words[..fields]).map(|()| 0))
+        Ok(0)
+    });
+    finish(result)
 }
 
-fn voice_method(env: &mut Env<'_>) -> Outcome {
-    let (version, index) = data(env);
-    let this = env.arg(0);
+/// Whether `XAUDIO2_VOICE_NOSAMPLESPLAYED` is absent from GetState's flags.
+fn wants_samples(version: usize, flags: u32) -> bool {
+    version == 0 || flags & 0x100 == 0
+}
+
+/// Park an i386 thread that polls GetState. Repeated identical reads have
+/// caught up with device time, so it reads the live state again later.
+fn park_poll(env: &mut Env<'_>) -> Option<Outcome> {
+    if env.sys.clock.is_virtual() {
+        return None;
+    }
+    let output = env.arg(1).into();
+    let state = env.ext.get::<State>();
+    let voice = state.voices.get(&env.arg(0).into())?;
+    let engine = &state.engines[&voice.engine];
+    if engine.fallback {
+        return None;
+    }
+    let samples = wants_samples(engine.version, env.arg(2));
+    let shared = voice.state.clone();
+    let read = VoiceStateRead {
+        context: env.context,
+        caller: env.caller(),
+        voice: voice.generation,
+        output,
+        samples,
+        state: voice_state(&shared, samples),
+    };
+    let now = env.sys.clock.now_us();
+    let state = env.ext.get_mut::<State>();
+    let deadline = voice_poll_deadline(&mut state.voice_state_poll, read, env.sys.host_calls, now)?;
+    Some(Outcome::Block {
+        wait: Wait::Until(deadline),
+        then: Box::new(move |env, _| {
+            run(env, 0, move |env| {
+                put_voice_state(env, output, &shared, samples)
+            })
+        }),
+        allow_time_skip: false,
+    })
+}
+
+fn voice_method(env: &mut ServiceEnv<'_>, index: usize) -> ServiceOutcome {
+    let this = arg(env, 0);
     let Some(voice) = env.ext.get::<State>().voices.get(&this) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let (engine, original) = (voice.engine, voice.original);
-    let is_fallback = env.ext.get::<State>().engines[&engine].fallback;
+    let owner = &env.ext.get::<State>().engines[&engine];
+    let (is_fallback, version) = (owner.fallback, owner.version);
     if !is_fallback && index == 25 {
-        return get_voice_state(env, this, version);
+        let state = voice.state.clone();
+        let samples = wants_samples(version, arg(env, 2) as u32);
+        return put_voice_state(env, arg(env, 1), &state, samples);
     }
-    let argc = if version == 0 && index == 25 {
-        2
-    } else {
-        VOICE[index].1
-    };
-    let mut args: Vec<_> = (0..argc as u32).map(|i| env.arg(i)).collect();
+    let (_, mut argc, pointers) = VOICE[index];
+    if version == 0 && index == 25 {
+        argc = 2;
+    }
+    let mut args = arguments(env, argc, pointers);
     let saved = args.clone();
     if !is_fallback {
         match index {
@@ -1398,25 +1753,20 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
                     .is_some_and(|e| matches!(e, Effect::Meter))
                 {
                     let out = args[2];
-                    if args[3] != 12 {
-                        return Outcome::Return(0x8007_0057);
+                    let width = width(env);
+                    if args[3] != 2 * width + 4 {
+                        return ServiceOutcome::Return(0x8007_0057);
                     }
                     let state = voice.state.clone();
                     let channels = voice.effects[effect].2;
                     let prepared = (|| {
-                        let peaks = read(env, out)?;
-                        let rms = read(env, out + 4)?;
-                        let count = read(env, out + 8)? as usize;
+                        let peaks = read_pointer(env, out)?;
+                        let rms = read_pointer(env, out + width)?;
+                        let count = read(env, out + 2 * width)? as usize;
                         for i in 0..count.min(channels).min(64) {
-                            env.cpu
-                                .write_u32(
-                                    peaks + 4 * i as u32,
-                                    state.peak[i].load(Ordering::Acquire),
-                                )
-                                .map_err(|e| e.to_string())?;
-                            env.cpu
-                                .write_u32(rms + 4 * i as u32, state.rms[i].load(Ordering::Acquire))
-                                .map_err(|e| e.to_string())?;
+                            let at = 4 * i as u64;
+                            write(env, peaks + at, state.peak[i].load(Ordering::Acquire))?;
+                            write(env, rms + at, state.rms[i].load(Ordering::Acquire))?;
                         }
                         Ok(0)
                     })();
@@ -1433,7 +1783,7 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
             }
             15 => {
                 if args[1] as usize != voice.effects.last().map_or(voice.channels, |e| e.2) {
-                    return Outcome::Return(0x8007_0057);
+                    return ServiceOutcome::Return(0x8007_0057);
                 }
                 let volumes: Vec<_> = voice.volumes.iter().map(|v| v.to_bits()).collect();
                 return finish(put(env, args[2], &volumes).map(|()| 0));
@@ -1445,7 +1795,7 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
                     args[1]
                 };
                 let Some(send) = voice.sends.iter().find(|s| s.voice == dest) else {
-                    return Outcome::Return(INVALID);
+                    return ServiceOutcome::Return(INVALID);
                 };
                 let matrix: Vec<_> = send.matrix.iter().map(|v| v.to_bits()).collect();
                 return finish(put(env, args[4], &matrix).map(|()| 0));
@@ -1456,7 +1806,7 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
                 return finish(write(env, args[1], ratio.to_bits()).map(|()| 0));
             }
             28 if version > 0 && voice.state.queued.load(Ordering::Acquire) != 0 => {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
             _ => {}
         }
@@ -1479,17 +1829,22 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
             .get(&args[1])
             .map_or(args[1], |v| v.original);
     }
-    forward(
-        env,
+    let float = FLOATS.iter().position(|&float| float == index);
+    let amd64 = env.ext.get::<State>().amd64.as_ref();
+    let target = match float.zip(amd64) {
+        Some((float, amd64)) => Ok(amd64.floats[float]),
+        None => method(env, original, index),
+    };
+    forward_to(
+        target,
         original,
-        index,
         args,
         Box::new(move |env, hr| {
             if scratch != 0 {
                 free(env, scratch);
             }
             if hr != 0 && !matches!(index, 0 | 5 | 9 | 11 | 13 | 15 | 17 | 18 | 25 | 27) {
-                return Outcome::Return(hr);
+                return ServiceOutcome::Return(hr);
             }
             if index == 18 {
                 command(env, engine, 0, Command::Destroy(this));
@@ -1509,10 +1864,10 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
                     free(env, pointer);
                 }
                 free(env, this);
-                return Outcome::Return(0);
+                return ServiceOutcome::Return(0);
             }
             if is_fallback {
-                return Outcome::Return(hr);
+                return ServiceOutcome::Return(hr);
             }
             let result = native_change(env, this, index, &saved);
             match result {
@@ -1528,7 +1883,7 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
                     Box::new(move |env, _| {
                         let sends = env.ext.get::<State>().voices[&this].sends.clone();
                         command(env, engine, 0, Command::Sends(this, sends));
-                        Outcome::Return(hr)
+                        ServiceOutcome::Return(hr)
                     }),
                 );
             }
@@ -1544,25 +1899,30 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
                     Box::new(move |env, _| {
                         let voice = &env.ext.get::<State>().voices[&this];
                         if !supported(env, voice) {
-                            fallback(env, engine, Box::new(move |_, _| Outcome::Return(hr)))
+                            fallback(
+                                env,
+                                engine,
+                                Box::new(move |_, _| ServiceOutcome::Return(hr)),
+                            )
                         } else {
                             let effects = effects(env, voice);
                             command(env, engine, 0, Command::Effects(this, effects));
-                            Outcome::Return(hr)
+                            ServiceOutcome::Return(hr)
                         }
                     }),
                 );
             }
-            Outcome::Return(hr)
+            ServiceOutcome::Return(hr)
         }),
     )
 }
 fn native_change(
-    env: &mut Env<'_>,
-    this: u32,
+    env: &mut ServiceEnv<'_>,
+    this: u64,
     index: usize,
-    args: &[u32],
+    args: &[u64],
 ) -> Result<Option<(u32, Command)>, String> {
+    let word = |index: usize| args[index] as u32;
     let engine = env.ext.get::<State>().voices[&this].engine;
     let channels = env.ext.get::<State>().voices[&this]
         .effects
@@ -1593,11 +1953,11 @@ fn native_change(
             cache(
                 env,
                 engine,
-                args[2],
+                word(2),
                 Command::EffectEnabled(this, args[1] as usize, index == 3),
             );
             (
-                args[2],
+                word(2),
                 Command::EffectEnabled(this, args[1] as usize, index == 3),
             )
         }
@@ -1609,10 +1969,10 @@ fn native_change(
                 .get_mut(&this)
                 .unwrap()
                 .parameters
-                .insert(args[1], parameters);
+                .insert(word(1), parameters);
             let effects = effects(env, &env.ext.get::<State>().voices[&this]);
             (
-                args[4],
+                word(4),
                 Command::Effect(this, args[1] as usize, effects[args[1] as usize].clone()),
             )
         }
@@ -1623,7 +1983,7 @@ fn native_change(
             }
             let values = words(env, args[1], 3)?;
             (
-                args[2],
+                word(2),
                 Command::Filter(
                     this,
                     [
@@ -1646,7 +2006,7 @@ fn native_change(
             };
             let values = words(env, args[2], 3)?;
             (
-                args[3],
+                word(3),
                 Command::SendFilter(
                     this,
                     destination,
@@ -1659,9 +2019,9 @@ fn native_change(
             )
         }
         12 => {
-            let volume = f32::from_bits(args[1]);
-            cache(env, engine, args[2], Command::Volume(this, volume));
-            (args[2], Command::Volume(this, volume))
+            let volume = f32::from_bits(word(1));
+            cache(env, engine, word(2), Command::Volume(this, volume));
+            (word(2), Command::Volume(this, volume))
         }
         14 => {
             let volumes: Vec<_> = words(env, args[2], args[1] as usize)?
@@ -1671,10 +2031,10 @@ fn native_change(
             cache(
                 env,
                 engine,
-                args[3],
+                word(3),
                 Command::Channels(this, volumes.clone()),
             );
-            (args[3], Command::Channels(this, volumes))
+            (word(3), Command::Channels(this, volumes))
         }
         16 => {
             let matrix: Vec<_> = words(env, args[4], (args[2] * args[3]) as usize)?
@@ -1707,13 +2067,13 @@ fn native_change(
                     .get_mut(&engine)
                     .unwrap()
                     .matrices
-                    .push((args[5], this, destination, matrix.clone()));
+                    .push((word(5), this, destination, matrix.clone()));
             }
-            (args[5], Command::Matrix(this, destination, matrix))
+            (word(5), Command::Matrix(this, destination, matrix))
         }
         20 if args[1] & 0x20 != 0 => {
-            cache(env, engine, args[2], Command::Playing(this, true));
-            (args[2], Command::Tails(this))
+            cache(env, engine, word(2), Command::Playing(this, true));
+            (word(2), Command::Tails(this))
         }
         19 | 20 => {
             if index == 20 {
@@ -1724,8 +2084,8 @@ fn native_change(
                     decoder.reset();
                 }
             }
-            cache(env, engine, args[2], Command::Playing(this, index == 19));
-            (args[2], Command::Playing(this, index == 19))
+            cache(env, engine, word(2), Command::Playing(this, index == 19));
+            (word(2), Command::Playing(this, index == 19))
         }
         22 => {
             if let Some(decoder) = env
@@ -1751,15 +2111,15 @@ fn native_change(
             }
             (0, Command::Discontinuity(this))
         }
-        24 => (args[1], Command::ExitLoop(this)),
+        24 => (word(1), Command::ExitLoop(this)),
         26 => {
             let voice = env.ext.get_mut::<State>().voices.get_mut(&this).unwrap();
             if voice.flags & 2 != 0 {
                 return Ok(None);
             }
-            let ratio = f32::from_bits(args[1]).clamp(1.0 / 1024.0, voice.max_ratio);
-            cache(env, engine, args[2], Command::Ratio(this, ratio));
-            (args[2], Command::Ratio(this, ratio))
+            let ratio = f32::from_bits(word(1)).clamp(1.0 / 1024.0, voice.max_ratio);
+            cache(env, engine, word(2), Command::Ratio(this, ratio));
+            (word(2), Command::Ratio(this, ratio))
         }
         28 => {
             env.ext
@@ -1767,17 +2127,17 @@ fn native_change(
                 .voices
                 .get_mut(&this)
                 .unwrap()
-                .rate = args[1];
-            (0, Command::Rate(this, args[1]))
+                .rate = word(1);
+            (0, Command::Rate(this, word(1)))
         }
         _ => return Ok(None),
     };
     Ok(Some(change))
 }
 
-fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
+fn submit(env: &mut ServiceEnv<'_>, this: u64, args: &[u64]) -> ServiceOutcome {
     let prepared = (|| {
-        let descriptor: [u32; 9] = words(env, args[1], 9)?.try_into().unwrap();
+        let descriptor = Descriptor::read(env, args[1])?;
         let wake = env
             .ext
             .get::<adv_device::AudioControl>()
@@ -1791,21 +2151,27 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
         {
             return Ok(None);
         }
-        let data = bytes(env, descriptor[2], descriptor[1] as usize)?;
+        let data = bytes(env, descriptor.data, descriptor.bytes as usize)?;
         let wma = if args[2] == 0 {
             Vec::new()
         } else {
-            let count = read(env, args[2] + 4)?;
-            bytes(env, read(env, args[2])?, count as usize * 4)?
+            // XAUDIO2_BUFFER_WMA: pDecodedPacketCumulativeBytes, PacketCount.
+            let count = read(env, args[2] + width(env))?;
+            bytes(env, read_pointer(env, args[2])?, count as usize * 4)?
         };
         // Reject descriptor-only parameter errors before decoding, and always
         // drain+flush each submitted buffer on the persistent per-voice decoder
         // so every buffer owns its complete PCM (preserving PlayBegin/PlayLength,
         // pBufferWMA truncation, and OnBufferEnd timing) and rejected calls leave
         // no residual codec history.
-        if (descriptor[7] == 0 && (descriptor[5] != 0 || descriptor[6] != 0))
-            || (descriptor[4] != 0 && descriptor[3].checked_add(descriptor[4]).is_none())
-            || (descriptor[6] != 0 && descriptor[5].checked_add(descriptor[6]).is_none())
+        if (descriptor.loop_count == 0
+            && (descriptor.loop_begin != 0 || descriptor.loop_length != 0))
+            || (descriptor.length != 0 && descriptor.begin.checked_add(descriptor.length).is_none())
+            || (descriptor.loop_length != 0
+                && descriptor
+                    .loop_begin
+                    .checked_add(descriptor.loop_length)
+                    .is_none())
         {
             return Ok(None);
         }
@@ -1827,32 +2193,33 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
             samples.truncate(u32::from_le_bytes(*cumulative) as usize / (usize::from(bits) / 8));
         }
         let frames = (samples.len() / voice.channels) as u32;
-        let mut begin = descriptor[3];
-        let mut length = if descriptor[4] == 0 {
+        let mut begin = descriptor.begin;
+        let mut length = if descriptor.length == 0 {
             frames.saturating_sub(begin)
         } else {
-            descriptor[4]
+            descriptor.length
         };
         let Some(mut end) = begin.checked_add(length) else {
             return Ok(None);
         };
         if begin > frames
             || end > frames
-            || (descriptor[7] == 0 && (descriptor[5] != 0 || descriptor[6] != 0))
+            || (descriptor.loop_count == 0
+                && (descriptor.loop_begin != 0 || descriptor.loop_length != 0))
         {
             return Ok(None);
         }
-        let mut loop_begin = descriptor[5];
-        let mut loop_end = if descriptor[6] == 0 {
+        let mut loop_begin = descriptor.loop_begin;
+        let mut loop_end = if descriptor.loop_length == 0 {
             end
         } else {
-            let Some(end) = loop_begin.checked_add(descriptor[6]) else {
+            let Some(end) = loop_begin.checked_add(descriptor.loop_length) else {
                 return Ok(None);
             };
             end
         };
         let version = env.ext.get::<State>().engines[&voice.engine].version;
-        if descriptor[7] != 0
+        if descriptor.loop_count != 0
             && (loop_begin >= end || (version > 0 && (loop_end <= begin || loop_end > end)))
         {
             return Ok(None);
@@ -1860,7 +2227,7 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
         let loops = if version == 0 && loop_end <= begin {
             0
         } else {
-            descriptor[7]
+            descriptor.loop_count
         };
         let tag = u16::from_le_bytes(voice.format[..2].try_into().unwrap());
         if tag == 2 {
@@ -1878,10 +2245,10 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
         }
         let mut buffer = device::Buffer::new(
             samples,
-            descriptor[8],
+            descriptor.context,
             [begin, end],
             [loop_begin, loop_end, loops],
-            descriptor[0] & 0x40 != 0,
+            descriptor.flags & 0x40 != 0,
         );
         let data = if loops != 0
             && wma.is_empty()
@@ -1916,29 +2283,30 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
             voice.buffers.push_back(submitted);
             voice.state.queued.fetch_add(1, Ordering::Release);
             command(env, engine, 0, Command::Submit(this, buffer));
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Ok(None) => Outcome::Return(INVALID),
+        Ok(None) => ServiceOutcome::Return(INVALID),
         Err(error) => finish(Err(error)),
     }
 }
 
 /// The compatibility engine already holds the graph and API settings. Only
 /// submitted storage remains to transfer before starting Wine's engine.
-fn fallback(env: &mut Env<'_>, engine: u32, then: Then) -> Outcome {
+fn fallback(env: &mut ServiceEnv<'_>, engine: u64, then: Then) -> ServiceOutcome {
     if env.ext.get::<State>().engines[&engine].fallback {
         return then(env, 0);
     }
+    let generation = env.ext.get::<State>().engines[&engine].generation;
     env.ext
         .get::<adv_device::AudioControl>()
-        .remove_pcm(source(env, engine));
+        .remove_pcm(source(env, engine, generation));
     env.ext
         .get_mut::<State>()
         .engines
         .get_mut(&engine)
         .unwrap()
         .fallback = true;
-    let voices: Vec<u32> = env
+    let voices: Vec<u64> = env
         .ext
         .get::<State>()
         .voices
@@ -1948,7 +2316,12 @@ fn fallback(env: &mut Env<'_>, engine: u32, then: Then) -> Outcome {
         .collect();
     replay(env, engine, voices.into(), then)
 }
-fn replay(env: &mut Env<'_>, engine: u32, mut voices: VecDeque<u32>, then: Then) -> Outcome {
+fn replay(
+    env: &mut ServiceEnv<'_>,
+    engine: u64,
+    mut voices: VecDeque<u64>,
+    then: Then,
+) -> ServiceOutcome {
     while let Some(&voice) = voices.front() {
         let record = env
             .ext
@@ -1966,8 +2339,8 @@ fn replay(env: &mut Env<'_>, engine: u32, mut voices: VecDeque<u32>, then: Then)
             let mut descriptor = record.descriptor;
             if let SubmittedData::Owned(bytes) = &record.data {
                 let data = alloc(env, bytes.len() as u32)?;
-                env.cpu.write(data, bytes).map_err(|e| e.to_string())?;
-                descriptor[2] = data;
+                write_bytes(env, data, bytes)?;
+                descriptor.data = data;
                 env.ext
                     .get_mut::<State>()
                     .voices
@@ -1976,16 +2349,18 @@ fn replay(env: &mut Env<'_>, engine: u32, mut voices: VecDeque<u32>, then: Then)
                     .fallback_allocations
                     .push(data);
             }
-            let desc = alloc(env, 44 + record.wma.len() as u32)?;
-            put(env, desc, &descriptor)?;
+            // XAUDIO2_BUFFER, XAUDIO2_BUFFER_WMA and the packets' sizes.
+            let (size, width) = (Descriptor::size(env), width(env));
+            let packets = size + width + 4;
+            let desc = alloc(env, packets as u32 + record.wma.len() as u32)?;
+            descriptor.write(env, desc)?;
             let wma = if record.wma.is_empty() {
                 0
             } else {
-                put(env, desc + 36, &[desc + 44, record.wma.len() as u32 / 4])?;
-                env.cpu
-                    .write(desc + 44, &record.wma)
-                    .map_err(|e| e.to_string())?;
-                desc + 36
+                write_pointer(env, desc + size, desc + packets)?;
+                write(env, desc + size + width, record.wma.len() as u32 / 4)?;
+                write_bytes(env, desc + packets, &record.wma)?;
+                desc + size
             };
             env.ext
                 .get_mut::<State>()
@@ -2027,7 +2402,17 @@ fn replay(env: &mut Env<'_>, engine: u32, mut voices: VecDeque<u32>, then: Then)
     )
 }
 
-fn worker(env: &mut Env<'_>) -> Outcome {
+/// The thread that makes the callbacks. In an AMD64 process it also reads
+/// looping PCM again.
+fn worker(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
+    if let Some(amd64) = &mut env.ext.get_mut::<State>().amd64 {
+        let voices = std::mem::take(&mut amd64.refreshes);
+        let state = env.ext.get::<State>();
+        let memory = env.vm.mem();
+        for voice in voices {
+            state.refresh(voice, |at, bytes| memory.read(at, bytes).is_ok());
+        }
+    }
     while let Some(callback) = env.ext.get_mut::<State>().callbacks.pop_front() {
         if callback.voice != 0 {
             let state = env.ext.get::<State>();
@@ -2048,11 +2433,11 @@ fn worker(env: &mut Env<'_>) -> Outcome {
         };
         let mut args = vec![callback.object];
         args.extend(callback.args);
-        return Outcome::call(target, args, |env, _| worker(env));
+        return ServiceOutcome::call(target, CallAbi::Windows, args, |env, _| worker(env));
     }
     let event = env.ext.get::<State>().worker_event;
-    env.sys.reset_event(event);
-    Outcome::block(
+    env.services.reset_event(event);
+    ServiceOutcome::block(
         Wait::Object {
             handle: event,
             deadline: None,
@@ -2061,39 +2446,77 @@ fn worker(env: &mut Env<'_>) -> Outcome {
     )
 }
 
+impl State {
+    /// Read the PCM that a playing source loops over again.
+    fn refresh(&self, voice: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool) {
+        if let Some(voice) = self.voices.get(&voice)
+            && let Some(buffer) = voice.buffers.front()
+            && let SubmittedData::LoopingPcm(pcm) = &buffer.data
+        {
+            let played = voice.state.samples.load(Ordering::Relaxed);
+            pcm.refresh(voice.rate, voice.ratio, played, |offset, bytes| {
+                read(buffer.descriptor.data + u64::from(offset), bytes)
+            });
+        }
+    }
+}
+
 /// Hand the graphs' callbacks to the worker once the device reaches them. A
 /// graph wakes the session when it emits, and a callback not yet due sets
 /// the deadline. Without a live device the mixer moves only when the session
 /// syncs it, so the session wakes each 10 ms pass while a graph has
 /// something to run.
 pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String> {
-    let now = machine.sys.clock.now_us();
-    let connected = machine
-        .ext
-        .get::<adv_device::AudioControl>()
-        .device_connected();
-    let device_now = machine
-        .ext
+    let cpu = &machine.cpu;
+    let (deadline, wake_event) = pump_core(&machine.sys.services, &mut machine.ext, |at, bytes| {
+        cpu.read(at as u32, bytes).is_ok()
+    });
+    if let Some(event) = wake_event {
+        machine.sys.set_event(event);
+    }
+    Ok(deadline)
+}
+
+/// Pure 64-bit [`pump`] operating directly on [`Services`] and [`Ext`].
+pub fn pump64(services: &mut Services, ext: &mut Ext) -> Result<Option<u64>, String> {
+    if ext.try_get::<State>().is_none() {
+        return Ok(None);
+    }
+    let (deadline, wake_event) = pump_core(services, ext, |_, _| false);
+    if let Some(event) = wake_event {
+        services.set_event(event);
+    }
+    Ok(deadline)
+}
+
+fn pump_core(
+    services: &Services,
+    ext: &mut Ext,
+    read32: impl Fn(u64, &mut [u8]) -> bool,
+) -> (Option<u64>, Option<adv_machine::Handle>) {
+    let now = services.clock.now_us();
+    let connected = ext.get::<adv_device::AudioControl>().device_connected();
+    let device_now = ext
         .get::<adv_device::AudioControl>()
         .playback_clock()
         .now_us(now);
-    let state = machine.ext.get_mut::<State>();
+    let state = ext.get_mut::<State>();
     let mut deadline = None;
     state.callbacks.append(&mut state.pending_callbacks);
     for engine in state.engines.values_mut().filter(|engine| !engine.fallback) {
         for callback in engine.control.events() {
             if callback.object == 0 {
-                if let Some(voice) = state.voices.get_mut(&callback.method) {
+                if let Some(voice) = state.voices.get_mut(&callback.voice) {
                     voice
                         .buffers
-                        .retain(|buffer| buffer.token != callback.args[0]);
+                        .retain(|buffer| u64::from(buffer.token) != callback.args[0]);
                 }
             } else {
                 state.callbacks.push_back(callback);
             }
         }
     }
-    let busy = |id: &u32, engine: &Engine| {
+    let busy = |id: &u64, engine: &Engine| {
         !engine.fallback
             && engine.running
             && (!engine.callbacks.is_empty()
@@ -2105,26 +2528,24 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
     if !connected && state.engines.iter().any(|(id, engine)| busy(id, engine)) {
         deadline = Some(now + 10_000);
     }
-    for voice in state.voices.values().filter(|voice| voice.playing) {
+    // The mixer asks for a refresh once half the refreshed lead is left,
+    // waking the session.
+    let wanted = |(&id, voice): (&u64, &Voice)| {
         let engine = &state.engines[&voice.engine];
-        if engine.fallback || !engine.running {
-            continue;
+        if !voice.playing || engine.fallback || !engine.running {
+            return None;
         }
-        if let Some(buffer) = voice.buffers.front()
-            && let SubmittedData::LoopingPcm(pcm) = &buffer.data
-        {
-            // The mixer asks for a refresh once half the refreshed lead is
-            // left, waking the session.
-            if pcm.wants_refresh() {
-                let played = voice.state.samples.load(Ordering::Relaxed);
-                pcm.refresh(voice.rate, voice.ratio, played, |offset, bytes| {
-                    machine
-                        .cpu
-                        .read(buffer.descriptor[2] + offset, bytes)
-                        .is_ok()
-                });
-            }
+        match &voice.buffers.front()?.data {
+            SubmittedData::LoopingPcm(pcm) => pcm.wants_refresh().then_some(id),
+            SubmittedData::Owned(_) => None,
         }
+    };
+    let mut refreshes: Vec<_> = state.voices.iter().filter_map(wanted).collect();
+    if let Some(amd64) = &mut state.amd64 {
+        amd64.refreshes.append(&mut refreshes);
+    }
+    for voice in refreshes {
+        state.refresh(voice, &read32);
     }
     let mut ready = VecDeque::new();
     let mut pending = VecDeque::new();
@@ -2141,19 +2562,20 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
     // queue until the session's next device deadline.
     state.callbacks = ready;
     state.pending_callbacks.extend(pending);
-    if !state.callbacks.is_empty() {
-        machine.sys.set_event(state.worker_event);
-    }
-    Ok(deadline)
+    let refreshes = state.amd64.as_ref();
+    let wake_event = (!state.callbacks.is_empty()
+        || refreshes.is_some_and(|a| !a.refreshes.is_empty()))
+    .then_some(state.worker_event);
+    (deadline, wake_event)
 }
 
 /// Identify built-in XAPOs even when Wine's unchanged xapofx DLL created them.
-fn identify(env: &mut Env<'_>, mut objects: VecDeque<u32>, then: Then) -> Outcome {
+fn identify(env: &mut ServiceEnv<'_>, mut objects: VecDeque<u64>, then: Then) -> ServiceOutcome {
     let Some(object) = objects.pop_front() else {
         return then(env, 0);
     };
     env.ext.get_mut::<State>().effects.remove(&object);
-    let scratch = match alloc(env, 24) {
+    let scratch = match alloc(env, 32) {
         Ok(at) => at,
         Err(error) => return finish(Err(error)),
     };
@@ -2161,8 +2583,8 @@ fn identify(env: &mut Env<'_>, mut objects: VecDeque<u32>, then: Then) -> Outcom
         0x84, 0xb9, 0x10, 0xa4, 0x39, 0x98, 0x19, 0x48, 0xa0, 0xbe, 0x28, 0x56, 0xae, 0x6b, 0x3a,
         0xdb,
     ];
-    if let Err(error) = env.cpu.write(scratch, &iid) {
-        return finish(Err(error.to_string()));
+    if let Err(error) = write_bytes(env, scratch, &iid) {
+        return finish(Err(error));
     }
     forward(
         env,
@@ -2174,15 +2596,15 @@ fn identify(env: &mut Env<'_>, mut objects: VecDeque<u32>, then: Then) -> Outcom
                 free(env, scratch);
                 return identify(env, objects, then);
             }
-            let xapo = read(env, scratch + 16).unwrap();
+            let xapo = read_pointer(env, scratch + 16).unwrap();
             forward(
                 env,
                 xapo,
                 3,
-                vec![xapo, scratch + 20],
+                vec![xapo, scratch + 24],
                 Box::new(move |env, hr| {
                     let props = if hr == 0 {
-                        read(env, scratch + 20).unwrap()
+                        read_pointer(env, scratch + 24).unwrap()
                     } else {
                         0
                     };
@@ -2226,9 +2648,12 @@ fn identify(env: &mut Env<'_>, mut objects: VecDeque<u32>, then: Then) -> Outcom
                             }
                             match (env.ext.get::<Host>().export)(env, "ole32.dll", "CoTaskMemFree")
                             {
-                                Ok(target) => Outcome::call(target, vec![props], move |env, _| {
-                                    identify(env, objects, then)
-                                }),
+                                Ok(target) => ServiceOutcome::call(
+                                    target,
+                                    CallAbi::Windows,
+                                    [props],
+                                    |env, _| identify(env, objects, then),
+                                ),
                                 Err(error) => finish(Err(error)),
                             }
                         }),
@@ -2240,7 +2665,7 @@ fn identify(env: &mut Env<'_>, mut objects: VecDeque<u32>, then: Then) -> Outcom
 }
 
 /// Read Wine's default speaker matrix after graph topology changes.
-fn matrices(env: &mut Env<'_>, this: u32, index: usize, then: Then) -> Outcome {
+fn matrices(env: &mut ServiceEnv<'_>, this: u64, index: usize, then: Then) -> ServiceOutcome {
     let voice = &env.ext.get::<State>().voices[&this];
     let Some(send) = voice.sends.get(index) else {
         return then(env, 0);
@@ -2260,8 +2685,8 @@ fn matrices(env: &mut Env<'_>, this: u32, index: usize, then: Then) -> Outcome {
         vec![
             original,
             destination,
-            source_channels as u32,
-            channels as u32,
+            source_channels as u64,
+            channels as u64,
             scratch,
         ],
         Box::new(move |env, _| {
@@ -2282,7 +2707,7 @@ fn matrices(env: &mut Env<'_>, this: u32, index: usize, then: Then) -> Outcome {
     )
 }
 
-fn cache(env: &mut Env<'_>, engine: u32, set: u32, change: Command) {
+fn cache(env: &mut ServiceEnv<'_>, engine: u64, set: u32, change: Command) {
     if set == 0 || !env.ext.get::<State>().engines[&engine].running {
         apply_cache(env, change);
     } else {
@@ -2295,7 +2720,7 @@ fn cache(env: &mut Env<'_>, engine: u32, set: u32, change: Command) {
             .push((set, change));
     }
 }
-fn apply_cache(env: &mut Env<'_>, change: Command) {
+fn apply_cache(env: &mut ServiceEnv<'_>, change: Command) {
     match change {
         Command::EffectEnabled(id, index, value) => {
             if let Some(voice) = env.ext.get_mut::<State>().voices.get_mut(&id) {
@@ -2338,8 +2763,8 @@ mod tests {
             caller: 0x1000,
             voice: 2,
             output: 0x2000,
-            fields: 4,
-            words: [0, 1, 320, 0],
+            samples: true,
+            state: (0, 1, 320),
         };
         let mut last = None;
         for call in 1..u64::from(STATE_POLL_READS) {
@@ -2360,9 +2785,12 @@ mod tests {
                 output: 0x2010,
                 ..read
             },
-            VoiceStateRead { fields: 2, ..read },
             VoiceStateRead {
-                words: [0, 1, 321, 0],
+                samples: false,
+                ..read
+            },
+            VoiceStateRead {
+                state: (0, 1, 321),
                 ..read
             },
         ] {

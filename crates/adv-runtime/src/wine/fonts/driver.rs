@@ -484,19 +484,29 @@ pub(super) fn positions(
     indices: bool,
     extra: i32,
     justify: i32,
+    rem: i32,
+) -> Result<(Vec<i32>, i32), TextError> {
+    positions_ext(env.ext, request, units, indices, extra, justify, rem)
+}
+
+pub(super) fn positions_ext(
+    ext: &mut adv_machine::Ext,
+    request: &FontRequest,
+    units: &[u16],
+    indices: bool,
+    extra: i32,
+    justify: i32,
     mut rem: i32,
 ) -> Result<(Vec<i32>, i32), TextError> {
     let widths = if indices {
-        env.ext
-            .get_mut::<Fonts>()
+        ext.get_mut::<Fonts>()
             .text
             .glyph_widths(request, 0, units.len() as u32, Some(units))?
     } else {
         let mut horizontal = request.clone();
         horizontal.baseline_angle = 0;
         horizontal.glyph_angle = 0;
-        env.ext
-            .get_mut::<Fonts>()
+        ext.get_mut::<Fonts>()
             .text
             .unit_widths(&horizontal, units)?
     };

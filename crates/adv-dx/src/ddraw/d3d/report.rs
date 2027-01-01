@@ -172,7 +172,7 @@ pub(super) fn enumerate(env: &mut Env<'_>, face: Face, method: &str, args: &[u32
         )
     } else {
         if !com
-            .get::<super::super::ComState>(objects, args[0])
+            .get::<super::super::ComState>(objects, args[0].into())
             .is_some_and(|object| matches!(object.kind, super::super::Kind::Device))
         {
             return Outcome::Return(INVALID);

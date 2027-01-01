@@ -1,5 +1,20 @@
 use super::*;
+use adv_abi::Env;
 use adv_machine::{Clock, Resume, WakeReason, layout::PARK_ADDR, sched::Wait};
+
+// The entries over an i386 guest's addresses.
+fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
+    env.with_service_env(|senv| super::execute(senv, code, args.into()))
+}
+fn read(env: &mut Env<'_>, at: u32) -> Result<u32, String> {
+    env.with_service_env(|senv| super::read(senv, at.into()))
+}
+fn write(env: &mut Env<'_>, at: u32, value: u32) -> Result<(), String> {
+    env.with_service_env(|senv| super::write(senv, at.into(), value))
+}
+fn allocate(env: &mut Env<'_>, bytes: u32) -> Result<u32, String> {
+    env.with_service_env(|senv| super::allocate(senv, bytes).map(|at| at as u32))
+}
 
 // spec: WINE-AUD-2, WINE-AUD-3, WINE-THR-1
 #[test]
@@ -80,7 +95,8 @@ fn render_formats_wrap_and_follow_the_mixer_cursor() {
             output.iter().filter(|&&v| (v - 0.25).abs() < 0.005).count() >= 800,
             "format {tag}/{bits}"
         );
-        env.sys.clock.advance_to(env.sys.clock.now_us() + 10_000);
+        let now = env.sys.clock.now_us();
+        env.sys.clock.advance_to(now + 10_000);
         crate::write_words(env, args, &[id, 0, 0, args + 256]).unwrap();
         execute(env, 20, args).unwrap();
         assert_eq!(read(env, args + 256).unwrap(), 441);
@@ -106,7 +122,8 @@ fn render_formats_wrap_and_follow_the_mixer_cursor() {
         for _ in 0..3 {
             reader.read(&mut output, 0);
             assert!(output.iter().all(|&v| (v - 0.25).abs() < 0.005));
-            env.sys.clock.advance_to(env.sys.clock.now_us() + 10_000);
+            let now = env.sys.clock.now_us();
+            env.sys.clock.advance_to(now + 10_000);
             crate::write_words(env, args, &[id, 0, 0, args + 256]).unwrap();
             execute(env, 20, args).unwrap();
         }
@@ -115,7 +132,9 @@ fn render_formats_wrap_and_follow_the_mixer_cursor() {
         execute(env, 8, args).unwrap();
         assert_eq!(read(env, args + 8).unwrap(), 0);
         let now = env.sys.clock.now_us();
-        let Outcome::Block { wait, then, .. } = stream::timer(env, id, None) else {
+        let ServiceOutcome::Block { wait, then, .. } =
+            env.with_service_env(|senv| stream::timer(senv, id, None))
+        else {
             panic!("timer did not block")
         };
         assert_eq!(wait, Wait::Until(now + 10_000));
@@ -126,11 +145,14 @@ fn render_formats_wrap_and_follow_the_mixer_cursor() {
             .unwrap()
             .quit = true;
         assert!(matches!(
-            then(env, Resume::Woke(WakeReason::Timeout)),
-            Outcome::Return(0)
+            env.with_service_env(|senv| then(senv, Resume::Woke(WakeReason::Timeout))),
+            ServiceOutcome::Return(0)
         ));
         crate::write_words(env, args, &[id, 0, 0, 0]).unwrap();
-        assert!(matches!(stream::release(env, args), Outcome::Return(0)));
+        assert!(matches!(
+            env.with_service_env(|senv| stream::release(senv, args.into())),
+            ServiceOutcome::Return(0)
+        ));
         reader.read(&mut output, 0);
         assert!(output.iter().all(|&v| v == 0.0));
     }

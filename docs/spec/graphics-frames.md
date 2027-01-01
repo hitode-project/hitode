@@ -6,7 +6,7 @@ ID prefix: GFX-PACE
 ID prefix: GFX-SWAP
 ID prefix: GFX-QUERY
 
-This spec covers GPU render passes, Direct3D 9 frame recording, frame pacing, swap chains and queries. [graphics.md](graphics.md) covers the rest of the graphics stack, and [README.md](README.md) explains the format.
+This spec covers GPU render passes, Direct3D 9 and 11 frame recording, frame pacing, swap chains and queries. [graphics.md](graphics.md) covers the rest of the graphics stack, and [README.md](README.md) explains the format.
 
 ## GPU render passes
 
@@ -150,6 +150,20 @@ order, so earlier draws still read their original contents. Metal and Vulkan
 keep native views by description for the lifetime of their texture.
 ResolveSubresource requires a default-usage destination.
 
+A whole, single-slice copy to a CPU-readable staging texture with matching
+native layout can snapshot the source directly into a readback buffer.
+Map MUST wait for that copy or return DXGI_ERROR_WAS_STILL_DRAWING
+for DO_NOT_WAIT while it is pending. It MUST preserve guest row padding.
+When a GPU wake and a wait event are available, a blocking immediate-context
+Map parks only the calling guest thread. A caller holding the explicit
+multithread lock keeps its turn. Completion and cancellation of the GPU
+callback MUST both wake the host after publishing the result. On resume,
+Map rechecks object identities, output access and the latest copy before
+publishing. A protected context waits for a live lock owner to leave or
+exit. Cancelling a guest wait leaves the copy with the resource.
+A GPU read or partial write before Map uses that snapshot in queue order.
+After Map, the guest shadow supplies any image that missed the copy.
+
 ### GFX-REC-8 Frontend work counters
 
 **Rule**: Diagnostic counter builds MUST report retained bytes and lookups per draw, entries per successful StateBlock Apply, and dead frame/pass eliminations. They MUST report publication damage, queue submissions, upload and readback bytes, and constant-time maps for front-end comparisons. Ordinary builds MUST compile out work instrumentation.
@@ -200,6 +214,29 @@ Eligible direct fixed-layout captures MUST copy and hash stream bytes and gather
 A draw MAY join an earlier run past draws with the same inputs. Its conservative bounds MUST be disjoint from each of theirs, and no query may separate them. Overlapping draws MUST keep their order.
 
 Runs require equal effective scissors and fit within the existing neutral draw limits. Inclusive line endpoints keep their ordered submissions. A run of one retains its original topology and indices.
+
+### GFX-REC-14 Repeated D3D11 commands
+
+**Rule**: A D3D11 command MAY be omitted only when the GPU already holds its results.
+It MUST repeat the previous frame's command on inputs with the same contents.
+Commands MUST be compared field by field and byte by byte, never by a digest alone.
+A readback of contents that were already read back MUST publish the same bytes.
+Frame verification MUST execute every command.
+**Verification**: Test
+
+Each allocation has a version, which names its contents. A command at the same place of the frame, over the same versions, gives its outputs the versions it gave them in the previous frame. Every other write gives an unused version. An allocation that ends a frame with the version the GPU holds needs no writes, unless a command that runs reads an earlier version. Dispatches, query draws and contents the GPU wrote to a bound buffer never repeat.
+
+Frames that change in full are not followed. After one of them, 1, 2, 4… up to 16 frames pass through without comparison, versions or retained commands. A compared frame that mostly repeats resets the count.
+
+### GFX-REC-15 Limited D3D11 execution
+
+**Rule**: When a D3D11 frame changes part of a target, its commands MUST run only where the result can differ from the previous frame.
+Every pixel outside that region MUST already hold the frame's final contents. A target whose region cannot be proven MUST be drawn whole.
+**Verification**: Test
+
+The region holds the bounds of each command that only one of the two frames has. Bounds come from the vertex shader, which runs on the CPU for at most 512 vertices when a bound is needed. Vertices the CPU cannot place give the scissor. A change in a sampled target moves through copies, resolves, and draws that sample it at an axis-aligned vertex output. Any other read changes the whole draw.
+
+The region is known only if the target's first command replaces it whole. Commands run in at most four rectangles on the render-area grid, and one that touches none is omitted. A target with a command that cannot be divided runs whole, as does one whose earlier contents another command reads. Depth and stencil have separate versions once a command names one of them.
 
 ### GFX-PACE-1 Vsync-locked refresh boundaries
 

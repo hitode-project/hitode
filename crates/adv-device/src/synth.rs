@@ -342,6 +342,7 @@ pub fn pump<E: Engine + Send + 'static>(
 
 /// Something its stream's feeder renders when the mixer finds it hungry.
 pub(crate) trait Fed: Send + Sync {
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     fn feed(&self);
 }
 impl<E: Engine + Send> Fed for Mutex<Core<E>> {
@@ -405,6 +406,7 @@ impl Feeds {
         self.any.store(true, std::sync::atomic::Ordering::Release);
     }
     /// Render every hungry producer.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) fn feed(&self) {
         if !self.any.load(std::sync::atomic::Ordering::Acquire) {
             return;

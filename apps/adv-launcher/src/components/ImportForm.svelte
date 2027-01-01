@@ -5,6 +5,7 @@
   import type { ImportPick } from "../lib/import-flow.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { textLang } from "../lib/text-lang";
+  import ArchTag from "./ArchTag.svelte";
   import ImportEncoding from "./ImportEncoding.svelte";
   import PhoneImportEncoding from "./PhoneImportEncoding.svelte";
   import ImportOption from "./ImportOption.svelte";
@@ -55,7 +56,7 @@
     {#if pick.noExe}
       <div class="empty" role="status">
         <div class="msg">{t("没找到程序")}</div>
-        <div class="hint">{device.windowsNative ? t("这个文件夹里没有能运行的 Windows 程序") : t("这个文件夹里没有能运行的 32 位 Windows 程序")}</div>
+        <div class="hint">{t("这个文件夹里没有能运行的 Windows 程序")}</div>
         <button class="quiet" style="margin-left: var(--outdent)" onclick={() => void pick.pick()}>{t("重新选择文件夹…")}</button>
       </div>
     {:else}
@@ -89,9 +90,10 @@
           <legend class="lbl">{t("主程序")}</legend>
           <div class="stack">
             {#each pick.exes as x, i (x.name)}
-              <ImportOption name="exe" checked={pick.exe === i} disabled={x.disabled} onpick={() => pick.pickExe(i)}>
+              <ImportOption name="exe" checked={pick.exe === i} onpick={() => pick.pickExe(i)}>
                 <span class="mono program-name">{x.name}</span>
-                <span class="side-n">{x.disabled ? t("64 位程序") : x.candidate.inLibrary !== null ? t("已在库中") : x.size}</span>
+                <ArchTag arch={x.candidate.arch} />
+                <span class="side-n">{x.candidate.inLibrary !== null ? t("已在库中") : x.size}</span>
               </ImportOption>
             {/each}
           </div>

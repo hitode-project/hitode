@@ -13,7 +13,7 @@ use std::sync::{
 
 pub struct State {
     pub queued: AtomicU32,
-    pub context: AtomicU32,
+    pub context: AtomicU64,
     pub samples: AtomicU64,
     pub peak: [AtomicU32; 64],
     pub rms: [AtomicU32; 64],
@@ -23,7 +23,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             queued: AtomicU32::new(0),
-            context: AtomicU32::new(0),
+            context: AtomicU64::new(0),
             samples: AtomicU64::new(0),
             peak: std::array::from_fn(|_| AtomicU32::new(0)),
             rms: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -34,7 +34,7 @@ impl Default for State {
 pub struct Buffer {
     pub token: u32,
     samples: Samples,
-    pub context: u32,
+    pub context: u64,
     pub begin: u32,
     pub end: u32,
     pub loop_begin: u32,
@@ -46,7 +46,7 @@ pub struct Buffer {
 impl Buffer {
     pub fn new(
         samples: Vec<f32>,
-        context: u32,
+        context: u64,
         play: [u32; 2],
         region: [u32; 3],
         eos: bool,
@@ -189,7 +189,7 @@ impl LoopingPcm {
 
 #[derive(Clone)]
 pub struct Send {
-    pub voice: u32,
+    pub voice: u64,
     pub channels: usize,
     pub matrix: Vec<f32>,
     pub filter: Option<[f32; 3]>,
@@ -212,14 +212,14 @@ const INITIAL_VOICE_CAPACITY: usize = 128;
 const INITIAL_BUFFER_CAPACITY: usize = 64;
 
 pub struct Voice {
-    pub id: u32,
+    pub id: u64,
     pub channels: usize,
     pub rate: u32,
     pub block_align: u32,
     pub samples_per_block: u32,
     /// Sources precede submix stages; the mastering voice is last.
     pub stage: u64,
-    pub callback: u32,
+    pub callback: u64,
     pub generation: u64,
     pub state: Arc<State>,
     pub sends: Vec<Send>,
@@ -241,11 +241,11 @@ pub struct Voice {
 }
 impl Voice {
     pub fn new(
-        id: u32,
+        id: u64,
         channels: usize,
         rate: u32,
         stage: u64,
-        callback: u32,
+        callback: u64,
         state: Arc<State>,
     ) -> Self {
         Self {
@@ -328,32 +328,32 @@ impl Voice {
 
 pub enum Command {
     Create(Box<Voice>),
-    Destroy(u32),
-    Submit(u32, Buffer),
-    Playing(u32, bool),
-    Tails(u32),
-    Flush(u32),
-    Discontinuity(u32),
-    ExitLoop(u32),
-    Volume(u32, f32),
-    Channels(u32, Vec<f32>),
-    Ratio(u32, f32),
-    Rate(u32, u32),
-    Sends(u32, Vec<Send>),
-    Effects(u32, Vec<Effect>),
-    Effect(u32, usize, Effect),
-    EffectEnabled(u32, usize, bool),
-    Matrix(u32, u32, Vec<f32>),
-    Filter(u32, [f32; 3]),
-    SendFilter(u32, u32, [f32; 3]),
+    Destroy(u64),
+    Submit(u64, Buffer),
+    Playing(u64, bool),
+    Tails(u64),
+    Flush(u64),
+    Discontinuity(u64),
+    ExitLoop(u64),
+    Volume(u64, f32),
+    Channels(u64, Vec<f32>),
+    Ratio(u64, f32),
+    Rate(u64, u32),
+    Sends(u64, Vec<Send>),
+    Effects(u64, Vec<Effect>),
+    Effect(u64, usize, Effect),
+    EffectEnabled(u64, usize, bool),
+    Matrix(u64, u64, Vec<f32>),
+    Filter(u64, [f32; 3]),
+    SendFilter(u64, u64, [f32; 3]),
     Engine(bool),
-    Callbacks(Vec<u32>),
+    Callbacks(Vec<u64>),
     Commit(u32),
 }
 enum InternalCommand {
     Public(Command),
-    SetEffects(u32, Vec<Effect>, u32, Vec<Option<reverb::Reverb>>),
-    InstallReverbs(u32, u32, Vec<Option<reverb::Reverb>>),
+    SetEffects(u64, Vec<Effect>, u32, Vec<Option<reverb::Reverb>>),
+    InstallReverbs(u64, u32, Vec<Option<reverb::Reverb>>),
 }
 struct Scheduled {
     set: u32,
@@ -361,20 +361,20 @@ struct Scheduled {
 }
 /// A guest callback, recorded in the same order as the processing pass.
 pub struct Callback {
-    pub voice: u32,
+    pub voice: u64,
     pub generation: u64,
-    pub object: u32,
+    pub object: u64,
     pub method: u32,
-    pub args: Vec<u32>,
+    pub args: Vec<u64>,
     pub due_us: u64,
 }
 #[derive(Clone, Copy)]
 struct InlineCallback {
-    voice: u32,
+    voice: u64,
     generation: u64,
-    object: u32,
+    object: u64,
     method: u32,
-    args: [u32; 2],
+    args: [u64; 2],
     args_len: u8,
     due_us: u64,
 }
@@ -400,7 +400,7 @@ enum Notice {
     Reverb(reverb::Reverb),
     Command(InternalCommand),
     VecF32(Vec<f32>),
-    VecU32(Vec<u32>),
+    VecU64(Vec<u64>),
     VecSend(Vec<Send>),
     VecEffect(Vec<Effect>),
     VecReverbSlot(Vec<Option<reverb::Reverb>>),
@@ -440,7 +440,7 @@ pub struct Control {
     callbacks: VecDeque<Callback>,
     device_rate: Arc<AtomicU32>,
     prepared_rate: u32,
-    voice_reverbs: BTreeMap<u32, (usize, Vec<Effect>)>,
+    voice_reverbs: BTreeMap<u64, (usize, Vec<Effect>)>,
 }
 impl Control {
     pub fn send(&mut self, set: u32, command: Command) {
@@ -564,7 +564,7 @@ impl Control {
 }
 
 pub struct Graph {
-    pub owner: u32,
+    pub owner: u64,
     pub generation: u64,
     commands: Consumer<Scheduled>,
     events: Producer<Notice>,
@@ -575,7 +575,7 @@ pub struct Graph {
     /// `Notice::Voice` on retire so the RT callback never allocates or drops.
     #[allow(clippy::vec_box)]
     voices: Vec<Box<Voice>>,
-    callbacks: Vec<u32>,
+    callbacks: Vec<u64>,
     running: bool,
     tail_hold: u8,
     wake: crate::feed::Wake,
@@ -643,17 +643,17 @@ impl Graph {
     }
     fn emit_callback(
         &mut self,
-        voice: u32,
+        voice: u64,
         generation: u64,
-        object: u32,
+        object: u64,
         method: u32,
-        args: &[u32],
+        args: &[u64],
         due_us: u64,
     ) {
         if object == 0 {
             return;
         }
-        let mut inline = [0u32; 2];
+        let mut inline = [0u64; 2];
         let len = args.len().min(2);
         inline[..len].copy_from_slice(&args[..len]);
         self.emit(Notice::Callback(InlineCallback {
@@ -666,18 +666,18 @@ impl Graph {
             due_us,
         }));
     }
-    fn emit_token(&mut self, voice: u32, generation: u64, token: u32, due_us: u64) {
+    fn emit_token(&mut self, voice: u64, generation: u64, token: u32, due_us: u64) {
         self.emit(Notice::Callback(InlineCallback {
             voice,
             generation,
             object: 0,
-            method: voice,
-            args: [token, 0],
+            method: 0,
+            args: [token.into(), 0],
             args_len: 1,
             due_us,
         }));
     }
-    fn voice_index(&self, id: u32) -> Option<usize> {
+    fn voice_index(&self, id: u64) -> Option<usize> {
         self.voices.iter().position(|voice| voice.id == id)
     }
     pub fn service(&mut self) {
@@ -801,7 +801,7 @@ impl Graph {
             InternalCommand::Public(Command::Callbacks(callbacks)) => {
                 let old = std::mem::replace(&mut self.callbacks, callbacks);
                 if old.capacity() > 0 {
-                    self.emit(Notice::VecU32(old));
+                    self.emit(Notice::VecU64(old));
                 }
             }
             InternalCommand::Public(command) => {
@@ -1089,7 +1089,7 @@ impl Graph {
                         voice.callback,
                     )
                 };
-                self.emit_callback(id, voice_gen, voice_cb, 0, &[required], pts as u64);
+                self.emit_callback(id, voice_gen, voice_cb, 0, &[required.into()], pts as u64);
                 let inv_rate = 1_000_000.0 / f64::from(rate);
                 for frame in 0..frames {
                     let due = (pts + frame as f64 * inv_rate) as u64;
@@ -1576,7 +1576,7 @@ pub fn decode(format: &[u8], data: &[u8]) -> Result<Vec<f32>, String> {
 mod tests {
     use super::*;
 
-    fn make_graph_with_voices(stopped_sources: u32) -> (Control, Box<Graph>) {
+    fn make_graph_with_voices(stopped_sources: u64) -> (Control, Box<Graph>) {
         let (mut control, mut graph) = Graph::new();
         let master = Voice::new(1000, 2, 44100, u64::MAX, 0, Arc::new(State::default()));
         let mut submix = Voice::new(500, 2, 44100, 1, 0, Arc::new(State::default()));
@@ -1802,7 +1802,7 @@ mod tests {
         let mut output = vec![0.0f32; 256 * 2];
         // First pass with empty queue must ask for one 10 ms quantum (441 frames = 1764 bytes).
         graph.render(&mut output, 2, 48000, 0.0);
-        let pass_starts: Vec<u32> = control
+        let pass_starts: Vec<u64> = control
             .events()
             .into_iter()
             .filter(|cb| cb.object == 0x1000 && cb.method == 0)
@@ -1828,7 +1828,7 @@ mod tests {
             }
             for event in control.events() {
                 if event.object == 0x1000 && event.method == 0 && event.args[0] > 0 {
-                    let req_frames = event.args[0] / 4;
+                    let req_frames = event.args[0] as u32 / 4;
                     assert!((235..=441).contains(&req_frames));
                     let pcm = vec![0.5f32; req_frames as usize * 2];
                     control.send(
@@ -1850,7 +1850,7 @@ mod tests {
         );
         output.fill(0.0);
         graph.render(&mut output, 2, 48000, 1_000_000.0);
-        let eos_req: Vec<u32> = control
+        let eos_req: Vec<u64> = control
             .events()
             .into_iter()
             .filter(|cb| cb.object == 0x1000 && cb.method == 0)

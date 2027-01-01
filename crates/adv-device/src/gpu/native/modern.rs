@@ -1,6 +1,7 @@
 //! Draw and dispatch payloads for programmable front ends.
 
 mod filter;
+mod repeat;
 
 use super::resources::gpu_error;
 use super::{BufferWindow, Error, Gpu, UniformWindow};
@@ -1019,6 +1020,7 @@ pub enum ModernTransfer {
         view: ImageView,
         depth: Option<f32>,
         stencil: Option<u32>,
+        area: Option<Rect>,
     },
 }
 
@@ -1044,7 +1046,9 @@ impl Gpu {
         self.execution.worker.push_boundary(
             super::record::WorkerItem::TransferImage {
                 facade: self.facade_id,
-                command: Box::new(super::stream::Command::Complete(send, wake)),
+                command: Box::new(super::stream::Command::Complete(
+                    super::stream::Completion::new(send, wake),
+                )),
             },
             0,
         );

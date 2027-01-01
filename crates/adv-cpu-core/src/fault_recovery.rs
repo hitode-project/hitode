@@ -287,8 +287,19 @@ pub type TranslatedFault =
 
 static TRANSLATED: OnceLock<TranslatedFault> = OnceLock::new();
 
+static AMD64: OnceLock<TranslatedFault> = OnceLock::new();
+
+/// Long-mode code can coexist with a 32-bit execution owner in one process.
+pub fn install_amd64(handler: TranslatedFault) -> Result<(), String> {
+    let registered = *AMD64.get_or_init(|| handler);
+    if !std::ptr::fn_addr_eq(registered, handler) {
+        return Err("another AMD64 fault handler is registered".into());
+    }
+    install()
+}
+
 /// Routes faults no recovery session claims to `handler`, through the same
-/// chained SIGSEGV/SIGBUS handlers. One engine registers per process.
+/// chained SIGSEGV/SIGBUS handlers. Long mode has its own registration.
 pub fn install_translated(handler: TranslatedFault) -> Result<(), String> {
     let registered = *TRANSLATED.get_or_init(|| handler);
     if !std::ptr::fn_addr_eq(registered, handler) {
@@ -305,15 +316,20 @@ unsafe extern "C" fn dispatch(
     context: *mut c_void,
 ) -> usize {
     match unsafe { dispatch_session(signal, pc, fault_address, access, context) } {
-        0 => TRANSLATED
-            .get()
-            // SAFETY: the registered handler upholds the signal-context contract.
-            .map_or(0, |handler| {
-                // SAFETY: the POSIX dispatcher supplies this signal's context.
-                unsafe { capture(context, pc) }.map_or(0, |snapshot| unsafe {
-                    handler(pc, fault_address, &snapshot)
-                })
-            }),
+        0 => {
+            // SAFETY: the POSIX dispatcher supplies this signal's context.
+            let Some(snapshot) = (unsafe { capture(context, pc) }) else {
+                return 0;
+            };
+            for handler in [TRANSLATED.get(), AMD64.get()].into_iter().flatten() {
+                // SAFETY: registered handlers uphold the signal-context contract.
+                let target = unsafe { handler(pc, fault_address, &snapshot) };
+                if target != 0 {
+                    return target;
+                }
+            }
+            0
+        }
         target => target,
     }
 }

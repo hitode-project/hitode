@@ -1177,6 +1177,112 @@ fn typed_uav_clear_preserves_subword_buffer_edges_and_image_bits() {
     }
 }
 
+/// Submit the recorded commands and end the frame they belong to.
+fn end_frame(r: &mut Raster) {
+    r.call(111, &[]);
+    let state = r.machine.ext.get_mut::<State>();
+    let recording = &mut state.execution.as_mut().unwrap().recording;
+    let none = crate::d3d11::recording::ResourceKey((0, 0), 0, 0);
+    recording.presented(none, (1, 1), 0, true);
+}
+
+// spec: GFX-REC-14
+#[test]
+fn a_repeated_structure_count_copy_reads_the_counter_shaders_moved() {
+    let mut r = Raster::new();
+    let counters = include_bytes!("../../../../../tests/fixtures/shader-core/counters.dxbc");
+    r.shader(18, 69, counters);
+    let mut buffer = |usage, bind, cpu, misc| {
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: 64,
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: misc,
+            StructureByteStride: if misc == 0 { 0 } else { 4 },
+        };
+        write_value(&mut r.machine, DESCRIPTOR, desc);
+        create_object(&mut r.machine, r.device, 3, &[DESCRIPTOR, 0])
+    };
+    let values = [(); 3].map(|()| buffer(0, Bind::UNORDERED, 0, Misc::STRUCTURED));
+    let count = buffer(0, Bind::VERTEX, 0, 0);
+    let staging = buffer(3, 0, 0x20000, 0);
+    let views = [(0, 2), (1, 2), (2, 4)].map(|(n, flags)| {
+        // An append, a consume, and a counter view of 16 elements.
+        write_value(&mut r.machine, DESCRIPTOR, [0u32, 1, 0, 16, flags]);
+        create_object(&mut r.machine, r.device, 8, &[values[n], DESCRIPTOR])
+    });
+    write_value(&mut r.machine, ARRAY, views);
+    write_value(&mut r.machine, ARRAY + 16, [0u32, 16, 0]);
+    r.call(68, &[1, 3, ARRAY, ARRAY + 16]);
+    for frame in 1..9 {
+        r.call(41, &[1, 1, 1]);
+        // The same bytes come before the count in every frame.
+        write_value(&mut r.machine, DESCRIPTOR, [7u32; 16]);
+        r.call(48, &[count, 0, 0, DESCRIPTOR, 0, 0]);
+        r.call(49, &[count, 0, views[0]]);
+        assert_eq!(r.read(count, staging, 1, 4), [frame]);
+        end_frame(&mut r);
+    }
+}
+
+// spec: GFX-REC-14
+#[test]
+fn a_repeated_readback_replaces_what_the_guest_wrote_over_it() {
+    let mut r = Raster::new();
+    let (target, view, _) = r.target(1, 28);
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 1,
+        Height: 1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: 28,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: 3,
+        CPUAccessFlags: 0x30000,
+        ..Default::default()
+    };
+    let staging = r.image(desc, 0);
+    let copy = r.texture(1, 1, 28, Bind::SHADER, 0);
+    let other = r.texture(1, 1, 28, 0, 0);
+    for red in [1., 1., 0., 0., 1.] {
+        r.clear(view, [red, 0., 0., 1.]);
+        let expected = u32::from_le_bytes([red as u8 * 255, 0, 0, 255]);
+        for _ in 0..3 {
+            assert_eq!(r.read(target, staging, 1, 4), [expected]);
+            // The guest's texel reaches the GPU, and not the next readback.
+            let mapped = map(&mut r.machine, r.context, staging, 3);
+            write_value(&mut r.machine, mapped.pData, 0x1234_5678u32);
+            r.call(15, &[staging, 0]);
+            r.call(47, &[copy, staging]);
+            assert_eq!(r.read(copy, other, 1, 4), [0x1234_5678]);
+        }
+        end_frame(&mut r);
+    }
+}
+
+// spec: GFX-REC-14
+#[test]
+fn a_depth_clear_keeps_the_stencil_a_changed_copy_brought() {
+    let mut r = Raster::new();
+    let [source, target] = [(); 2].map(|()| r.texture(1, 1, 45, 0x40, 0));
+    let staging = r.texture(1, 1, 45, 0, 0);
+    let views =
+        [source, target].map(|texture| create_object(&mut r.machine, r.device, 10, &[texture, 0]));
+    for stencil in [1, 1, 1, 2, 2, 3] {
+        r.call(53, &[views[0], 3, 0.5f32.to_bits(), stencil]);
+        r.call(47, &[target, source]);
+        // Nothing is cleared without a flag.
+        r.call(53, &[views[1], 0, 0f32.to_bits(), 9]);
+        r.call(53, &[views[1], 1, 1f32.to_bits(), 9]);
+        assert_eq!(r.read(target, staging, 1, 4), [stencil << 24 | 0xff_ffff]);
+        end_frame(&mut r);
+    }
+}
+
 // spec: GFX-REC-7
 #[test]
 fn structure_count_copy_refreshes_a_dynamic_constant_shadow() {
@@ -1713,7 +1819,8 @@ fn guest_constant_updates_keep_recorded_draws_in_order() {
             traffic.upload_bytes - before.upload_bytes,
             u64::from(UPDATES) * 16 + u64::from(width) * 48
         );
-        assert_eq!(traffic.submissions - before.submissions, 2);
+        // The draws and the staging download share the copy submission.
+        assert_eq!(traffic.submissions - before.submissions, 1);
         assert_eq!(
             traffic.readback_bytes - before.readback_bytes,
             u64::from(width) * 4
@@ -2730,4 +2837,34 @@ fn deferred_map_requires_an_initial_discard_and_replays_its_bytes() {
     );
     r.call(58, &[list, 0]);
     assert_eq!(r.read(buffer, staging, 1, 4), [0xc1234567]);
+}
+
+// spec: GFX-CTX-1
+#[test]
+fn deferred_dynamic_texture_replays_rows_from_its_own_snapshot() {
+    let mut r = Raster::new();
+    let deferred = create_object(&mut r.machine, r.device, 27, &[0]);
+    for size in [2, 64] {
+        let target = texture(&mut r.machine, r.device, 2, Bind::SHADER, 0x10000, 0, size);
+        let staging = texture(&mut r.machine, r.device, 3, 0, 0x20000, 0, size);
+        let input = map(&mut r.machine, deferred, target, 4);
+        for y in 0..size {
+            write_value(&mut r.machine, input.pData + y * input.RowPitch, y + 1);
+        }
+        assert_eq!(method(&mut r.machine, deferred, 15, &[target, 0]), 0);
+        let list = create_object(&mut r.machine, deferred, 114, &[0]);
+        for _ in 0..2 {
+            let changed = map(&mut r.machine, r.context, target, 4);
+            write_value(&mut r.machine, changed.pData, 0u32);
+            r.call(15, &[target, 0]);
+            r.call(58, &[list, 0]);
+            r.call(47, &[staging, target]);
+            let output = map(&mut r.machine, r.context, staging, 1);
+            for y in 0..size {
+                let ptr = GuestPtr::<u32>::new(output.pData + y * output.RowPitch);
+                assert_eq!(ptr.read(&r.machine.cpu).unwrap(), y + 1);
+            }
+            r.call(15, &[staging, 0]);
+        }
+    }
 }

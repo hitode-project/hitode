@@ -1,7 +1,7 @@
 //! Marshal generated x86 signatures onto the factory, adapter and output ops.
 use super::Error;
 use super::abi::*;
-use super::caps::{ADAPTERS, Adapter};
+use super::caps::Adapter;
 use super::desc::{self, ModeRequest};
 use super::object::{Notification, PrivateData};
 use super::ops::{self, FactoryOrigin};
@@ -10,7 +10,7 @@ use adv_abi::{
     Api, Env, GuestPtr, ImplementationLevel, Outcome, Registry, com::Iid, signature, win32,
 };
 use adv_cpu::backend::{Backend, Prot};
-use adv_machine::Machine;
+use adv_machine::{Machine, ServiceEnv, ServiceOutcome};
 use bytemuck::Pod;
 
 const DLL: &str = "dxgi.dll";
@@ -25,6 +25,7 @@ macro_rules! vtable {
 mod exports;
 pub(super) mod output;
 mod swap_chain;
+pub(super) mod win64;
 
 const FACTORY: &[Slot] = vtable!("IDXGIFactory7",
     QueryInterface => query Implement,
@@ -209,28 +210,63 @@ pub fn install<B: Backend>(machine: &mut Machine<B>, provider: Provider) -> Resu
     Ok(())
 }
 
+/// Install DXGI host state for a pure 64-bit process without 32-bit vtables.
+pub fn install64(
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+    provider: Provider,
+) -> Result<(), String> {
+    let com = adv_abi::com::Com::new(&mut services.objects).ok_or("DXGI COM namespace")?;
+    ext.insert(State {
+        com,
+        factory_vtable: 0,
+        adapter_vtable: 0,
+        output_vtable: 0,
+        swap_chain_vtable: 0,
+        duplication_vtable: 0,
+        provider,
+        presentation: 0,
+        output: Default::default(),
+        chains: Default::default(),
+    });
+    Ok(())
+}
+
 /// Construct the parent factory for a device-created adapter.
-pub fn create_device_factory(env: &mut Env<'_>, iid: Iid) -> Result<u32, u32> {
+pub fn create_device_factory(env: &mut ServiceEnv<'_>, iid: Iid) -> Result<u32, u32> {
     ops::create_factory(env, FactoryOrigin::Device, iid).map_err(Error::hresult)
 }
 
-pub fn query_adapter(env: &mut Env<'_>, adapter: u32, iid: Iid) -> Result<u32, Error> {
+pub fn query_adapter(env: &mut ServiceEnv<'_>, adapter: u32, iid: Iid) -> Result<u32, Error> {
     ops::query(env, adapter, iid)
 }
 
-pub fn adapter_kind(env: &Env<'_>, adapter: u32) -> Result<Adapter, Error> {
+pub fn adapter_kind(env: &ServiceEnv<'_>, adapter: u32) -> Result<Adapter, Error> {
     ops::adapter(env, adapter)
 }
 
-pub fn create_device_adapter(env: &mut Env<'_>, adapter: Adapter) -> Result<u32, Error> {
+pub fn create_device_adapter(env: &mut ServiceEnv<'_>, adapter: Adapter) -> Result<u32, Error> {
     let factory = ops::create_factory(env, FactoryOrigin::Device, IID_IDXGIFACTORY1)?;
     let result = ops::enum_adapter(env, factory, adapter);
     ops::release(env, factory);
     result
 }
 
+/// Give back a [`create_device_adapter`] that guest code never reached.
+pub(crate) fn release_device_adapter(env: &mut ServiceEnv<'_>, adapter: u32) {
+    ops::release(env, adapter);
+}
+
 fn call(f: impl FnOnce() -> Result<(), Error>) -> Outcome {
     Outcome::Return(f().map_or_else(Error::hresult, |()| 0))
+}
+
+fn call_service(f: impl FnOnce() -> Result<(), Error>) -> ServiceOutcome {
+    ServiceOutcome::Return(f().map_or_else(Error::hresult, |()| 0))
+}
+
+fn service_call(f: impl FnOnce() -> Result<(), Error>) -> ServiceOutcome {
+    call_service(f)
 }
 
 fn read<T: Pod>(env: &Env<'_>, address: u32) -> Result<T, Error> {
@@ -245,14 +281,36 @@ fn write<T: Pod>(env: &mut Env<'_>, address: u32, value: T) -> Result<(), Error>
         .map_err(|_| Error::InvalidCall)
 }
 
+fn read_service<T: Pod>(env: &ServiceEnv<'_>, address: u32) -> Result<T, Error> {
+    if address == 0 {
+        return Err(Error::InvalidCall);
+    }
+    let mut value = T::zeroed();
+    env.vm
+        .mem()
+        .read(u64::from(address), bytemuck::bytes_of_mut(&mut value))
+        .map_err(|_| Error::InvalidCall)?;
+    Ok(value)
+}
+
+fn write_service<T: Pod>(env: &mut ServiceEnv<'_>, address: u32, value: T) -> Result<(), Error> {
+    if address == 0 {
+        return Err(Error::InvalidCall);
+    }
+    env.vm
+        .mem_mut()
+        .write(u64::from(address), bytemuck::bytes_of(&value))
+        .map_err(|_| Error::InvalidCall)
+}
+
 fn interface_out(
     env: &mut Env<'_>,
     output: u32,
-    f: impl FnOnce(&mut Env<'_>) -> Result<u32, Error>,
+    f: impl FnOnce(&mut ServiceEnv<'_>) -> Result<u32, Error>,
 ) -> Outcome {
     call(|| {
         write(env, output, 0u32)?;
-        let pointer = f(env)?;
+        let pointer = env.with_service_env(f)?;
         write(env, output, pointer)
     })
 }
@@ -290,11 +348,13 @@ fn parent(env: &mut Env<'_>) -> Outcome {
 }
 
 fn add_ref(env: &mut Env<'_>) -> Outcome {
-    Outcome::Return(ops::add_ref(env, env.arg(0)))
+    let this = env.arg(0);
+    Outcome::Return(env.with_service_env(|senv| ops::add_ref(senv, this)))
 }
 
 fn release(env: &mut Env<'_>) -> Outcome {
-    ops::release(env, env.arg(0))
+    let this = env.arg(0);
+    crate::run_service_with(env, |senv| ops::release(senv, this))
 }
 
 fn set_private(env: &mut Env<'_>) -> Outcome {
@@ -313,7 +373,9 @@ fn set_private(env: &mut Env<'_>) -> Outcome {
         Ok((iid, Some(PrivateData::Bytes(bytes))))
     };
     match parsed() {
-        Ok((iid, data)) => ops::store_private(env, this, iid, data),
+        Ok((iid, data)) => {
+            crate::run_service_with(env, |senv| ops::store_private(senv, this, iid, data))
+        }
         Err(error) => Outcome::Return(Error::hresult(error)),
     }
 }
@@ -321,7 +383,9 @@ fn set_private(env: &mut Env<'_>) -> Outcome {
 fn set_interface(env: &mut Env<'_>) -> Outcome {
     let (this, name, pointer) = (env.arg(0), env.arg(1), env.arg(2));
     match read(env, name) {
-        Ok(iid) => ops::store_interface(env, this, iid, pointer),
+        Ok(iid) => {
+            crate::run_service_with(env, |senv| ops::store_interface(senv, this, iid, pointer))
+        }
         Err(error) => Outcome::Return(error.hresult()),
     }
 }
@@ -329,11 +393,12 @@ fn set_interface(env: &mut Env<'_>) -> Outcome {
 fn get_private(env: &mut Env<'_>) -> Outcome {
     let (this, iid, size, output) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
     let mut copy = || {
-        let value = ops::private(env, this, read(env, iid)?)?;
+        let iid = read(env, iid)?;
+        let value = env.with_service_env(|senv| ops::private(senv, this, iid))?;
         let capacity: u32 = read(env, size)?;
         let length = match &value {
             PrivateData::Bytes(bytes) => bytes.len() as u32,
-            PrivateData::Interface(_) => 4,
+            PrivateData::Interface(_) | PrivateData::Interface64(_) => 4,
         };
         write(env, size, length)?;
         if output == 0 {
@@ -354,10 +419,13 @@ fn get_private(env: &mut Env<'_>) -> Outcome {
                 write(env, output, pointer)?;
                 Ok(Some(pointer))
             }
+            PrivateData::Interface64(_) => Err(Error::InvalidCall),
         }
     };
     match copy() {
-        Ok(Some(pointer)) => ops::retain_private(env, pointer),
+        Ok(Some(pointer)) => {
+            crate::run_service_with(env, |senv| ops::retain_private(senv, pointer))
+        }
         Ok(None) => Outcome::Return(0),
         Err(error) => Outcome::Return(error.hresult()),
     }
@@ -366,11 +434,7 @@ fn get_private(env: &mut Env<'_>) -> Outcome {
 fn enum_adapters(env: &mut Env<'_>) -> Outcome {
     let (this, index, output) = (env.arg(0), env.arg(1), env.arg(2));
     interface_out(env, output, |env| {
-        let adapter = ADAPTERS
-            .get(index as usize)
-            .copied()
-            .ok_or(Error::NotFound)?;
-        ops::enum_adapter(env, this, adapter)
+        ops::enum_adapter(env, this, ops::adapter_at(index)?)
     })
 }
 
@@ -381,14 +445,9 @@ fn enum_adapter_iid(
     output: u32,
 ) -> Outcome {
     let this = env.arg(0);
+    let iid = read(env, iid);
     interface_out(env, output, |env| {
-        let iid: Iid = read(env, iid)?;
-        if !ops::ADAPTER_INTERFACES.contains(&iid)
-            && !matches!(iid, IID_IDXGIOBJECT | adv_abi::com::IUNKNOWN)
-        {
-            return Err(Error::NoInterface);
-        }
-        ops::enum_adapter(env, this, adapter?)
+        ops::enum_adapter_as(env, this, adapter, iid?)
     })
 }
 
@@ -398,17 +457,12 @@ fn enum_warp(env: &mut Env<'_>) -> Outcome {
 
 fn enum_adapter_by_luid(env: &mut Env<'_>) -> Outcome {
     let luid = u64::from(env.arg(1)) | (u64::from(env.arg(2)) << 32);
-    enum_adapter_iid(env, ops::adapter_by_luid(env, luid), env.arg(3), env.arg(4))
+    let adapter = env.with_service_env(|senv| ops::adapter_by_luid(senv, luid));
+    enum_adapter_iid(env, adapter, env.arg(3), env.arg(4))
 }
 
 fn enum_adapter_by_preference(env: &mut Env<'_>) -> Outcome {
-    let adapter = match env.arg(2) {
-        0..=2 => ADAPTERS
-            .get(env.arg(1) as usize)
-            .copied()
-            .ok_or(Error::NotFound),
-        _ => Err(Error::InvalidArgument),
-    };
+    let adapter = ops::adapter_by_preference(env.arg(1), env.arg(2));
     enum_adapter_iid(env, adapter, env.arg(3), env.arg(4))
 }
 
@@ -424,7 +478,7 @@ fn software_adapter(env: &mut Env<'_>) -> Outcome {
         Err(if module == 0 {
             Error::InvalidCall
         } else {
-            adv_abi::warn_unavailable(
+            adv_abi::warn_unavailable_service(
                 env,
                 "IDXGIFactory::CreateSoftwareAdapter",
                 "guest software rasterizer DLLs are outside the adapter set",
@@ -436,11 +490,15 @@ fn software_adapter(env: &mut Env<'_>) -> Outcome {
 
 fn associate_window(env: &mut Env<'_>) -> Outcome {
     let (this, window, flags) = (env.arg(0), env.arg(1), env.arg(2));
-    call(|| ops::associate_window(env, this, window, flags))
+    call(|| env.with_service_env(|senv| ops::associate_window(senv, this, window, flags)))
 }
 
 fn window(env: &mut Env<'_>) -> Outcome {
-    call(|| write(env, env.arg(1), ops::window(env, env.arg(0))?))
+    let (this, out) = (env.arg(0), env.arg(1));
+    call(|| {
+        let w = env.with_service_env(|senv| ops::window(senv, this))?;
+        write(env, out, w)
+    })
 }
 
 fn yes(_: &mut Env<'_>) -> Outcome {
@@ -462,7 +520,9 @@ fn factory_feature(env: &mut Env<'_>) -> Outcome {
 
 fn check_interface(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        let version = ops::interface_support(env, env.arg(0), read(env, env.arg(1))?)?;
+        let this = env.arg(0);
+        let iid = read(env, env.arg(1))?;
+        let version = env.with_service_env(|senv| ops::interface_support(senv, this, iid))?;
         let output = env.arg(2);
         if output != 0 {
             write(env, output, version)?;
@@ -473,7 +533,8 @@ fn check_interface(env: &mut Env<'_>) -> Outcome {
 
 fn adapter_desc_prefix<T: Pod>(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        let desc = ops::adapter_desc(env, env.arg(0))?;
+        let this = env.arg(0);
+        let desc = env.with_service_env(|senv| ops::adapter_desc(senv, this))?;
         let prefix = &bytemuck::bytes_of(&desc)[..size_of::<T>()];
         write(env, env.arg(1), bytemuck::pod_read_unaligned::<T>(prefix))
     })
@@ -494,40 +555,37 @@ fn adapter_desc3(env: &mut Env<'_>) -> Outcome {
 
 fn video_memory(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        let info = ops::video_memory(env, env.arg(0), env.arg(1), env.arg(2))?;
+        let (this, node, seg) = (env.arg(0), env.arg(1), env.arg(2));
+        let info = env.with_service_env(|senv| ops::video_memory(senv, this, node, seg))?;
         write(env, env.arg(3), info)
     })
 }
 
 fn reserve_memory(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        ops::reserve_memory(
-            env,
-            env.arg(0),
-            env.arg(1),
-            env.arg(2),
-            u64::from(env.arg(3)) | (u64::from(env.arg(4)) << 32),
-        )
+        let (this, node, seg) = (env.arg(0), env.arg(1), env.arg(2));
+        let amount = u64::from(env.arg(3)) | (u64::from(env.arg(4)) << 32);
+        env.with_service_env(|senv| ops::reserve_memory(senv, this, node, seg, amount))
     })
 }
 
 fn output_desc(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        write(
-            env,
-            env.arg(1),
-            ops::output_display(env, env.arg(0))?.description(),
-        )
+        let this = env.arg(0);
+        let desc = env
+            .with_service_env(|senv| ops::output_display(senv, this))?
+            .description();
+        write(env, env.arg(1), desc)
     })
 }
 
 fn output_desc1(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        write(
-            env,
-            env.arg(1),
-            ops::output_display(env, env.arg(0))?.description1(),
-        )
+        let this = env.arg(0);
+        let desc = env
+            .with_service_env(|senv| ops::output_display(senv, this))?
+            .description1();
+        write(env, env.arg(1), desc)
     })
 }
 
@@ -540,9 +598,9 @@ fn mode_list1(env: &mut Env<'_>) -> Outcome {
 
 fn list(env: &mut Env<'_>, v1: bool) -> Outcome {
     call(|| {
-        let (count, output) = (env.arg(3), env.arg(4));
+        let (this, count, output) = (env.arg(0), env.arg(3), env.arg(4));
         let request = ModeRequest::new(env.arg(1) as i32, env.arg(2), v1)?;
-        let modes = ops::mode_list(env, env.arg(0), request)?;
+        let modes = env.with_service_env(|senv| ops::mode_list(senv, this, request))?;
         let needed = modes.len() as u32;
         let capacity = if output == 0 { 0u32 } else { read(env, count)? };
         write(env, count, needed)?;
@@ -572,6 +630,7 @@ fn write_modes<T: Pod>(env: &mut Env<'_>, output: u32, modes: &[T]) -> Result<()
 
 fn closest_mode(env: &mut Env<'_>) -> Outcome {
     call(|| {
+        let this = env.arg(0);
         let input: DXGI_MODE_DESC = read(env, env.arg(1))?;
         let mode = DXGI_MODE_DESC1 {
             Width: input.Width,
@@ -582,20 +641,24 @@ fn closest_mode(env: &mut Env<'_>) -> Outcome {
             Scaling: input.Scaling,
             Stereo: 0,
         };
-        let matched = ops::closest(env, env.arg(0), desc::closest_request(mode)?)?;
+        let req = desc::closest_request(mode)?;
+        let matched = env.with_service_env(|senv| ops::closest(senv, this, req))?;
         write(env, env.arg(2), desc::base_mode(matched))
     })
 }
 
 fn closest_mode1(env: &mut Env<'_>) -> Outcome {
     call(|| {
+        let this = env.arg(0);
         let request = desc::closest_request(read(env, env.arg(1))?)?;
-        write(env, env.arg(2), ops::closest(env, env.arg(0), request)?)
+        let matched = env.with_service_env(|senv| ops::closest(senv, this, request))?;
+        write(env, env.arg(2), matched)
     })
 }
 
 fn wait_vblank(env: &mut Env<'_>) -> Outcome {
-    ops::wait_vblank(env, env.arg(0))
+    let this = env.arg(0);
+    crate::run_service_with(env, |senv| ops::wait_vblank(senv, this))
 }
 
 fn frame_statistics(env: &mut Env<'_>) -> Outcome {
@@ -632,8 +695,10 @@ macro_rules! notifications {
             register_notification(env, Notification::$kind, $window, $cookie)
         }
         fn $unregister(env: &mut Env<'_>) -> Outcome {
-            let result =
-                ops::unregister_notification(env, env.arg(0), Notification::$kind, env.arg(1));
+            let (this, cookie) = (env.arg(0), env.arg(1));
+            let result = env.with_service_env(|senv| {
+                ops::unregister_notification(senv, this, Notification::$kind, cookie)
+            });
             if $void {
                 Outcome::Return(0)
             } else {
@@ -698,9 +763,11 @@ fn register_notification(
     cookie: u32,
 ) -> Outcome {
     call(|| {
-        let output = env.arg(cookie);
+        let (this, handle, output) = (env.arg(0), env.arg(1), env.arg(cookie));
         validate_output(env, output, 4)?;
-        let cookie = ops::register_notification(env, env.arg(0), kind, env.arg(1), window)?;
+        let cookie = env.with_service_env(|senv| {
+            ops::register_notification(senv, this, kind, handle, window)
+        })?;
         write(env, output, cookie)
     })
 }
@@ -725,7 +792,7 @@ macro_rules! device_glue {
             {
                 return outcome;
             }
-            ops::device(env, invocation)
+            crate::run_service_with(env, |senv| ops::device(senv, invocation))
         }
     };
 }
@@ -799,20 +866,26 @@ fn shared_resource_luid(env: &mut Env<'_>) -> Outcome {
     if handle == 0 {
         return Outcome::Return(Error::InvalidCall.hresult());
     }
-    let Some(services) = env.ext.try_get::<super::swap::Services>() else {
-        return ops::device(
-            env,
-            DeviceCall {
-                operation: DeviceOperation::GetSharedResourceAdapterLuid,
-                this,
-                arguments: [handle, out, 0, 0, 0, 0],
-            },
-        );
-    };
+    if env.ext.try_get::<super::swap::Services>().is_none() {
+        return crate::run_service_with(env, |senv| {
+            ops::device(
+                senv,
+                DeviceCall {
+                    operation: DeviceOperation::GetSharedResourceAdapterLuid,
+                    this,
+                    arguments: [handle, out, 0, 0, 0, 0],
+                },
+            )
+        });
+    }
     call(|| {
-        let adapter = services.buffers.shared_adapter(env, handle)?;
-        let info = &env.ext.get::<State>().provider.adapter;
-        write(env, out, adapter.description(info).AdapterLuid)
+        let luid = env.with_service_env(|senv| {
+            let buffers = senv.ext.get::<super::swap::Services>().buffers;
+            let adapter = buffers.shared_adapter(senv, handle)?;
+            let info = &senv.ext.get::<State>().provider.adapter;
+            Ok::<_, Error>(adapter.description(info).AdapterLuid)
+        })?;
+        write(env, out, luid)
     })
 }
 device_glue!(take_ownership, TakeOwnership, 2);
@@ -867,10 +940,13 @@ pub(crate) fn set_adapter(ext: &mut adv_machine::Ext, adapter: super::caps::Adap
 
 /// Install the window and device services for swap-chain callers.
 pub fn install_swap_chains<B: Backend>(machine: &mut Machine<B>, services: super::swap::Services) {
-    machine.ext.insert(services);
-    machine
-        .ext
-        .get_mut::<State>()
+    install_swap_chains_ext(&mut machine.ext, services);
+}
+
+/// Install the window and device services for swap-chain callers into [`adv_machine::Ext`].
+pub fn install_swap_chains_ext(ext: &mut adv_machine::Ext, services: super::swap::Services) {
+    ext.insert(services);
+    ext.get_mut::<State>()
         .provider
         .devices
         .get_or_insert(&output::OutputDevices);
@@ -881,14 +957,20 @@ pub fn has_swap_chain(ext: &adv_machine::Ext, window: u32) -> bool {
         .is_some_and(|state| state.chains.contains_key(&window))
 }
 
-pub use swap_chain::alt_enter;
+pub fn alt_enter(env: &mut Env<'_>, window: u32) -> bool {
+    env.with_service_env(|senv| ops::swap_chain::alt_enter(senv, window))
+}
 
-pub fn device_output(env: &mut Env<'_>, adapter: u32) -> Result<u32, Error> {
+pub fn alt_enter_service(env: &mut ServiceEnv<'_>, window: u32) -> bool {
+    ops::swap_chain::alt_enter(env, window)
+}
+
+pub fn device_output(env: &mut ServiceEnv<'_>, adapter: u32) -> Result<u32, Error> {
     ops::enum_output(env, adapter, 0)
 }
 
 pub fn create_device_swap_chain(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     adapter: u32,
     device: u32,
     desc: u32,

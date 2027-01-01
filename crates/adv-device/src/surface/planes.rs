@@ -2,17 +2,30 @@
 //! host shows each as a layer of its own (`frame::WindowLayer`). Without a
 //! host compositor, a publication copies each damaged base row and then the
 //! plane rows over it, bottom first, leaving the base untouched in guest memory.
-use super::Rect;
+use super::{GuestAddr, Rect, address_from_u32};
 #[cfg(not(feature = "gpu"))]
 use super::{PixelFormat, Surface, SurfaceMemory, convert::decode_pixel, encode_pixel};
 
 /// Where a window plane's pixels live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaneSource {
-    /// Guest memory `Bgra32` rows at `pixels` with row stride `pitch`.
+    /// Guest memory `Bgra32` rows at a 32-bit `pixels` address with row stride `pitch`.
     Guest { pixels: u32, pitch: u32 },
+    /// Guest memory `Bgra32` rows at an architecture-width `pixels` address with row stride `pitch`.
+    GuestWide { pixels: GuestAddr, pitch: u32 },
     /// A native GPU surface in `SurfaceStore`, with a generation bumped on each present.
     Native { surface: u32, generation: u64 },
+}
+
+impl PlaneSource {
+    /// Return the guest pixel address and row stride for a guest-backed plane.
+    pub fn guest_pixels(self) -> Option<(GuestAddr, u32)> {
+        match self {
+            Self::Guest { pixels, pitch } => Some((address_from_u32(pixels), pitch)),
+            Self::GuestWide { pixels, pitch } => Some((pixels, pitch)),
+            Self::Native { .. } => None,
+        }
+    }
 }
 
 /// A window's pixels at a signed position in base pixels.
@@ -30,6 +43,38 @@ pub struct Plane {
 }
 
 impl Plane {
+    /// Validate that a plane's dimensions are within supported surface bounds and
+    /// that a guest-backed plane's full pixel extent fits its address space
+    /// without wrapping (`2^32` for `Guest`, `u64` for `GuestWide`).
+    pub fn validate_guest_extent(&self) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Ok(());
+        }
+        super::size(self.width, self.height)?;
+        let row_bytes = u64::from(self.width)
+            .checked_mul(4)
+            .ok_or("plane row overflow")?;
+        let pitch = match self.source {
+            PlaneSource::Guest { pitch, .. } | PlaneSource::GuestWide { pitch, .. } => pitch,
+            PlaneSource::Native { .. } => return Ok(()),
+        };
+        let extent = u64::from(self.height - 1)
+            .checked_mul(u64::from(pitch))
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .ok_or("plane address overflow")?;
+        match self.source {
+            PlaneSource::Guest { pixels, .. } => {
+                super::range32(address_from_u32(pixels), extent)?;
+                Ok(())
+            }
+            PlaneSource::GuestWide { pixels, .. } => {
+                pixels.checked_add(extent).ok_or("plane address overflow")?;
+                Ok(())
+            }
+            PlaneSource::Native { .. } => Ok(()),
+        }
+    }
+
     /// The part of the plane inside a base of `extent`.
     pub fn visible(&self, extent: (u32, u32)) -> Rect {
         let clip = |at: i32, len: u32, bound: u32| {
@@ -48,6 +93,7 @@ impl Plane {
 /// output row, then the planes over it, bottom first. Returns bytes copied.
 pub(crate) fn compose_row(
     s: &Surface,
+    s_pixels: GuestAddr,
     planes: &[Plane],
     m: &dyn SurfaceMemory,
     y: u32,
@@ -56,7 +102,10 @@ pub(crate) fn compose_row(
 ) -> Result<u64, String> {
     let start = s.format.byte_offset(r.x) as usize;
     let len = s.span(r.x, r.w) as usize;
-    row[start..start + len].copy_from_slice(&m.read(s.row(0, y) + start as u32, len)?);
+    row[start..start + len].copy_from_slice(&m.read_wide(
+        s.row_at(s_pixels, 0, y) + GuestAddr::from(start as u32),
+        len,
+    )?);
     let mut copied = len as u64;
     // Packed formats would need sub-byte edges; no window base uses them.
     if matches!(s.format, PixelFormat::Indexed4 | PixelFormat::Indexed1) {
@@ -72,13 +121,24 @@ pub(crate) fn compose_row(
         if left >= right {
             continue;
         }
-        let PlaneSource::Guest { pixels, pitch } = plane.source else {
+        let Some((pixels, pitch)) = plane.source.guest_pixels() else {
             continue;
         };
+        let row_offset = GuestAddr::from((i64::from(y) - i64::from(plane.y)) as u32)
+            .checked_mul(GuestAddr::from(pitch))
+            .ok_or("plane address overflow")?;
+        let col_offset = GuestAddr::from((i64::from(left) - i64::from(plane.x)) as u32)
+            .checked_mul(4)
+            .ok_or("plane address overflow")?;
+        let span_bytes = GuestAddr::from(right - left)
+            .checked_mul(4)
+            .ok_or("plane address overflow")?;
         let at = pixels
-            + (i64::from(y) - i64::from(plane.y)) as u32 * pitch
-            + (i64::from(left) - i64::from(plane.x)) as u32 * 4;
-        let source = m.read(at, (right - left) as usize * 4)?;
+            .checked_add(row_offset)
+            .and_then(|addr| addr.checked_add(col_offset))
+            .ok_or("plane address overflow")?;
+        at.checked_add(span_bytes).ok_or("plane address overflow")?;
+        let source = m.read_wide(at, span_bytes as usize)?;
         let out = &mut row[left as usize * bytes..right as usize * bytes];
         if s.format == PixelFormat::Bgra32 {
             if plane.layered {

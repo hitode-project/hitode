@@ -3,6 +3,20 @@ import { device } from "./device.svelte";
 import { t } from "./i18n.svelte";
 import { prefs } from "./prefs.svelte";
 
+/** Observed iOS code-pool status, authoritative allocator snapshot fields, and failure kind (IOS-JIT-1, IOS-JIT-2). */
+export interface CodePoolDiagnostics {
+  status: "pending" | "ready" | "failed";
+  preparedMib: number | null;
+  adaptiveCapMib: number | null;
+  vaCapMib: number | null;
+  txmCapMib: number | null;
+  availableMemoryMib: number | null;
+  jumboVa: boolean | null;
+  txmMode: boolean | null;
+  requestedMib: number | null;
+  failureKind: string | null;
+}
+
 /** iOS: whether games run translated to native code (IOS-JIT-1, IOS-JIT-2). */
 export interface JitStatus {
   ready: boolean;
@@ -18,6 +32,7 @@ export interface JitStatus {
   stage: string | null;
   /** Whether the developer disk image is downloaded; null until checked. */
   ddi: boolean | null;
+  codePool?: CodePoolDiagnostics;
 }
 
 const errors: Record<string, string> = {

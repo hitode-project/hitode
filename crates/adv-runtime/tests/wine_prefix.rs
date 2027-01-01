@@ -69,7 +69,7 @@ fn a_session_sees_the_template_user_and_the_virtual_machine() {
         r"USERPROFILE=C:\users\Player",
         r"APPDATA=C:\users\Player\AppData\Roaming",
         "COMPUTERNAME=HITODE",
-        r"ProgramFiles=C:\Program Files",
+        r"ProgramFiles=C:\Program Files (x86)",
         r"ALLUSERSPROFILE=C:\ProgramData",
         r"SystemRoot=C:\windows",
         "user=Player",

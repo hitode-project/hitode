@@ -1,7 +1,7 @@
 //! winedmo's demuxer table and guest byte-stream callbacks.
 use super::*;
 
-pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
+pub(super) fn call(env: &mut Env<'_>, code: u32, args: u64) -> Outcome {
     if code == 64 {
         return Outcome::Return(0);
     }
@@ -27,14 +27,16 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
             )
         })());
     }
-    let handle = match read(env, if code == 66 { args + 8 } else { args }) {
+    let ptr = guest::pick(env.ext, 4, 8);
+    let record = if code == 66 { args + 2 * ptr } else { args };
+    let handle = match read(env, record) {
         Ok(h) => h,
         Err(e) => return Outcome::Fail(e),
     };
     let handle = if code == 66 && handle == 0 {
         let result: Result<u32, String> = (|| {
             let mut source = Source::new(env, true);
-            source.context = read(env, args + 4)?;
+            source.context = read_pointer(env, args + ptr)?;
             let wake = env
                 .ext
                 .get::<State>()
@@ -46,7 +48,7 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
             );
             source.connected = true;
             let handle = id(env);
-            put_wide(env, args + 8, u64::from(handle))?;
+            put_wide(env, record, u64::from(handle))?;
             env.ext.get_mut::<State>().sources.insert(handle, source);
             Ok(handle)
         })();
@@ -68,8 +70,8 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
         for track in &source.tracks {
             env.ext.get_mut::<State>().streams.remove(&track.handle);
         }
-        env.sys.objects.close(source.read_event);
-        env.sys.objects.close(source.work_event);
+        env.services.objects.close(source.read_event);
+        env.services.objects.close(source.work_event);
     } else {
         env.ext.get_mut::<State>().sources.insert(handle, source);
     }
@@ -78,62 +80,72 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
         Err(e) => Outcome::Fail(format!("{}: {e}", DMO_NAMES[(code - 64) as usize])),
     }
 }
-fn input(env: &mut Env<'_>, handle: u32, code: u32, args: u32) -> Option<Outcome> {
+fn input(env: &mut Env<'_>, handle: u32, code: u32, args: u64) -> Option<Outcome> {
     let source = env.ext.get::<State>().sources.get(&handle)?;
     let (offset, size) = source.read?;
     let context = source.context;
     let result = (|| {
-        let stream = read(env, context)?;
-        let seek = read(env, stream)?;
-        let read_fn = read(env, stream + 4)?;
-        let slot = crate::slot(env)?;
-        put_wide(env, slot, offset)?;
-        write(env, slot + 8, size)?;
+        let stream = wide(env, context)?;
+        let seek = read_pointer(env, stream)?;
+        let read_fn = read_pointer(env, stream + guest::pick(env.ext, 4, 8))?;
+        let slot = guest::slot(env)?;
+        put_wide(env, u64::from(slot), offset)?;
+        write(env, u64::from(slot) + 8, size)?;
         Ok((stream, seek, read_fn, slot))
     })();
     Some(match result {
         Err(error) => Outcome::Fail(error),
         Ok((stream, seek, read_fn, slot)) => {
-            Outcome::call_aligned(env, seek, [stream, slot], move |env, returned| {
-                if returned.value() != 0 {
-                    crate::free_slot(env, slot);
-                    return Outcome::Return(returned.value());
-                }
-                Outcome::call_aligned(
-                    env,
-                    read_fn,
-                    [stream, context + 32, slot + 8],
-                    move |env, returned| {
-                        let result = (|| {
-                            if returned.value() != 0 {
-                                return Err("media stream read failed".into());
+            let abi = guest::pick(env.ext, CallAbi::Unix, CallAbi::Windows);
+            Outcome::call(
+                seek,
+                abi,
+                [stream, u64::from(slot)],
+                move |env, returned| {
+                    if returned.value() != 0 {
+                        guest::free_slot(env, slot);
+                        return Outcome::Return(returned.value());
+                    }
+                    Outcome::call(
+                        read_fn,
+                        abi,
+                        [stream, context + 32, u64::from(slot) + 8],
+                        move |env, returned| {
+                            let result = (|| {
+                                if returned.value() != 0 {
+                                    return Err("media stream read failed".into());
+                                }
+                                let data = bytes(
+                                    env,
+                                    context + 32,
+                                    read(env, u64::from(slot) + 8)? as usize,
+                                )?;
+                                let source =
+                                    env.ext.get_mut::<State>().sources.get_mut(&handle).unwrap();
+                                source.read = None;
+                                source
+                                    .worker
+                                    .as_ref()
+                                    .unwrap()
+                                    .push(data)
+                                    .map_err(|e| e.to_string())
+                            })();
+                            guest::free_slot(env, slot);
+                            match result {
+                                Ok(()) => dispatch(env, code, args),
+                                Err(e) => Outcome::Fail(e),
                             }
-                            let data = bytes(env, context + 32, read(env, slot + 8)? as usize)?;
-                            let source =
-                                env.ext.get_mut::<State>().sources.get_mut(&handle).unwrap();
-                            source.read = None;
-                            source
-                                .worker
-                                .as_ref()
-                                .unwrap()
-                                .push(data)
-                                .map_err(|e| e.to_string())
-                        })();
-                        crate::free_slot(env, slot);
-                        match result {
-                            Ok(()) => dispatch(env, code, args),
-                            Err(e) => Outcome::Fail(e),
-                        }
-                    },
-                )
-            })
+                        },
+                    )
+                },
+            )
         }
     })
 }
 fn execute(
     env: &mut Env<'_>,
     code: u32,
-    args: u32,
+    args: u64,
     handle: u32,
     source: &mut Source,
 ) -> Result<Outcome, String> {
@@ -149,12 +161,13 @@ fn execute(
             parser::tracks(env, handle, source);
             let mut mime = info.mime.as_bytes().to_vec();
             mime.push(0);
-            env.cpu.write(args + 16, &mime).map_err(|e| e.to_string())?;
-            write(env, args + 272, info.tracks.len() as u32)?;
-            put_wide(env, args + 280, info.duration)?;
+            let mime_at = args + guest::pick(env.ext, 16, 24);
+            guest::write(env, mime_at, &mime)?;
+            write(env, mime_at + 256, info.tracks.len() as u32)?;
+            put_wide(env, mime_at + 264, info.duration)?;
         }
         67 => {
-            write(env, args + 8, source.context)?;
+            guest::write_pointer(env, args + 8, source.context)?;
             source.worker = None;
         }
         68 => {
@@ -188,9 +201,8 @@ fn execute(
                     sample
                         .copy(Output::Compressed, &mut data)
                         .map_err(|e| e.to_string())?;
-                    env.cpu
-                        .write(read(env, args + 56)?, &data)
-                        .map_err(|e| e.to_string())?;
+                    let dest = wide(env, args + 56)?;
+                    guest::write(env, dest, &data)?;
                     write(env, args + 8, index as u32)?;
                     write(env, args + 16, u32::from(sample.key))?;
                     put_wide(env, args + 24, sample.pts as u64)?;
@@ -233,7 +245,7 @@ fn execute(
                 let limit = if code == 70 { 31 } else { 255 };
                 let mut tag = tag.as_bytes()[..tag.len().min(limit)].to_vec();
                 tag.push(0);
-                env.cpu.write(args + 12, &tag).map_err(|e| e.to_string())?;
+                guest::write(env, args + 12, &tag)?;
             } else {
                 status = NOT_FOUND;
             }
@@ -243,15 +255,12 @@ fn execute(
             let (major, data) = format::media(&source.info.as_ref().unwrap().tracks[index].codec);
             let capacity = read(env, args + 32)? as usize;
             write(env, args + 32, data.len() as u32)?;
-            env.cpu
-                .write(args + 16, &major)
-                .map_err(|e| e.to_string())?;
+            guest::write(env, args + 16, &major)?;
             if capacity < data.len() {
                 status = BUFFER_SMALL;
             } else {
-                env.cpu
-                    .write(read(env, args + 40)?, &data)
-                    .map_err(|e| e.to_string())?;
+                let dest = read_pointer(env, args + 40)?;
+                guest::write(env, dest, &data)?;
             }
         }
         _ => unreachable!(),

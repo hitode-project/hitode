@@ -380,6 +380,11 @@ impl Ui {
         self.execution_wake.signal_frontend();
         Ok(())
     }
+    /// Hand the session an event as the window's pump does.
+    #[cfg(test)]
+    pub(crate) fn send(&mut self, event: window::Event) {
+        self.deliver(Delivery::Input(event)).unwrap();
+    }
     /// Telemetry never wakes execution and can occupy at most 128 queue slots.
     /// Saturation is counted; key releases and close/focus events keep the reserve.
     fn metric(&mut self, event: Delivery) {

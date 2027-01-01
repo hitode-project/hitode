@@ -11,7 +11,7 @@ use std::sync::Arc;
 struct Memory {
     bytes: Vec<u8>,
     owned_reads: bool,
-    denied: Option<(u32, usize)>,
+    denied: Option<(u64, usize)>,
 }
 
 impl Memory {
@@ -185,7 +185,7 @@ fn returning_from_software_to_native_publishes_whole_damage_once() {
     let plane = adv_device::surface::Plane {
         id: 9,
         source: adv_device::surface::PlaneSource::Guest {
-            pixels: store[software].pixels,
+            pixels: store[software].pixels as u32,
             pitch: store[software].pitch,
         },
         x: 0,
@@ -286,7 +286,7 @@ fn video_updates_clip_and_restore_an_immutable_base_without_game_present() {
         .create(5, 4, false, PixelFormat::Bgra32, &mut memory)
         .unwrap();
     let pixels = [11, 12, 13, 255].repeat(20);
-    memory.write(store[base].pixels, &pixels).unwrap();
+    memory.write_wide(store[base].pixels, &pixels).unwrap();
     let (producer, mut consumer) = frame_mailbox();
     store.set_frame_mailbox(producer, adv_sync::WakeEvent::new().unwrap());
     store.present(base, &memory, store[base].rect()).unwrap();
@@ -294,7 +294,7 @@ fn video_updates_clip_and_restore_an_immutable_base_without_game_present() {
         .flush(&memory, adv_device::surface::FlushReason::Immediate)
         .unwrap();
     // Later writes are not a presentation and cannot replace the retained base.
-    memory.write(store[base].pixels, &[0; 80]).unwrap();
+    memory.write_wide(store[base].pixels, &[0; 80]).unwrap();
     let layer = video_layer();
     assert_eq!(
         store
@@ -442,11 +442,11 @@ fn foreground_mailbox_moves_between_isolated_stores_with_monotonic_frames() {
     let (producer, mut consumer) = frame_mailbox();
     parent.set_frame_mailbox(producer, adv_sync::WakeEvent::new().unwrap());
     child_memory
-        .write(child[child_surface].pixels, &[5, 6, 7, 8])
+        .write_wide(child[child_surface].pixels, &[5, 6, 7, 8])
         .unwrap();
     for value in [3, 2, 1] {
         parent_memory
-            .write(parent[parent_surface].pixels, &[value, 2, 3, 4])
+            .write_wide(parent[parent_surface].pixels, &[value, 2, 3, 4])
             .unwrap();
         parent
             .present(
@@ -662,7 +662,7 @@ fn logical_pixels(s: &Store, id: u32, m: &Memory) -> Vec<Vec<u8>> {
     (0..surface.height)
         .flat_map(|y| {
             (0..surface.width).map(move |x| {
-                m.read(surface.row(x, y), surface.format.bytes() as usize)
+                m.read_wide(surface.row(x, y), surface.format.bytes() as usize)
                     .unwrap()
                     .into_owned()
             })
@@ -674,13 +674,13 @@ fn pattern(s: &Store, id: u32, m: &mut Memory) {
     for y in 0..surface.height {
         for x in 0..surface.width {
             let p = [1 + x as u8 + y as u8 * 5, 0x36, 0x98, 0xaa];
-            m.write(surface.row(x, y), &p[..surface.format.bytes() as usize])
+            m.write_wide(surface.row(x, y), &p[..surface.format.bytes() as usize])
                 .unwrap();
         }
         let padding = surface.pitch - surface.width * surface.format.bytes();
         if padding != 0 {
-            m.write(
-                surface.row(0, y) + surface.width * surface.format.bytes(),
+            m.write_wide(
+                surface.row(0, y) + u64::from(surface.width * surface.format.bytes()),
                 &[0xcc; 3][..padding as usize],
             )
             .unwrap();
@@ -723,17 +723,18 @@ fn cross_format_rows_preserve_pitch_orientation_and_permission_checks() {
             .iter()
             .enumerate()
             {
-                m.write(s[src].row(0, y as u32), row).unwrap();
-                m.write(s[dst].row(0, y as u32) + 6, &[0xaa, 0xbb]).unwrap();
+                m.write_wide(s[src].row(0, y as u32), row).unwrap();
+                m.write_wide(s[dst].row(0, y as u32) + 6, &[0xaa, 0xbb])
+                    .unwrap();
             }
             let rect = s[src].rect();
             s.copy(src, rect, dst, rect, &mut m).unwrap();
             assert_eq!(
-                m.read(s[dst].row(0, 0), 8).unwrap().as_ref(),
+                m.read_wide(s[dst].row(0, 0), 8).unwrap().as_ref(),
                 &[0, 0xf8, 0xe0, 7, 0x1f, 0, 0xaa, 0xbb]
             );
             assert_eq!(
-                m.read(s[dst].row(0, 1), 8).unwrap().as_ref(),
+                m.read_wide(s[dst].row(0, 1), 8).unwrap().as_ref(),
                 &[255, 255, 0, 0, 0x1f, 0xf8, 0xaa, 0xbb]
             );
             let back = s
@@ -741,7 +742,7 @@ fn cross_format_rows_preserve_pitch_orientation_and_permission_checks() {
                 .unwrap();
             s.copy(dst, rect, back, rect, &mut m).unwrap();
             assert_eq!(
-                m.read(s[back].row(0, 0), 6).unwrap().as_ref(),
+                m.read_wide(s[back].row(0, 0), 6).unwrap().as_ref(),
                 &[0, 0x7c, 0xe0, 3, 0x1f, 0]
             );
             m.denied = Some((s[dst].row(0, 0), 6));
@@ -844,7 +845,7 @@ fn overlapping_copies_and_scaled_transfers_read_original_pixels() {
                 if format != PixelFormat::Bgra32 {
                     for y in 0..4 {
                         assert_eq!(
-                            m.read(s[id].row(0, y) + 10, 2).unwrap().as_ref(),
+                            m.read_wide(s[id].row(0, y) + 10, 2).unwrap().as_ref(),
                             &[0xcc, 0xcc]
                         );
                     }
@@ -905,7 +906,7 @@ fn shrink_modes_combine_removed_pixels_before_format_conversion() {
     let mut s = store();
     let src = s.create(2, 2, false, PixelFormat::Bgra32, &mut m).unwrap();
     let dst = s.create(1, 1, false, PixelFormat::Rgb565, &mut m).unwrap();
-    m.write(
+    m.write_wide(
         s[src].pixels,
         &[
             0x0f, 0xff, 0xf0, 0, 0x33, 0xff, 0xcc, 0, 0x55, 0xff, 0xaa, 0, 0xff, 0xff, 1, 0,
@@ -930,7 +931,7 @@ fn shrink_modes_combine_removed_pixels_before_format_conversion() {
             &mut m,
         )
         .unwrap();
-        assert_eq!(m.read(s[dst].pixels, 2).unwrap().as_ref(), &expected);
+        assert_eq!(m.read_wide(s[dst].pixels, 2).unwrap().as_ref(), &expected);
     }
 }
 
@@ -1029,8 +1030,8 @@ const INDEXED_COLORS: [[u8; 4]; 6] = [
 fn indexed_pattern(s: &mut Store, m: &mut Memory, bottom_up: bool) -> u32 {
     let id = s.create(3, 2, bottom_up, PixelFormat::Indexed8, m).unwrap();
     s.set_palette(id, 1, &INDEXED_COLORS, m).unwrap();
-    m.write(s[id].row(0, 0), &[1, 2, 3, 0xcc]).unwrap();
-    m.write(s[id].row(0, 1), &[4, 5, 6, 0xcc]).unwrap();
+    m.write_wide(s[id].row(0, 0), &[1, 2, 3, 0xcc]).unwrap();
+    m.write_wide(s[id].row(0, 1), &[4, 5, 6, 0xcc]).unwrap();
     id
 }
 
@@ -1054,7 +1055,7 @@ fn indexed_non_gray_rows_convert_to_bgra_with_stride_and_orientation() {
             );
             assert_eq!(s[src].pitch, 4);
             for y in 0..2 {
-                assert_eq!(m.read(s[src].row(3, y), 1).unwrap().as_ref(), &[0xcc]);
+                assert_eq!(m.read_wide(s[src].row(3, y), 1).unwrap().as_ref(), &[0xcc]);
             }
             s.present(src, &m, s[src].rect()).unwrap();
             s.flush(&m, adv_device::surface::FlushReason::Immediate)
@@ -1104,7 +1105,7 @@ fn indexed_blits_remap_different_palettes_and_preserve_same_palette_indices() {
     let mut s = store();
     let src = indexed_pattern(&mut s, &mut m, true);
     s.set_palette(src, 200, &INDEXED_COLORS[..1], &m).unwrap();
-    m.write(s[src].row(0, 0), &[200, 2, 3]).unwrap();
+    m.write_wide(s[src].row(0, 0), &[200, 2, 3]).unwrap();
     let different = s
         .create(3, 2, false, PixelFormat::Indexed8, &mut m)
         .unwrap();
@@ -1112,16 +1113,16 @@ fn indexed_blits_remap_different_palettes_and_preserve_same_palette_indices() {
     reversed.reverse();
     s.set_palette(different, 20, &reversed, &m).unwrap();
     for y in 0..2 {
-        m.write(s[different].row(3, y), &[0xa7]).unwrap();
+        m.write_wide(s[different].row(3, y), &[0xa7]).unwrap();
     }
     s.copy(src, s[src].rect(), different, s[different].rect(), &mut m)
         .unwrap();
     assert_eq!(
-        m.read(s[different].row(0, 0), 4).unwrap().as_ref(),
+        m.read_wide(s[different].row(0, 0), 4).unwrap().as_ref(),
         &[25, 24, 23, 0xa7]
     );
     assert_eq!(
-        m.read(s[different].row(0, 1), 4).unwrap().as_ref(),
+        m.read_wide(s[different].row(0, 1), 4).unwrap().as_ref(),
         &[22, 21, 20, 0xa7]
     );
     s.present(different, &m, s[different].rect()).unwrap();
@@ -1136,14 +1137,20 @@ fn indexed_blits_remap_different_palettes_and_preserve_same_palette_indices() {
     s.copy(src, s[src].rect(), same, s[same].rect(), &mut m)
         .unwrap();
     // Duplicate colors still retain their actual raw index for identical tables.
-    assert_eq!(m.read(s[same].row(0, 0), 3).unwrap().as_ref(), &[200, 2, 3]);
+    assert_eq!(
+        m.read_wide(s[same].row(0, 0), 3).unwrap().as_ref(),
+        &[200, 2, 3]
+    );
     let direct = s.create(3, 2, false, PixelFormat::Bgra32, &mut m).unwrap();
     s.copy(src, s[src].rect(), direct, s[direct].rect(), &mut m)
         .unwrap();
     s.fill_raw(same, s[same].rect(), 0, &mut m).unwrap();
     s.copy(direct, s[direct].rect(), same, s[same].rect(), &mut m)
         .unwrap();
-    assert_eq!(m.read(s[same].row(0, 0), 3).unwrap().as_ref(), &[1, 2, 3]);
+    assert_eq!(
+        m.read_wide(s[same].row(0, 0), 3).unwrap().as_ref(),
+        &[1, 2, 3]
+    );
 }
 
 #[test]
@@ -1218,7 +1225,7 @@ fn packed_fill_preserves_edge_bits_padding_and_rejects_late_row_faults_atomicall
         let surface = surfaces[id].clone();
         assert_eq!(surface.pitch, expected.len() as u32);
         memory
-            .write(surface.pixels, &vec![0xa5; surface.pitch as usize * 2])
+            .write_wide(surface.pixels, &vec![0xa5; surface.pitch as usize * 2])
             .unwrap();
         surfaces
             .fill_raw(
@@ -1235,14 +1242,14 @@ fn packed_fill_preserves_edge_bits_padding_and_rejects_late_row_faults_atomicall
             .unwrap();
         assert_eq!(
             memory
-                .read(surface.row(0, 0), surface.pitch as usize)
+                .read_wide(surface.row(0, 0), surface.pitch as usize)
                 .unwrap()
                 .as_ref(),
             expected
         );
         assert_eq!(
             memory
-                .read(surface.row(0, 1), surface.pitch as usize)
+                .read_wide(surface.row(0, 1), surface.pitch as usize)
                 .unwrap()
                 .as_ref(),
             vec![0xa5; surface.pitch as usize]
@@ -1277,7 +1284,7 @@ fn packed_blit_snapshots_overlaps_and_converts_mirrored_palette_indices() {
             .create(9, 1, false, PixelFormat::Indexed1, &mut memory)
             .unwrap();
         memory
-            .write(surfaces[mono].pixels, &[0xaa, 0x80, 0xcc, 0xdd])
+            .write_wide(surfaces[mono].pixels, &[0xaa, 0x80, 0xcc, 0xdd])
             .unwrap();
         surfaces
             .copy(
@@ -1299,7 +1306,7 @@ fn packed_blit_snapshots_overlaps_and_converts_mirrored_palette_indices() {
             )
             .unwrap();
         assert_eq!(
-            memory.read(surfaces[mono].pixels, 4).unwrap().as_ref(),
+            memory.read_wide(surfaces[mono].pixels, 4).unwrap().as_ref(),
             [0xd5, 0, 0xcc, 0xdd]
         );
         let indexed = surfaces
@@ -1308,7 +1315,7 @@ fn packed_blit_snapshots_overlaps_and_converts_mirrored_palette_indices() {
         let colors: Vec<_> = (0..16).map(|i| [i, 0, 0, 0]).collect();
         surfaces.set_palette(indexed, 0, &colors, &memory).unwrap();
         memory
-            .write(
+            .write_wide(
                 surfaces[indexed].pixels,
                 &[0x01, 0x23, 0x45, 0x67, 0x80, 0xcc, 0xdd, 0xee],
             )
@@ -1339,7 +1346,7 @@ fn packed_blit_snapshots_overlaps_and_converts_mirrored_palette_indices() {
                 &mut memory,
             )
             .unwrap();
-        let row = memory.read(surfaces[rgb].pixels, 36).unwrap();
+        let row = memory.read_wide(surfaces[rgb].pixels, 36).unwrap();
         assert_eq!(
             row.as_chunks::<4>()
                 .0
@@ -1368,7 +1375,10 @@ fn packed_blit_snapshots_overlaps_and_converts_mirrored_palette_indices() {
             )
             .unwrap();
         assert_eq!(
-            memory.read(surfaces[indexed].pixels, 8).unwrap().as_ref(),
+            memory
+                .read_wide(surfaces[indexed].pixels, 8)
+                .unwrap()
+                .as_ref(),
             [0x87, 0x65, 0x43, 0x21, 0, 0xcc, 0xdd, 0xee]
         );
         surfaces
@@ -1425,7 +1435,7 @@ fn repeated_strips_do_not_publish_or_wake_and_one_row_is_precise() {
         assert_eq!(s.stats.copied_bytes, bytes);
         assert_eq!(s.stats.bytes_blitted, blitted);
         assert_eq!(s.stats.empty_damage, 1);
-        m.write(s[src].row(0, 2), &[7; 20]).unwrap();
+        m.write_wide(s[src].row(0, 2), &[7; 20]).unwrap();
         let damage = s
             .copy(src, s[src].rect(), dst, s[dst].rect(), &mut m)
             .unwrap();
@@ -1472,7 +1482,7 @@ fn three_slots_catch_up_and_skipped_frames_merge_with_a_bounded_history() {
         let x = n % 5 * 8;
         let r = Rect { x, y, w: 1, h: 1 };
         let value = [n as u8 + 1; 4];
-        m.write(s[id].row(x, y), &value).unwrap();
+        m.write_wide(s[id].row(x, y), &value).unwrap();
         expected[at(x, y)..at(x, y) + 4].copy_from_slice(&value);
         let before = s.stats.copied_bytes;
         s.present(id, &m, r).unwrap();
@@ -1504,7 +1514,7 @@ fn three_slots_catch_up_and_skipped_frames_merge_with_a_bounded_history() {
             h: 1,
         };
         let value = [40 + n as u8; 4];
-        m.write(s[id].row(r.x, r.y), &value).unwrap();
+        m.write_wide(s[id].row(r.x, r.y), &value).unwrap();
         expected[at(r.x, 0)..at(r.x, 0) + 4].copy_from_slice(&value);
         s.present(id, &m, r).unwrap();
         s.flush(&m, adv_device::surface::FlushReason::Immediate)
@@ -1523,7 +1533,7 @@ fn three_slots_catch_up_and_skipped_frames_merge_with_a_bounded_history() {
             h: 1,
         };
         let value = [80 + n; 4];
-        m.write(s[id].row(0, 24), &value).unwrap();
+        m.write_wide(s[id].row(0, 24), &value).unwrap();
         expected[at(0, 24)..at(0, 24) + 4].copy_from_slice(&value);
         s.present(id, &m, r).unwrap();
         s.flush(&m, adv_device::surface::FlushReason::Immediate)
@@ -1544,7 +1554,7 @@ fn three_slots_catch_up_and_skipped_frames_merge_with_a_bounded_history() {
             w: 1,
             h: 1,
         };
-        m.write(s[id].row(32, 24), &[120 + n; 4]).unwrap();
+        m.write_wide(s[id].row(32, 24), &[120 + n; 4]).unwrap();
         expected[at(32, 24)..at(32, 24) + 4].fill(120 + n);
         let before = s.stats.copied_bytes;
         s.present(id, &m, r).unwrap();
@@ -1665,7 +1675,7 @@ fn disjoint_changes_stay_apart_in_cells() {
     let changes = [(0, 0), (16, 0), (32, 0), (0, 16), (16, 16)];
     for (x, y) in changes {
         let r = Rect { x, y, w: 1, h: 1 };
-        m.write(s[id].row(x, y), &[7; 4]).unwrap();
+        m.write_wide(s[id].row(x, y), &[7; 4]).unwrap();
         s.present(id, &m, r).unwrap();
         s.flush(&m, adv_device::surface::FlushReason::Immediate)
             .unwrap();
@@ -1858,8 +1868,8 @@ fn source_color_keys_skip_keyed_pixels_when_copying_and_scaling() {
     let mut s = store();
     let src = s.create(2, 2, false, PixelFormat::Rgb565, &mut m).unwrap();
     // Key, red / green, key; 0x0001 lies inside the inclusive key range.
-    m.write(s[src].pixels, &[0, 0, 0, 0xf8]).unwrap();
-    m.write(s[src].row(0, 1), &[0xe0, 0x07, 1, 0]).unwrap();
+    m.write_wide(s[src].pixels, &[0, 0, 0, 0xf8]).unwrap();
+    m.write_wide(s[src].row(0, 1), &[0xe0, 0x07, 1, 0]).unwrap();
     let key = Some((0, 1));
     let same = s.create(2, 2, false, PixelFormat::Rgb565, &mut m).unwrap();
     s.fill_raw(same, s[same].rect(), 0xffff, &mut m).unwrap();
@@ -1876,11 +1886,11 @@ fn source_color_keys_skip_keyed_pixels_when_copying_and_scaling() {
     s.blit(src, s[src].rect(), same, whole, options, &mut m)
         .unwrap();
     assert_eq!(
-        m.read(s[same].pixels, 4).unwrap().as_ref(),
+        m.read_wide(s[same].pixels, 4).unwrap().as_ref(),
         &[0xff, 0xff, 0, 0xf8]
     );
     assert_eq!(
-        m.read(s[same].row(0, 1), 4).unwrap().as_ref(),
+        m.read_wide(s[same].row(0, 1), 4).unwrap().as_ref(),
         &[0xe0, 0x07, 0xff, 0xff]
     );
     let wide = s.create(4, 2, false, PixelFormat::Bgra32, &mut m).unwrap();
@@ -1899,7 +1909,7 @@ fn source_color_keys_skip_keyed_pixels_when_copying_and_scaling() {
     let strip = s.create(2, 4, false, PixelFormat::Rgb565, &mut m).unwrap();
     for _ in 0..2 {
         for (y, value) in [0x11u8, 0x22, 0x33, 0x44].into_iter().enumerate() {
-            m.write(s[strip].row(0, y as u32), &[0, 0, value, value])
+            m.write_wide(s[strip].row(0, y as u32), &[0, 0, value, value])
                 .unwrap();
         }
         let source = Rect {
@@ -1917,7 +1927,7 @@ fn source_color_keys_skip_keyed_pixels_when_copying_and_scaling() {
         s.blit(strip, source, strip, shifted, options, &mut m)
             .unwrap();
         let rows: Vec<_> = (0..4)
-            .map(|y| m.read(s[strip].row(0, y), 4).unwrap().into_owned())
+            .map(|y| m.read_wide(s[strip].row(0, y), 4).unwrap().into_owned())
             .collect();
         assert_eq!(rows, [0x11, 0x11, 0x22, 0x33].map(|v: u8| vec![0, 0, v, v]));
     }
@@ -1934,7 +1944,7 @@ fn sprites_apply_documented_mask_xor_and_alpha_to_authored_pixels() {
             .unwrap();
         let at = store[id].pixels;
         let original = [10, 20, 30, 40].repeat(4);
-        memory.write(at, &original).unwrap();
+        memory.write_wide(at, &original).unwrap();
         let rgba = [
             255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
         ];
@@ -1970,7 +1980,7 @@ fn sprites_apply_documented_mask_xor_and_alpha_to_authored_pixels() {
             rect
         );
         assert_eq!(
-            memory.read(at, 16).unwrap().as_ref(),
+            memory.read_wide(at, 16).unwrap().as_ref(),
             [
                 0, 0, 255, 0, 10, 235, 30, 40, 255, 0, 0, 0, 245, 235, 225, 40
             ]
@@ -1979,7 +1989,7 @@ fn sprites_apply_documented_mask_xor_and_alpha_to_authored_pixels() {
             (SpriteAlpha::Straight, 255),
             (SpriteAlpha::Premultiplied, 128),
         ] {
-            memory.write(at, &original).unwrap();
+            memory.write_wide(at, &original).unwrap();
             let rgba = [red, 0, 0, 128, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 255];
             let source = Sprite {
                 rgba: &rgba,
@@ -1993,13 +2003,13 @@ fn sprites_apply_documented_mask_xor_and_alpha_to_authored_pixels() {
                 .sprite(id, source, rect, destination, &mut memory)
                 .unwrap();
             assert_eq!(
-                memory.read(at, 16).unwrap().as_ref(),
+                memory.read_wide(at, 16).unwrap().as_ref(),
                 [
                     5, 10, 143, 148, 10, 20, 30, 40, 255, 0, 0, 255, 0, 255, 0, 255
                 ]
             );
         }
-        memory.write(at, &original).unwrap();
+        memory.write_wide(at, &original).unwrap();
         store
             .sprite(
                 id,
@@ -2013,7 +2023,7 @@ fn sprites_apply_documented_mask_xor_and_alpha_to_authored_pixels() {
             )
             .unwrap();
         assert_eq!(
-            memory.read(at, 16).unwrap().as_ref(),
+            memory.read_wide(at, 16).unwrap().as_ref(),
             [
                 0, 0, 255, 40, 10, 235, 30, 40, 255, 0, 0, 40, 245, 235, 225, 40
             ]
@@ -2036,7 +2046,7 @@ fn sprites_preserve_packed_neighbors_scaling_phase_and_failed_write_transactions
     store.get_mut(id).unwrap().palette = Some(Arc::new(colors));
     let at = store[id].pixels;
     memory
-        .write(at, &[0x12, 0x34, 0xcc, 0xdd, 0x56, 0x78, 0xaa, 0xbb])
+        .write_wide(at, &[0x12, 0x34, 0xcc, 0xdd, 0x56, 0x78, 0xaa, 0xbb])
         .unwrap();
     let source = Sprite {
         width: 2,
@@ -2066,7 +2076,7 @@ fn sprites_preserve_packed_neighbors_scaling_phase_and_failed_write_transactions
         .sprite(id, source, rect, destination, &mut memory)
         .unwrap();
     assert_eq!(
-        memory.read(at, 8).unwrap().as_ref(),
+        memory.read_wide(at, 8).unwrap().as_ref(),
         [0x12, 0x34, 0xcc, 0xdd, 0x59, 0x88, 0xaa, 0xbb]
     );
     let before = memory.bytes.clone();
@@ -2111,7 +2121,7 @@ fn sprites_preserve_packed_neighbors_scaling_phase_and_failed_write_transactions
         )
         .unwrap();
     assert_eq!(
-        memory.read(at, 4).unwrap().as_ref(),
+        memory.read_wide(at, 4).unwrap().as_ref(),
         [0x0f, 0xf4, 0xcc, 0xdd]
     );
 }
@@ -2236,7 +2246,7 @@ fn layered_planes_blend_premultiplied_alpha_over_base() {
     let (producer, mut consumer) = frame_mailbox();
     s.set_frame_mailbox(producer, adv_sync::WakeEvent::new().unwrap());
     // Two solid opaque base pixels: pure blue and pure green.
-    m.write(s[id].pixels, &[200, 0, 0, 255, 0, 200, 0, 255])
+    m.write_wide(s[id].pixels, &[200, 0, 0, 255, 0, 200, 0, 255])
         .unwrap();
     s.present(id, &m, s[id].rect()).unwrap();
     s.flush(&m, FlushReason::Immediate).unwrap();
@@ -2283,7 +2293,7 @@ fn layered_planes_blend_premultiplied_alpha_over_rgb565_base() {
     // Solid blue and pure green encoded as RGB565 (little-endian).
     let blue = s[id].encode_pixel([255, 0, 0, 0]);
     let green = s[id].encode_pixel([0, 255, 0, 0]);
-    m.write(s[id].pixels, &[blue[0], blue[1], green[0], green[1]])
+    m.write_wide(s[id].pixels, &[blue[0], blue[1], green[0], green[1]])
         .unwrap();
     s.present(id, &m, s[id].rect()).unwrap();
     s.flush(&m, FlushReason::Immediate).unwrap();
@@ -2318,4 +2328,851 @@ fn layered_planes_blend_premultiplied_alpha_over_rgb565_base() {
         out.bgra,
         vec![255, 0, 0, 0, blended[0], blended[1], blended[2], 0]
     );
+}
+
+struct HighMemory {
+    segments: Vec<(u64, Vec<u8>)>,
+}
+
+impl HighMemory {
+    fn slice(&self, addr: u64, len: usize) -> Result<&[u8], String> {
+        for (base, bytes) in &self.segments {
+            if let Some(off) = addr.checked_sub(*base)
+                && let Ok(start) = usize::try_from(off)
+                && let Some(end) = start.checked_add(len)
+                && end <= bytes.len()
+            {
+                return Ok(&bytes[start..end]);
+            }
+        }
+        Err(format!("read bounds at {addr:#x} (+{len})"))
+    }
+
+    fn slice_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String> {
+        for (base, bytes) in &mut self.segments {
+            if let Some(off) = addr.checked_sub(*base)
+                && let Ok(start) = usize::try_from(off)
+                && let Some(end) = start.checked_add(len)
+                && end <= bytes.len()
+            {
+                return Ok(&mut bytes[start..end]);
+            }
+        }
+        Err(format!("write bounds at {addr:#x} (+{len})"))
+    }
+}
+
+impl SurfaceMemory for HighMemory {
+    fn read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        self.read_wide(u64::from(addr), len)
+    }
+    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+        self.write_wide(u64::from(addr), data)
+    }
+    fn writable(&self, addr: u32, len: usize) -> Result<(), String> {
+        self.writable_wide(u64::from(addr), len)
+    }
+    fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+        self.copy_wide(u64::from(src), u64::from(dst), len)
+    }
+    fn read_wide(&self, addr: u64, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        Ok(Cow::Borrowed(self.slice(addr, len)?))
+    }
+    fn write_wide(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        self.slice_mut(addr, data.len())?.copy_from_slice(data);
+        Ok(())
+    }
+    fn writable_wide(&self, addr: u64, len: usize) -> Result<(), String> {
+        self.slice(addr, len).map(|_| ())
+    }
+    fn copy_wide(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
+        let data = self.slice(src, len)?.to_vec();
+        self.write_wide(dst, &data)
+    }
+}
+
+#[test]
+fn shared_store_handles_software_pixels_above_the_32_bit_window() {
+    use adv_device::surface::{
+        GuestAddr, Plane, PlaneSource, Surface, SurfaceStore, WideMemoryOperations, WideMemoryView,
+        address32,
+    };
+
+    let base_a: GuestAddr = 0x1_0000_0000;
+    let base_b: GuestAddr = 0x2_0000_0000;
+    let external_src: GuestAddr = 0x3_0000_0000;
+    let plane_addr: GuestAddr = 0x4_0000_0000;
+    let mut backing = HighMemory {
+        segments: vec![
+            (base_a, vec![0; 65536]),
+            (base_b, vec![0; 65536]),
+            (external_src, vec![0; 4096]),
+            (plane_addr, vec![0; 4096]),
+        ],
+    };
+
+    let mut store = SurfaceStore::new_wide(2, 2, base_a, 65536, Default::default()).unwrap();
+    let id = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut backing)
+        .unwrap();
+    let addr = store.pixels_addr(id).unwrap();
+    assert!(addr >= base_a);
+    assert!(address32(addr).is_err());
+    assert!(store.pixels_addr32(id).is_err());
+    // `Surface::pixels` holds the full 64-bit address directly.
+    assert_eq!(store[id].pixels, addr);
+
+    // Drawing and copying work over WideMemoryView on >4 GiB storage.
+    let mut view = WideMemoryView::new(
+        &mut backing,
+        WideMemoryOperations {
+            read: |m, addr, len| m.read_wide(addr, len),
+            write: |m, addr, data| m.write_wide(addr, data),
+            writable: |m, addr, len| m.writable_wide(addr, len),
+            copy: |m, src, dst, len| m.copy_wide(src, dst, len),
+        },
+    );
+    store
+        .fill_raw(
+            id,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+            },
+            0xff11_2233,
+            &mut view,
+        )
+        .unwrap();
+    assert_eq!(
+        view.read_wide(store.row_addr(id, 0, 0).unwrap(), 4)
+            .unwrap()
+            .as_ref(),
+        &[0x33, 0x22, 0x11, 0xff]
+    );
+
+    // Two >4 GiB surfaces with identical low 32 bits (0x1_0000_0000 vs 0x2_0000_0000) stay distinct.
+    let imported_desc = Surface {
+        pixels: 0,
+        width: 2,
+        height: 2,
+        pitch: 8,
+        bottom_up: false,
+        locked: None,
+        version: 0,
+        format: PixelFormat::Bgra32,
+        palette: None,
+    };
+    view.write_wide(base_b, &[9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3, 4, 5, 6, 7, 8])
+        .unwrap();
+    let other = store
+        .import_guest_wide(base_b, imported_desc.clone(), &mut view)
+        .unwrap();
+    assert_eq!(store.pixels_addr(other), Some(base_b));
+    store
+        .copy(other, store[other].rect(), id, store[id].rect(), &mut view)
+        .unwrap();
+    assert_eq!(
+        view.read_wide(addr, 8).unwrap().as_ref(),
+        &[9, 8, 7, 6, 5, 4, 3, 2]
+    );
+
+    // blit_from_wide and rebind_wide work cleanly above 4 GiB.
+    view.write_wide(external_src, &[0xaa, 0xbb, 0xcc, 0xdd].repeat(4))
+        .unwrap();
+    store
+        .blit_from_wide(
+            external_src,
+            &imported_desc,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            id,
+            adv_device::surface::BlitRect {
+                x: 1,
+                y: 1,
+                w: 1,
+                h: 1,
+            },
+            Default::default(),
+            &mut view,
+        )
+        .unwrap();
+    assert_eq!(
+        view.read_wide(store.row_addr(id, 1, 1).unwrap(), 4)
+            .unwrap()
+            .as_ref(),
+        &[0xaa, 0xbb, 0xcc, 0xdd]
+    );
+    store
+        .rebind_wide(
+            other,
+            external_src,
+            (2, 2, 8),
+            PixelFormat::Bgra32,
+            &mut view,
+        )
+        .unwrap();
+    assert_eq!(store.pixels_addr(other), Some(external_src));
+
+    // Wide guest planes compose over >4 GiB base surfaces.
+    view.write_wide(plane_addr, &[10, 20, 30, 255]).unwrap();
+    store
+        .set_planes(
+            vec![Plane {
+                id: 9,
+                source: PlaneSource::GuestWide {
+                    pixels: plane_addr,
+                    pitch: 4,
+                },
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                layered: false,
+            }],
+            &[],
+            (2, 2),
+            &view,
+        )
+        .unwrap();
+    store.present(id, &view, store[id].rect()).unwrap();
+
+    // Deleting a >4 GiB arena-owned surface returns its bytes cleanly to the arena.
+    assert!(store.delete(id));
+    assert_eq!(store.arena_usage().free, 65536);
+
+    // A 32-bit SurfaceMemory rejects >4 GiB addresses cleanly.
+    let mut mem32 = Memory::new(false);
+    assert!(mem32.read_wide(base_a, 4).is_err());
+    assert!(mem32.write_wide(base_a, &[1, 2, 3, 4]).is_err());
+}
+
+#[test]
+fn direct_32_bit_layout_pixels_mutation_stays_synchronized() {
+    let mut mem = Memory::new(false);
+    let mut store = Store::new(2, 2, 16, 4096, Default::default()).unwrap();
+    let a = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let b = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let addr_a = store[a].pixels;
+    let addr_b = store[b].pixels;
+    assert_ne!(addr_a, addr_b);
+
+    store
+        .fill_raw(a, store[a].rect(), 0xff11_2233, &mut mem)
+        .unwrap();
+    store
+        .fill_raw(b, store[b].rect(), 0xff44_5566, &mut mem)
+        .unwrap();
+
+    // Simulate legacy DirectDraw flip-chain teardown mutating layout.pixels directly.
+    let front = store[a].pixels;
+    store.get_mut(a).unwrap().pixels = store[b].pixels;
+    store.get_mut(b).unwrap().pixels = front;
+
+    assert_eq!(store.pixels_addr(a), Some(addr_b));
+    assert_eq!(store.pixels_addr(b), Some(addr_a));
+    assert_eq!(store.row_addr(a, 0, 0), Some(addr_b));
+    assert_eq!(store.row_addr(b, 0, 0), Some(addr_a));
+
+    // Presenting `a` reads from its swapped pixel address (`addr_b`), not a stale shadow.
+    store.present(a, &mem, store[a].rect()).unwrap();
+    assert_eq!(&store.presenter.bgra[..4], &[0x66, 0x55, 0x44, 0xff]);
+
+    // Deleting both surfaces returns both blocks cleanly to the arena.
+    assert!(store.delete(a));
+    assert!(store.delete(b));
+    assert_eq!(store.arena_usage().free, 4096);
+}
+
+#[test]
+fn resizing_rebound_external_primary_never_releases_external_memory_into_arena() {
+    use adv_device::surface::{GuestAddr, SurfaceStore};
+
+    let arena_base: GuestAddr = 0x1_0000_0000;
+    let external_base: GuestAddr = 0x3_0000_0000;
+    let mut mem = HighMemory {
+        segments: vec![(arena_base, vec![0; 4096]), (external_base, vec![0; 4096])],
+    };
+
+    let mut store = SurfaceStore::new_wide(2, 2, arena_base, 4096, Default::default()).unwrap();
+    let primary = store.primary(&mut mem).unwrap();
+    // 2x2 Bgra32 = 16 bytes allocated from the arena.
+    assert_eq!(store.arena_usage().free, 4096 - 16);
+
+    // Rebind the primary to caller-owned external wide memory; arena reclaims the old 16 bytes.
+    mem.write_wide(external_base, &[0x10, 0x20, 0x30, 0xff].repeat(4))
+        .unwrap();
+    store
+        .rebind_wide(
+            primary,
+            external_base,
+            (2, 2, 8),
+            PixelFormat::Bgra32,
+            &mut mem,
+        )
+        .unwrap();
+    assert_eq!(store.pixels_addr(primary), Some(external_base));
+    assert_eq!(store.arena_usage().free, 4096);
+
+    // Resizing the display copies overlapping pixels from external memory into a fresh
+    // arena allocation (4x4 Bgra32 = 64 bytes) and MUST NOT release external_base into the arena.
+    store.configure_window(4, 4, &mut mem).unwrap();
+    let resized_addr = store.pixels_addr(primary).unwrap();
+    assert!(resized_addr >= arena_base && resized_addr < arena_base + 4096);
+    assert_eq!(store.arena_usage().capacity, 4096);
+    assert_eq!(store.arena_usage().free, 4096 - 64);
+    assert_eq!(
+        mem.read_wide(store.row_addr(primary, 0, 0).unwrap(), 4)
+            .unwrap()
+            .as_ref(),
+        &[0x10, 0x20, 0x30, 0xff]
+    );
+
+    // Draining all remaining free bytes from the arena must never yield external_base.
+    let rest = store.alloc_wide(4096 - 64, &mut mem).unwrap();
+    assert!(rest >= arena_base && rest < arena_base + 4096);
+    assert!(store.alloc_wide(16, &mut mem).is_err());
+}
+
+#[test]
+fn high_address_surface_legacy_helpers_reject_without_aliasing_zero() {
+    use adv_device::surface::{GuestAddr, SurfaceStore};
+
+    let base: GuestAddr = 0x1_0000_0000;
+    let mut mem = HighMemory {
+        segments: vec![(0, vec![0xee; 64]), (base, vec![0; 4096])],
+    };
+    let mut store = SurfaceStore::new_wide(2, 2, base, 4096, Default::default()).unwrap();
+    let id = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let addr = store.pixels_addr(id).unwrap();
+    assert_eq!(store[id].pixels, addr);
+
+    // Pixel helpers work directly at the real 64-bit address with wide memory,
+    // without touching guest address 0.
+    store[id]
+        .write_pixels(&mut mem, 0, 0, &[1, 2, 3, 4])
+        .unwrap();
+    assert_eq!(
+        store[id].read_pixels(&mem, 0, 0, 1).unwrap().as_ref(),
+        &[1, 2, 3, 4]
+    );
+    let mut scratch = Vec::new();
+    store[id]
+        .read_pixels_into(&mem, 0, 0, 1, &mut scratch)
+        .unwrap();
+    assert_eq!(scratch, [1, 2, 3, 4]);
+    store[id]
+        .write_pixels_with_scratch(&mut mem, 0, 0, &[9, 8, 7, 6], &mut scratch)
+        .unwrap();
+    assert_eq!(
+        store[id]
+            .read_pixels_at(addr, &mem, 0, 0, 1)
+            .unwrap()
+            .as_ref(),
+        &[9, 8, 7, 6]
+    );
+
+    // A 32-bit SurfaceMemory still refuses high-address helpers without aliasing 0.
+    let mut mem32 = Memory::new(false);
+    assert!(store[id].read_pixels(&mem32, 0, 0, 1).is_err());
+    assert!(
+        store[id]
+            .read_pixels_into(&mem32, 0, 0, 1, &mut scratch)
+            .is_err()
+    );
+    assert!(
+        store[id]
+            .write_pixels(&mut mem32, 0, 0, &[9, 9, 9, 9])
+            .is_err()
+    );
+    assert!(
+        store[id]
+            .write_pixels_with_scratch(&mut mem32, 0, 0, &[9, 9, 9, 9], &mut scratch)
+            .is_err()
+    );
+    assert_eq!(mem.read_wide(0, 4).unwrap().as_ref(), &[0xee; 4]);
+}
+
+#[test]
+fn rotate_preserves_arena_ownership_wide_backing_and_residency() {
+    use adv_device::surface::{GuestAddr, SurfaceStore};
+
+    let arena_base: GuestAddr = 0x1000;
+    let external_wide: GuestAddr = 0x2_0000_0000;
+    let mut mem = HighMemory {
+        segments: vec![(arena_base, vec![0; 4096]), (external_wide, vec![0; 4096])],
+    };
+
+    let mut store = SurfaceStore::new_wide(2, 2, arena_base, 4096, Default::default()).unwrap();
+    let primary = store.primary(&mut mem).unwrap();
+    let back = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let primary_arena_addr = store.pixels_addr(primary).unwrap();
+    assert_eq!(store[primary].pixels, primary_arena_addr);
+    // Rebind `back` to caller-owned >4 GiB external storage (arena reclaims `back`'s 16 bytes).
+    store
+        .rebind_wide(
+            back,
+            external_wide,
+            (2, 2, 8),
+            PixelFormat::Bgra32,
+            &mut mem,
+        )
+        .unwrap();
+    assert_eq!(store.arena_usage().free, 4096 - 16);
+
+    // Rotate primary <-> back: external wide backing moves to primary, arena backing moves to back.
+    store.rotate(&[primary, back]);
+    assert_eq!(store.pixels_addr(primary), Some(external_wide));
+    assert_eq!(store[primary].pixels, external_wide);
+    assert_eq!(store.pixels_addr(back), Some(primary_arena_addr));
+    assert_eq!(store[back].pixels, primary_arena_addr);
+
+    // Rotate back: arena ownership and narrow backing return to primary.
+    store.rotate(&[primary, back]);
+    assert_eq!(store.pixels_addr(primary), Some(primary_arena_addr));
+    assert_eq!(store[primary].pixels, primary_arena_addr);
+    assert_eq!(store.pixels_addr(back), Some(external_wide));
+    assert_eq!(store[back].pixels, external_wide);
+
+    // Deleting `back` must NOT release external_wide into the arena.
+    assert!(store.delete(back));
+    assert_eq!(store.arena_usage().free, 4096 - 16);
+
+    // Resizing `primary` releases its original 16-byte arena block and allocates 64 bytes.
+    store.configure_window(4, 4, &mut mem).unwrap();
+    assert_eq!(store.arena_usage().free, 4096 - 64);
+
+    // Deleting `primary` returns all 64 bytes with zero leak.
+    assert!(store.delete(primary));
+    assert_eq!(store.arena_usage().free, 4096);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn rotate_swaps_native_gpu_and_depth_residency_atomically() {
+    use adv_device::{frame::test_support::CapturePresenter, gpu::Gpu, surface::SurfaceStore};
+
+    let (device, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
+        software: !cfg!(any(target_vendor = "apple", target_os = "android")),
+        ..Default::default()
+    })
+    .unwrap();
+    let (presenter, _frames) = CapturePresenter::new();
+    let gpu = Gpu::request_with_presenter(device, queue, Box::new(presenter)).unwrap();
+    let mut mem = Memory::new(false);
+    let mut store = SurfaceStore::new(4, 4, 16, 4096, Default::default()).unwrap();
+
+    let target = gpu.target(4, 4, true).unwrap();
+    assert!(target.depth().is_some());
+    let native_id = store.insert_native(target).unwrap();
+    let cpu_id = store
+        .create(4, 4, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let cpu_addr = store.pixels_addr(cpu_id).unwrap();
+
+    store.rotate(&[native_id, cpu_id]);
+    assert!(store.native_target(native_id).is_none());
+    assert_eq!(store.pixels_addr(native_id), Some(cpu_addr));
+    let moved = store.native_target(cpu_id).unwrap();
+    assert!(moved.depth().is_some());
+
+    store.rotate(&[native_id, cpu_id]);
+    assert!(store.native_target(cpu_id).is_none());
+    assert_eq!(store.pixels_addr(cpu_id), Some(cpu_addr));
+    assert!(store.native_target(native_id).unwrap().depth().is_some());
+    assert!(store.delete(cpu_id));
+    assert_eq!(store.arena_usage().free, 4096);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn rebinding_presented_native_surface_invalidates_presentation_without_panicking() {
+    use adv_device::{
+        frame::test_support::CapturePresenter,
+        gpu::Gpu,
+        surface::{BlitRect, GuestAddr, Plane, PlaneSource, SurfaceStore, VideoFrame, VideoLayer},
+    };
+
+    let (device, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
+        software: !cfg!(any(target_vendor = "apple", target_os = "android")),
+        ..Default::default()
+    })
+    .unwrap();
+    let (presenter, _frames) = CapturePresenter::new();
+    let mut gpu = Gpu::request_with_presenter(device, queue, Box::new(presenter)).unwrap();
+    let ext_base: GuestAddr = 0x2_0000_0000;
+    let plane_base: GuestAddr = 0x3_0000_0000;
+    let mut mem = HighMemory {
+        segments: vec![(ext_base, vec![0x55; 4096]), (plane_base, vec![0xaa; 4096])],
+    };
+    let mut store = SurfaceStore::new_wide(4, 4, 0x1_0000_0000, 4096, Default::default()).unwrap();
+
+    let target = gpu.target(4, 4, false).unwrap();
+    gpu.clear(&target, Some([0., 0., 1., 1.]), None).unwrap();
+    let id = store.insert_native(target).unwrap();
+    store.present_native(id, None, &mut gpu).unwrap();
+    assert_eq!(store.base_source(), Some(id));
+
+    // Rebinding the presented native surface to CPU memory invalidates native_source.
+    store
+        .rebind_wide(id, ext_base, (4, 4, 16), PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    assert_eq!(store.base_source(), None);
+
+    // Layer updates and republication must not panic on a missing GPU image.
+    store
+        .set_planes(
+            vec![Plane {
+                id: 7,
+                source: PlaneSource::GuestWide {
+                    pixels: plane_base,
+                    pitch: 8,
+                },
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                layered: false,
+            }],
+            &[],
+            (4, 4),
+            &mem,
+        )
+        .unwrap();
+    store.present_planes(0, &mem).unwrap();
+
+    let video = VideoLayer {
+        frame: VideoFrame::from_bgra(2, 2, 8, std::sync::Arc::from(vec![0xff; 16])),
+        source: Rect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+        },
+        destination: BlitRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+        },
+        background: None,
+        clip: Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+        },
+        canvas: (4, 4),
+        visible: true,
+        hide_cursor: false,
+    };
+    store.set_video_layer(1, Some(video), &mem).unwrap();
+    store.set_video_layer(1, None, &mem).unwrap();
+
+    // Fresh software presentation of the rebound surface succeeds cleanly.
+    store.present(id, &mem, store[id].rect()).unwrap();
+    assert_eq!(store.base_source(), Some(id));
+}
+
+#[test]
+fn rebinding_presented_software_surface_drops_stale_slots_and_republishes_cleanly() {
+    use adv_device::surface::{GuestAddr, Plane, PlaneSource};
+
+    let arena_base: GuestAddr = 0x1000;
+    let ext_base: GuestAddr = 0x2_0000_0000;
+    let plane_base: GuestAddr = 0x3_0000_0000;
+    let mut mem = HighMemory {
+        segments: vec![
+            (arena_base, vec![0; 4096]),
+            (ext_base, vec![0; 4096]),
+            (plane_base, vec![0; 4096]),
+        ],
+    };
+    let mut store = Store::new(2, 2, arena_base as u32, 4096, Default::default()).unwrap();
+    let id = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    store
+        .fill_raw(id, store[id].rect(), 0xff11_2233, &mut mem)
+        .unwrap();
+    store.present(id, &mem, store[id].rect()).unwrap();
+    assert_eq!((store.presenter.width, store.presenter.height), (2, 2));
+    assert_eq!(&store.presenter.bgra[..4], &[0x33, 0x22, 0x11, 0xff]);
+
+    // Rebind the presented software surface to new external backing with new dimensions (4x3).
+    mem.write_wide(ext_base, &[0x99, 0x88, 0x77, 0xff].repeat(12))
+        .unwrap();
+    store
+        .rebind_wide(id, ext_base, (4, 3, 16), PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    assert_eq!(store.base_source(), None);
+
+    // Updating planes before re-presenting must not reuse obsolete 2x2 slots.
+    mem.write_wide(plane_base, &[1, 2, 3, 255].repeat(4))
+        .unwrap();
+    store
+        .set_planes(
+            vec![Plane {
+                id: 5,
+                source: PlaneSource::GuestWide {
+                    pixels: plane_base,
+                    pitch: 8,
+                },
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                layered: false,
+            }],
+            &[],
+            (4, 3),
+            &mem,
+        )
+        .unwrap();
+    store.present_planes(0, &mem).unwrap();
+
+    // Clearing the plane and presenting the rebound 4x3 surface publishes fresh 4x3 pixels.
+    store.set_planes(Vec::new(), &[], (4, 3), &mem).unwrap();
+    store.present(id, &mem, store[id].rect()).unwrap();
+    assert_eq!((store.presenter.width, store.presenter.height), (4, 3));
+    assert_eq!(&store.presenter.bgra[..4], &[0x99, 0x88, 0x77, 0xff]);
+}
+
+#[test]
+fn rotate_flip_back_publishes_unchanged_buffer_on_two_and_three_buffer_chains() {
+    let mut mem = Memory::new(false);
+    let mut store = Store::new(2, 2, 16, 4096, Default::default()).unwrap();
+
+    // 2-buffer flip chain: present A -> flip to B -> present B -> flip back to unchanged A -> present A.
+    let front = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let back = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let red = [0x00, 0x00, 0xff, 0xff];
+    let green = [0x00, 0xff, 0x00, 0xff];
+    let blue = [0xff, 0x00, 0x00, 0xff];
+    store
+        .fill_raw(
+            front,
+            store[front].rect(),
+            u32::from_le_bytes(red),
+            &mut mem,
+        )
+        .unwrap();
+    store
+        .fill_raw(
+            back,
+            store[back].rect(),
+            u32::from_le_bytes(green),
+            &mut mem,
+        )
+        .unwrap();
+
+    store.present(front, &mem, store[front].rect()).unwrap();
+    assert_eq!(&store.presenter.bgra[..4], &red);
+    let frames_after_a1 = store.presenter.frames;
+
+    store.rotate(&[front, back]);
+    store.present(front, &mem, store[front].rect()).unwrap();
+    assert_eq!(&store.presenter.bgra[..4], &green);
+    let frames_after_b = store.presenter.frames;
+    assert!(frames_after_b > frames_after_a1);
+
+    // Flip back to unchanged A: presenter MUST receive A's pixels, not keep B on screen.
+    store.rotate(&[front, back]);
+    store.present(front, &mem, store[front].rect()).unwrap();
+    assert_eq!(&store.presenter.bgra[..4], &red);
+    assert!(store.presenter.frames > frames_after_b);
+
+    // 3-buffer flip chain: A -> B -> C -> unchanged A.
+    let third = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    store
+        .fill_raw(
+            third,
+            store[third].rect(),
+            u32::from_le_bytes(blue),
+            &mut mem,
+        )
+        .unwrap();
+
+    store.rotate(&[front, back, third]);
+    store.present(front, &mem, store[front].rect()).unwrap();
+    assert_eq!(&store.presenter.bgra[..4], &green);
+
+    store.rotate(&[front, back, third]);
+    store.present(front, &mem, store[front].rect()).unwrap();
+    assert_eq!(&store.presenter.bgra[..4], &blue);
+    let frames_after_c = store.presenter.frames;
+
+    store.rotate(&[front, back, third]);
+    store.present(front, &mem, store[front].rect()).unwrap();
+    assert_eq!(&store.presenter.bgra[..4], &red);
+    assert!(store.presenter.frames > frames_after_c);
+}
+
+#[test]
+fn rotate_remaps_pending_software_frame_source_with_its_backing() {
+    let mut mem = Memory::new(false);
+    let mut store = Store::new(2, 2, 16, 4096, Default::default()).unwrap();
+    let (mailbox, mut consumer) = frame_mailbox();
+    store.set_frame_mailbox(mailbox, adv_sync::WakeEvent::new().unwrap());
+
+    let c0 = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let c1 = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let c2 = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    let red = [0x11, 0x22, 0xee, 0xff];
+    let green = [0x22, 0xee, 0x11, 0xff];
+    let blue = [0xee, 0x22, 0x11, 0xff];
+    store
+        .fill_raw(c0, store[c0].rect(), u32::from_le_bytes(red), &mut mem)
+        .unwrap();
+    store
+        .fill_raw(c1, store[c1].rect(), u32::from_le_bytes(green), &mut mem)
+        .unwrap();
+    store
+        .fill_raw(c2, store[c2].rect(), u32::from_le_bytes(blue), &mut mem)
+        .unwrap();
+
+    // Queue a pending frame from c0 (red), then simulate an odd-flip teardown swap c0 <-> c1.
+    store.present(c0, &mem, store[c0].rect()).unwrap();
+    assert_eq!(store.base_source(), Some(c0));
+    store.rotate(&[c0, c1]);
+    // c0 now holds green (restored GDI backing); c1 holds red (originally queued frame).
+    assert_eq!(store.base_source(), Some(c1));
+    assert!(store.flush(&mem, FlushReason::Immediate).unwrap());
+    let mut snapshot = Snapshot::default();
+    assert!(consumer.update());
+    consumer.current().snapshot(&mut snapshot).unwrap();
+    assert_eq!(&snapshot.bgra[..4], &red);
+
+    // Queue a pending frame from c0 (currently green), rotate a 3-buffer chain twice, and flush.
+    // c0's backing moves c0 -> c2 on the first rotate, then c2 -> c1 on the second rotate.
+    store.present(c0, &mem, store[c0].rect()).unwrap();
+    assert_eq!(store.base_source(), Some(c0));
+    store.rotate(&[c0, c1, c2]);
+    assert_eq!(store.base_source(), Some(c2));
+    store.rotate(&[c0, c1, c2]);
+    assert_eq!(store.base_source(), Some(c1));
+    assert!(store.flush(&mem, FlushReason::Immediate).unwrap());
+    assert!(consumer.update());
+    consumer.current().snapshot(&mut snapshot).unwrap();
+    assert_eq!(&snapshot.bgra[..4], &green);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn rotate_preserves_native_flip_damage_and_clears_native_source_on_cpu_swap() {
+    use adv_device::{
+        frame::test_support::CapturePresenter,
+        gpu::Gpu,
+        surface::{Plane, PlaneSource, Region, SurfaceStore},
+    };
+
+    let (device, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
+        software: !cfg!(any(target_vendor = "apple", target_os = "android")),
+        ..Default::default()
+    })
+    .unwrap();
+    let (presenter, frames) = CapturePresenter::new();
+    let mut gpu = Gpu::request_with_presenter(device, queue, Box::new(presenter)).unwrap();
+    let mut mem = Memory::new(false);
+    let mut store = SurfaceStore::new(64, 64, 16, 65520, Default::default()).unwrap();
+
+    let front_target = gpu.target(64, 64, false).unwrap();
+    gpu.clear(&front_target, Some([1., 0., 0., 1.]), None)
+        .unwrap();
+    let back_target = gpu.target(64, 64, false).unwrap();
+    gpu.clear(&back_target, Some([0., 1., 0., 1.]), None)
+        .unwrap();
+    let front = store.insert_native(front_target).unwrap();
+    let back = store.insert_native(back_target).unwrap();
+    let cpu_id = store
+        .create(64, 64, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+
+    let next = || {
+        frames
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    };
+
+    // Initial present establishes native_source = Some(front).
+    store.present_native(front, None, &mut gpu).unwrap();
+    let initial = next();
+    assert!(initial.damage.is_whole());
+    assert_eq!(store.base_source(), Some(front));
+    assert!(store.has_native_front(front));
+
+    // Native-to-native D3D7 Flip rotate preserves native_source, its last submitted
+    // front for intervening layer republications, and incremental Flip damage (GFX-D3D7-8).
+    store.rotate(&[front, back]);
+    assert_eq!(store.base_source(), Some(front));
+    assert!(store.has_native_front(front));
+
+    // A layer update between rotate and the next present_native must republish
+    // cleanly over the preserved submitted front instead of failing.
+    let plane = Plane {
+        id: 9,
+        source: PlaneSource::Guest {
+            pixels: store[cpu_id].pixels as u32,
+            pitch: store[cpu_id].pitch,
+        },
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+        layered: false,
+    };
+    store.set_planes(vec![plane], &[], (64, 64), &mem).unwrap();
+    store.present_planes(0, &mem).unwrap();
+    let republished = next();
+    assert!(republished.damage.is_empty());
+    assert_eq!(republished.windows.len(), 1);
+    assert_eq!(republished.pixels.bgra, initial.pixels.bgra);
+
+    let mut partial = Region::empty((64, 64));
+    partial.add(adv_gpu::Rect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+    });
+    store
+        .present_native(front, Some(partial.clone()), &mut gpu)
+        .unwrap();
+    let flipped = next();
+    assert!(!flipped.damage.is_whole());
+    assert_eq!(flipped.damage, partial);
+    assert_eq!(flipped.windows.len(), 1);
+
+    // Rotating a CPU-only surface into native_source invalidates native_source
+    // and drops its submitted front cleanly.
+    store.rotate(&[front, cpu_id]);
+    assert_eq!(store.base_source(), None);
+    assert!(!store.has_native_front(front));
+    store.set_planes(Vec::new(), &[], (64, 64), &mem).unwrap();
+    store.present_planes(0, &mem).unwrap();
 }

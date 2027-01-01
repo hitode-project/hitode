@@ -1,7 +1,8 @@
+import { Channel } from "@tauri-apps/api/core";
 import { globalLocaleEmulator } from "./windows-tools";
 import { playback } from "./playback";
 import { gameFilter } from "./upscaling.svelte";
-import { call } from "./bridge";
+import { call, invokeHost } from "./bridge";
 import { loadGameSetup } from "./fake-settings";
 import { pickStorageFolder, takePreparedFolder, type FolderPickOptions } from "./storage";
 
@@ -200,15 +201,31 @@ export function revealDrive(): Promise<void> {
 export function importRegistry(id: string, path: string, discs: string[]): Promise<RegistryImportResult | null> {
   return call("import_registry", { id, path, discs }, null);
 }
-/** Downloads and installs missing non-Wine DLLs for a known redistributable component. */
-export function installRuntimeComponent(id: string): Promise<string[]> {
-  return call("install_runtime_component", { id }, []);
+/** How far the installation of a component is; `total` is null when the server does not say. */
+export type InstallStep = { stage: "download"; bytes: number; total: number | null } | { stage: "install" };
+/** Whether an archive component, so not a DLL one, is ready to use. */
+export function runtimeComponentInstalled(id: string): Promise<boolean> {
+  return call("runtime_component_installed", { id }, true);
 }
-/** Installs a missing runtime component from a local installer or 32-bit DLL. */
+/** Downloads and installs a runtime component. DLLs go into the shared drive C:. */
+export function installRuntimeComponent(id: string, onStep: (step: InstallStep) => void): Promise<string[]> {
+  const progress = new Channel<InstallStep>();
+  progress.onmessage = onStep;
+  return invokeHost("install_runtime_component", { id, progress });
+}
+/** Stops the download that runs, which then fails with `cancelled`. */
+export function cancelRuntimeComponent(): Promise<void> {
+  return call("cancel_runtime_component", {}, undefined);
+}
+/** Installs a runtime component from a local installer, archive or 32-bit DLL. */
 export function importRuntimeComponent(id: string, path: string): Promise<string[]> {
   return call("import_runtime_component", { id, path }, []);
 }
-/** Picks a local redistributable installer or 32-bit DLL file. */
+/** Removes a downloaded component. Games that need it offer to install it again. */
+export function removeRuntimeComponent(id: string): Promise<void> {
+  return call("remove_runtime_component", { id }, undefined);
+}
+/** Picks a local redistributable installer, component archive or 32-bit DLL file. */
 export function pickComponentFile(): Promise<string | null> {
   return call("pick_game_file", { kind: "component" }, null);
 }

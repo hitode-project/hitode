@@ -200,7 +200,7 @@ fn a_playing_buffer_sounds_through_its_effects() {
         .get::<Sound>()
         .buffer(&m.sys.objects, buffer)
         .unwrap()
-        .storage_addr();
+        .storage_addr() as u32;
     m.cpu.write_u32(storage, 0x4000_4000).unwrap();
     assert_eq!(set_fx(m, buffer, &[(ECHO, 0)]).0, 0);
     let (_, echo) = object(m, buffer, ECHO, 0, IID_ECHO);

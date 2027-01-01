@@ -3,6 +3,9 @@
 //! resumes in ntdll.dll's `KiUserExceptionDispatcher`, which searches the
 //! vectored and frame handlers.
 
+#[path = "arch/amd64/exception.rs"]
+pub mod amd64;
+
 mod mapping;
 
 use adv_cpu::backend::{ArchitecturalState, GuestExt};

@@ -128,6 +128,7 @@ impl Gpu {
         Self::start(fallback, None)
     }
     /// Clone the active execution's GPU device on this thread, if one is running.
+    #[cfg(feature = "media")]
     pub(crate) fn current_device() -> Option<adv_gpu::Device> {
         EXECUTION.with(|cached| cached.borrow().upgrade().map(|e| e.device.clone()))
     }
@@ -286,14 +287,16 @@ impl Gpu {
     pub(crate) fn software_slots(
         &self,
         surface: &crate::surface::Surface,
+        pixels: crate::surface::GuestAddr,
     ) -> Result<crate::surface::slots::Slots, String> {
-        crate::surface::slots::Slots::new(&self.device, surface)
+        crate::surface::slots::Slots::new(&self.device, surface, pixels)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_software(
         &mut self,
         slots: &mut crate::surface::slots::Slots,
         surface: &crate::surface::Surface,
+        pixels: crate::surface::GuestAddr,
         memory: &dyn crate::surface::SurfaceMemory,
         damage: crate::frame::Region,
         whole: bool,
@@ -310,6 +313,7 @@ impl Gpu {
                     .push_boundary(record::WorkerItem::Flush, 0);
             },
             surface,
+            pixels,
             memory,
             damage,
             whole,

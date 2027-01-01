@@ -9,6 +9,17 @@ use std::path::{Path, PathBuf};
 
 use adv_abi::dll::ModuleImage;
 
+/// Host fronts are i386 PE images. Select their view from the i386 ntdll
+/// link provisioned for this drive, including externally placed drives.
+pub fn system_directory(drive: &Path) -> PathBuf {
+    let wow = drive.join("windows/syswow64");
+    if wow.join("ntdll.dll").symlink_metadata().is_ok() {
+        wow
+    } else {
+        drive.join("windows/system32")
+    }
+}
+
 /// Install `image` in `drive`'s system directory.
 pub fn install(drive: &Path, image: &ModuleImage) -> io::Result<PathBuf> {
     install_bytes(drive, image.name(), image.bytes().to_vec())
@@ -16,7 +27,7 @@ pub fn install(drive: &Path, image: &ModuleImage) -> io::Result<PathBuf> {
 
 /// Install a host image after its export metadata has been adjusted.
 pub fn install_bytes(drive: &Path, name: &str, mut bytes: Vec<u8>) -> io::Result<PathBuf> {
-    let directory = drive.join("windows/system32");
+    let directory = system_directory(drive);
     std::fs::create_dir_all(&directory)?;
     let path = directory.join(name);
     let signature = b"Wine builtin DLL\0";

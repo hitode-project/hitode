@@ -27,7 +27,7 @@ fn software_buffers_can_exceed_the_old_mixer_source_limit() {
         .collect();
     let last = *buffers.last().unwrap();
     let sound = m.ext.get::<Sound>();
-    let storage = sound.buffer(&m.sys.objects, last).unwrap().storage_addr();
+    let storage = sound.buffer(&m.sys.objects, last).unwrap().storage_addr() as u32;
     m.cpu.write(storage, &[0, 64, 0, 64].repeat(16)).unwrap();
     assert_eq!(
         invoke(&mut m, "IDirectSoundBuffer::Play", &[last, 0, 0, 1]),
@@ -139,7 +139,7 @@ fn silent_device_restart_only_plays_new_buffer_samples() {
             .get::<Sound>()
             .buffer(&m.sys.objects, voice)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(addr, &[value; 1000]).unwrap();
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::Play", &[voice, 0, 0, 1]),
@@ -269,8 +269,9 @@ fn guest_sound_buffer_churn_reclaims_mappings_and_objects() {
             .buffers(&m.sys.objects)
             .map(|buffer| {
                 let storage = buffer.storage.as_ref().unwrap();
-                assert!(m.cpu.read_u8(storage.addr).is_ok());
-                (storage.addr, Arc::downgrade(&storage.read_alias))
+                let addr = storage.addr as u32;
+                assert!(m.cpu.read_u8(addr).is_ok());
+                (addr, Arc::downgrade(&storage.read_alias))
             })
             .collect();
 

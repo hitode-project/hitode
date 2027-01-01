@@ -233,6 +233,20 @@ pub(crate) fn record(
     let _ = files.2.write_all(&code);
 }
 
+/// Records an AMD64 translated unit when `ADV_JIT_MAP_DIR` is active.
+pub(crate) fn record64(base: usize, words: &[u32], rip: u64, retired: u32, mode: &str) {
+    let Some(files) = files() else {
+        return;
+    };
+    let size = words.len() * 4;
+    let ns = now_ns();
+    let row = format!("{ns}\t{base}\t{size}\t{rip}\t{mode}\t0\t{retired}\n");
+    let mut files = files.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _ = files.0.write_all(row.as_bytes());
+    let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let _ = files.2.write_all(&code);
+}
+
 type Files = Mutex<(
     BufWriter<File>,
     BufWriter<File>,
@@ -318,7 +332,7 @@ pub(crate) fn demoted(head: u32, version: usize, entries: u64, iterations: u64) 
 }
 
 #[cfg(native)]
-pub(crate) fn declined(head: u32, reason: crate::translate::lower::resident::ResidentCold) {
+pub(crate) fn declined(head: u32, reason: impl std::fmt::Debug) {
     if let Some(files) = files() {
         let mut files = files.lock().unwrap_or_else(|poison| poison.into_inner());
         let _ = writeln!(files.3, "declined\t{head}\t{reason:?}");

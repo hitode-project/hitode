@@ -14,7 +14,7 @@ pub(super) fn register(registry: &mut Registry) {
     registry.register(add_ABI);
 }
 
-pub(super) fn mark_pending(env: &mut Env<'_>, device: Id, id: Id) {
+pub(super) fn mark_pending(env: &mut ServiceEnv<'_>, device: Id, id: Id) {
     if env.ext.try_get::<PendingDirty>().is_none() {
         env.ext.insert(PendingDirty::default());
     }
@@ -28,7 +28,7 @@ pub(super) fn mark_pending(env: &mut Env<'_>, device: Id, id: Id) {
     }
 }
 
-fn clear_pending(env: &mut Env<'_>, device: Id, id: Id) {
+fn clear_pending(env: &mut ServiceEnv<'_>, device: Id, id: Id) {
     if let Some(pending) = env.ext.try_get_mut::<PendingDirty>()
         && let Some(pos) = pending.0.iter().position(|(owner, _)| *owner == device)
     {
@@ -40,93 +40,105 @@ fn clear_pending(env: &mut Env<'_>, device: Id, id: Id) {
     }
 }
 
-pub(super) fn is_pending(env: &Env<'_>, device: Id, id: Id) -> bool {
+pub(super) fn is_pending(env: &ServiceEnv<'_>, device: Id, id: Id) -> bool {
     env.ext
         .try_get::<PendingDirty>()
         .and_then(|p| p.0.iter().find(|(owner, _)| *owner == device))
         .is_some_and(|(_, list)| list.contains(&id))
 }
 
-pub(super) fn needs_flush(env: &Env<'_>, id: Id, r: &Resource) -> bool {
+pub(super) fn needs_flush(env: &ServiceEnv<'_>, id: Id, r: &Resource) -> bool {
     if !resources::has_cpu_dirty_storage(r) || !r.levels.iter().any(|l| l.dirty.is_some()) {
         return false;
     }
     r.desc.Pool == 1 || is_pending(env, r.device, id)
 }
 
-fn has_pending(env: &Env<'_>, device: Id) -> bool {
+fn has_pending(env: &ServiceEnv<'_>, device: Id) -> bool {
     env.ext
         .try_get::<PendingDirty>()
         .and_then(|p| p.0.iter().find(|(owner, _)| *owner == device))
         .is_some_and(|(_, list)| !list.is_empty())
 }
 
-#[win32(d3d9, name = "IDirect3DTexture9::AddDirtyRect", level = implement)]
-fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outcome {
-    let Some(r) = resources::resource(env, this.addr())
+pub(super) fn add_rect(env: &mut ServiceEnv<'_>, this: u32, rectangle: Option<RECT>) -> u32 {
+    let Some(r) = resources::resource(env, this)
         .filter(|r| r.kind == Kind::Texture && matches!(r.desc.Pool, 1 | 2))
     else {
-        return Outcome::Return(INVALID);
+        return INVALID;
     };
-    let mut region = None;
-    if !rectangle.is_null() {
-        let Ok(rectangle) = rectangle.read(env.cpu) else {
-            return Outcome::Return(INVALID);
-        };
-        if rectangle.left < 0
-            || rectangle.top < 0
-            || rectangle.right <= rectangle.left
-            || rectangle.bottom <= rectangle.top
-            || rectangle.right as u32 > r.desc.Width
-            || rectangle.bottom as u32 > r.desc.Height
-        {
-            return Outcome::Return(INVALID);
+    let region = match rectangle {
+        Some(rectangle) => {
+            if rectangle.left < 0
+                || rectangle.top < 0
+                || rectangle.right <= rectangle.left
+                || rectangle.bottom <= rectangle.top
+                || rectangle.right as u32 > r.desc.Width
+                || rectangle.bottom as u32 > r.desc.Height
+            {
+                return INVALID;
+            }
+            Some(Rect {
+                x: rectangle.left as u32,
+                y: rectangle.top as u32,
+                w: (rectangle.right - rectangle.left) as u32,
+                h: (rectangle.bottom - rectangle.top) as u32,
+            })
         }
-        region = Some(Rect {
-            x: rectangle.left as u32,
-            y: rectangle.top as u32,
-            w: (rectangle.right - rectangle.left) as u32,
-            h: (rectangle.bottom - rectangle.top) as u32,
-        });
-    }
+        None => None,
+    };
     let pool = r.desc.Pool;
     let owner = r.device;
-    let Some(Payload::Resource(r)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+    let Some(Payload::Resource(r)) =
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     else {
-        return Outcome::Return(INVALID);
+        return INVALID;
     };
-    // AddDirtyRect names a level-zero region; D3D9 scales it to every level.
     for (index, level) in r.public_levels_mut().iter_mut().enumerate() {
         match region {
             Some(rect) => level.mark_scaled(rect, index as u32),
             None => level.mark_all(),
         }
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) {
+    if let Some(id) = com(env).identity::<Payload>(&env.services.objects, this.into()) {
         resources::invalidate_hot_texture(env, id);
         if pool < 2 {
             mark_pending(env, owner, id);
         }
     }
-    Outcome::Return(0)
+    0
 }
 
-pub(super) fn flush(env: &mut Env<'_>, pointer: u32) -> Outcome {
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
-        return Outcome::Return(INVALID);
+#[win32(d3d9, name = "IDirect3DTexture9::AddDirtyRect", level = implement)]
+fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outcome {
+    let rect = if rectangle.is_null() {
+        None
+    } else {
+        match rectangle.read(env.cpu) {
+            Ok(rect) => Some(rect),
+            Err(_) => return Outcome::Return(INVALID),
+        }
+    };
+    Outcome::Return(env.with_service_env(|env| add_rect(env, this.addr(), rect)))
+}
+
+pub(super) fn flush(env: &mut ServiceEnv<'_>, pointer: u32) -> ServiceOutcome {
+    let Some(id) = com(env).identity::<Payload>(&env.services.objects, pointer.into()) else {
+        return ServiceOutcome::Return(INVALID);
     };
     next(env, id)
 }
 
 pub(super) fn flush_if_container(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     surface_ptr: u32,
-    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
-) -> Outcome {
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     let Some(container) = resources::container_pointer(env, surface_ptr) else {
         return then(env);
     };
-    let Some(container_id) = com(env).identity::<Payload>(&env.sys.objects, container) else {
+    let Some(container_id) = com(env).identity::<Payload>(&env.services.objects, container.into())
+    else {
         return then(env);
     };
     let should_flush = resources::resource(env, container)
@@ -139,10 +151,10 @@ pub(super) fn flush_if_container(
 }
 
 pub(super) fn flush_bound(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device_ptr: u32,
-    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
-) -> Outcome {
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     let Some((owner, d)) = device_with_id(env, device_ptr) else {
         return then(env);
     };
@@ -162,7 +174,7 @@ pub(super) fn flush_bound(
                     .is_ok_and(|s| s.mip.is_some());
             if (uploads || generate)
                 && !to_flush.contains(&id)
-                && let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id)
+                && let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id)
                 && !resources::locked(env, r)
                 && (generate || needs_flush(env, id, r))
             {
@@ -175,10 +187,10 @@ pub(super) fn flush_bound(
 }
 
 pub(super) fn flush_all(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Id,
-    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
-) -> Outcome {
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     if !has_pending(env, owner) {
         return then(env);
     }
@@ -191,7 +203,7 @@ pub(super) fn flush_all(
     let mut to_flush = Vec::new();
     let mut stale = Vec::new();
     for id in candidates {
-        match com(env).get_identity(&env.sys.objects, id) {
+        match com(env).get_identity(&env.services.objects, id) {
             Some(Payload::Resource(r)) if resources::has_cpu_dirty_storage(r) => {
                 if !r.levels.iter().any(|l| l.dirty.is_some()) {
                     stale.push(id);
@@ -209,14 +221,14 @@ pub(super) fn flush_all(
 }
 
 fn flush_list(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     mut ids: Vec<Id>,
-    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
-) -> Outcome {
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     let Some(id) = ids.pop() else {
         return then(env);
     };
-    let outcome = match com(env).get_identity(&env.sys.objects, id) {
+    let outcome = match com(env).get_identity(&env.services.objects, id) {
         Some(Payload::Resource(r)) if !needs_flush(env, id, r) => {
             resources::level_zero_written(env, id)
         }
@@ -225,26 +237,26 @@ fn flush_list(
     recording::follow(env, outcome, move |env| flush_list(env, ids, then))
 }
 
-fn next(env: &mut Env<'_>, id: Id) -> Outcome {
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return Outcome::Return(INVALID);
+fn next(env: &mut ServiceEnv<'_>, id: Id) -> ServiceOutcome {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
+        return ServiceOutcome::Return(INVALID);
     };
     if r.kind != Kind::Texture {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let owner = r.device;
     // Only managed and dynamic textures own CPU shadow storage that uploads
     // dirty levels to a GPU image.
     if !resources::has_cpu_dirty_storage(r) || r.levels.iter().any(|level| level.lock.is_some()) {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     let pointer = r.pointer;
     let restored = residency::ensure(env, pointer);
     if restored != 0 {
-        return Outcome::Return(restored);
+        return ServiceOutcome::Return(restored);
     }
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return Outcome::Return(INVALID);
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
+        return ServiceOutcome::Return(INVALID);
     };
     let Some((index, selected, rectangle)) = r
         .levels
@@ -253,50 +265,50 @@ fn next(env: &mut Env<'_>, id: Id) -> Outcome {
         .find_map(|(index, level)| Some((index as u32, *level, level.dirty?)))
     else {
         clear_pending(env, owner, id);
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     let state = env.ext.get::<State>();
     if state.gpu.is_none() {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DTexture9::AddDirtyRect",
             "dirty texture synchronization requires the installed GPU backend",
         );
-        return Outcome::Return(UNAVAILABLE);
+        return ServiceOutcome::Return(UNAVAILABLE);
     }
     let Some(target) = selected
         .surface
         .and_then(|surface| (state.provider.target)(env.ext, surface))
     else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     // Read only the dirty rows, from the first dirty texel of the first row
     // to the last of the final one.
     let format = selected.desc.Format;
     let Some(pitch) = format::pitch(format, selected.desc.Width) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let (Some(size), Some(offset)) = (
         format::span(format, pitch, rectangle.w, rectangle.h),
         format::offset(format, pitch, rectangle.x, rectangle.y),
     ) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let Some(address) = r
         .storage
-        .checked_add(selected.offset + offset)
+        .checked_add(u64::from(selected.offset) + u64::from(offset))
         .filter(|_| r.storage != 0)
     else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
-    if adv_abi::guest::check_range(env.cpu, address, size, Prot::READ).is_err() {
-        return Outcome::Return(INVALID);
+    if env.vm.mem().check_read(address, u64::from(size)).is_err() {
+        return ServiceOutcome::Return(INVALID);
     }
     let whole = format::covers(rectangle, &target.image);
     let state = env.ext.get_mut::<State>();
     let probe = if whole {
         format::sample_probe(
-            env.cpu,
+            env.vm.mem(),
             &mut state.upload_scratch,
             (format, address, pitch),
             (rectangle.w, rectangle.h),
@@ -310,7 +322,7 @@ fn next(env: &mut Env<'_>, id: Id) -> Outcome {
     };
     let guest = format::plane(format, address, pitch, (rectangle.w, rectangle.h));
     let Some((pixels, pitch)) = format::snapshot_with_hash(
-        env.cpu,
+        env.vm.mem(),
         state.gpu.as_mut().unwrap(),
         &mut state.upload_admission,
         &mut state.upload_scratch,
@@ -319,9 +331,9 @@ fn next(env: &mut Env<'_>, id: Id) -> Outcome {
         (&target.image, rectangle),
         hash_whole,
     ) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
-    if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+    if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id) {
         // Clear before submission so a later AddDirtyRect cannot be erased by
         // this upload's completion. Its original bytes already belong to the op.
         r.levels[index as usize].dirty = None;
@@ -349,8 +361,9 @@ fn next(env: &mut Env<'_>, id: Id) -> Outcome {
 }
 
 /// Upload all of level zero again before its next use, when it has CPU storage.
-pub(super) fn retry_level_zero(env: &mut Env<'_>, id: Id) {
-    let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+pub(super) fn retry_level_zero(env: &mut ServiceEnv<'_>, id: Id) {
+    let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id)
+    else {
         return;
     };
     if !resources::has_cpu_dirty_storage(r) {
@@ -364,16 +377,23 @@ pub(super) fn retry_level_zero(env: &mut Env<'_>, id: Id) {
     resources::invalidate_hot_texture(env, id);
 }
 
-fn uploaded(env: &mut Env<'_>, id: Id, index: u32, rectangle: Rect, outcome: Outcome) -> Outcome {
+fn uploaded(
+    env: &mut ServiceEnv<'_>,
+    id: Id,
+    index: u32,
+    rectangle: Rect,
+    outcome: ServiceOutcome,
+) -> ServiceOutcome {
     match outcome {
-        Outcome::Return(0) if index == 0 => {
+        ServiceOutcome::Return(0) if index == 0 => {
             let outcome = resources::level_zero_written(env, id);
             recording::follow(env, outcome, move |env| next(env, id))
         }
-        Outcome::Return(0) => next(env, id),
-        Outcome::Return(error) => {
+        ServiceOutcome::Return(0) => next(env, id),
+        ServiceOutcome::Return(error) => {
             let mut owner = None;
-            if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id)
+            if let Some(Payload::Resource(r)) =
+                com(env).get_identity_mut(&mut env.services.objects, id)
             {
                 r.levels[index as usize].mark(rectangle);
                 r.levels[index as usize].upload_probe = None;
@@ -386,13 +406,13 @@ fn uploaded(env: &mut Env<'_>, id: Id, index: u32, rectangle: Rect, outcome: Out
                 mark_pending(env, owner, id);
             }
             resources::invalidate_hot_texture(env, id);
-            Outcome::Return(error)
+            ServiceOutcome::Return(error)
         }
-        Outcome::Block {
+        ServiceOutcome::Block {
             wait,
             then,
             allow_time_skip,
-        } => Outcome::Block {
+        } => ServiceOutcome::Block {
             wait,
             allow_time_skip,
             then: Box::new(move |env, resume| {

@@ -91,6 +91,26 @@ impl Volume for OpticalVolume {
     }
 }
 
+/// The contents of the program at DOS path `image`, on whichever drive a
+/// session with these `mounts` sees it.
+pub(super) fn read_image(mounts: &Mounts, prefix: &Path, image: &str) -> Result<Vec<u8>, String> {
+    use adv_nt::path::{Lookup, lookup};
+    let devices = prefix.join("dosdevices");
+    let name = format!(r"\??\{image}").encode_utf16().collect::<Vec<_>>();
+    let found = mounts
+        .lookup(&devices, &name)
+        .unwrap_or_else(|| lookup(&devices, &name));
+    let Ok(Lookup::Found(path)) = found else {
+        return Err(format!("cannot open program {image}"));
+    };
+    // One of Wine's own programs may not have its contents yet.
+    adv_nt::file::bundled::open(&mounts.replacement(&path).unwrap_or(path))
+        .and_then(|file| {
+            adv_nt::file::volume::read_all(mounts, std::os::fd::AsRawFd::as_raw_fd(&file))
+        })
+        .map_err(|e| format!("{image}: {e}"))
+}
+
 /// Drive and mount layout prepared for a Wine session, and its main image.
 pub(super) struct Prepared {
     pub mounts: Mounts,
@@ -180,14 +200,48 @@ fn place(
 /// The folder the options choose for programs on drive C:, made if missing.
 pub(super) fn installation(
     options: &SessionOptions,
+    prefix: &Path,
     drive_c: &Path,
 ) -> Result<Option<Install>, String> {
     let Some(folder) = &options.install_dir else {
         return Ok(None);
     };
+    let win64 = is_win64(prefix);
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    if win64 {
+        std::fs::create_dir_all(folder.join(adv_nt::file::volume::PROGRAM_FILES_X86))
+            .map_err(|e| e.to_string())?;
+    }
     let folder = folder.canonicalize().map_err(|e| e.to_string())?;
-    Ok(Some(Install::chosen(folder, drive_c)))
+    Ok(Some(Install::chosen(folder, drive_c, win64)))
+}
+
+/// Read-only host lookup of a `C:\...` guest path using the same prefix and
+/// install-folder routing as a live session.
+pub fn resolve_guest_c_path(
+    prefix: &Path,
+    drive_c: &Path,
+    install_dir: Option<&Path>,
+    rest: &str,
+) -> Option<PathBuf> {
+    let mut parts = rest.split('\\').filter(|part| !part.is_empty());
+    let first = parts.next()?;
+    let mut found = match install_dir
+        .map(|dir| Install::chosen(dir.to_owned(), drive_c, is_win64(prefix)))
+        .and_then(|chosen| chosen.existing_root(first))
+    {
+        Some(root) => root,
+        None => find_ci_child(drive_c, first)?,
+    };
+    for part in parts {
+        found = find_ci_child(&found, part)?;
+    }
+    Some(found)
+}
+
+/// A prefix whose hive nothing has written yet is not.
+pub(super) fn is_win64(prefix: &Path) -> bool {
+    prefix_arch(prefix).is_ok_and(|arch| arch == PrefixArch::Win64)
 }
 
 /// Drive letters from D: that neither a disc nor `taken` uses.
@@ -208,6 +262,50 @@ pub(super) fn drive_c(config: &Config<'_>, prefix: &Path) -> PathBuf {
     drive.canonicalize().unwrap_or(drive)
 }
 
+/// Whether `root` holds a Wine Mono that both process widths can load.
+pub fn is_mono_runtime(root: &Path) -> bool {
+    root.join("lib/mono/4.5").is_dir()
+        && root.join("bin/libmono-2.0-x86.dll").is_file()
+        && root.join("bin/libmono-2.0-x86_64.dll").is_file()
+}
+
+/// The newest `wine-mono-*` package in `packages`.
+fn mono_package(packages: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(packages)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name
+                .to_str()?
+                .strip_prefix("wine-mono-")?
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let root = entry.path();
+            is_mono_runtime(&root).then_some((version, root))
+        })
+        .max()
+        .map(|(_, root)| root)
+}
+
+/// The Wine Mono the session's programs run on: `chosen`, which is a package
+/// or a folder of them, then the prefix's own, then the distribution's.
+pub fn mono_runtime(
+    chosen: Option<&Path>,
+    dist: Option<&Path>,
+    drive: Option<&Path>,
+) -> Option<PathBuf> {
+    let usable = |root: PathBuf| is_mono_runtime(&root).then_some(root);
+    chosen
+        .and_then(|dir| usable(dir.to_owned()).or_else(|| mono_package(dir)))
+        .or_else(|| usable(drive?.join("windows/mono/mono-2.0")))
+        .or_else(|| mono_package(&dist?.join("share/wine/mono")))?
+        .canonicalize()
+        .ok()
+}
+
 pub(super) fn prepare(
     config: &Config<'_>,
     options: &SessionOptions,
@@ -218,7 +316,7 @@ pub(super) fn prepare(
         network.prepare(|_| true).map_err(|e| e.to_string())?;
     }
     let drive_c = drive_c(config, prefix);
-    let chosen = installation(options, &drive_c)?;
+    let chosen = installation(options, prefix, &drive_c)?;
     let Placement { folder, drive } = place(config, options, &drive_c, chosen.as_ref())?;
     let mut links: Vec<(char, PathBuf)> = Vec::new();
     let directory = folder
@@ -352,6 +450,13 @@ pub(super) fn prepare(
         Some(root.canonicalize().map_err(|e| e.to_string())?)
     };
     let mut mounts = Mounts::new(chosen, root.clone());
+    if let Some(mono) = mono_runtime(
+        options.mono_dir.as_deref(),
+        Some(config.dist),
+        Some(&drive_c),
+    ) {
+        mounts.attach_mono(mono);
+    }
     if let Some(network) = &options.network {
         mounts.attach_network(network.clone());
     }
@@ -434,6 +539,94 @@ mod tests {
             debug: "",
             stdout: None,
         }
+    }
+
+    // spec: WINE-SES-9
+    #[test]
+    fn both_loaders_see_the_same_optional_read_only_mono_runtime() {
+        let root = std::env::temp_dir().join(format!("adv-mono-{}", std::process::id()));
+        let prefix = root.join("prefix");
+        let drive = prefix.join("drive_c");
+        let devices = prefix.join("dosdevices");
+        let exe = drive.join("probe.exe");
+        let config = test_config(&root, &prefix, &exe);
+        std::fs::create_dir_all(&devices).unwrap();
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::write(&exe, []).unwrap();
+        let start = || {
+            prepare(&config, &SessionOptions::default(), &prefix)
+                .unwrap()
+                .mounts
+        };
+        let name = |arch| format!(r"\??\C:\Windows\Mono\mono-2.0\bin\libmono-2.0-{arch}.dll");
+        let lookup = |mounts: &Mounts, arch| {
+            mounts.lookup(&devices, &name(arch).encode_utf16().collect::<Vec<_>>())
+        };
+        assert!(lookup(&start(), "x86").is_none());
+        let package = root.join("share/wine/mono/wine-mono-10.4.1");
+        std::fs::create_dir_all(package.join("lib/mono/4.5")).unwrap();
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        for arch in ["x86", "x86_64"] {
+            std::fs::write(package.join(format!("bin/libmono-2.0-{arch}.dll")), []).unwrap();
+        }
+        let native = start();
+        let mut wow = native.clone();
+        wow.enable_wow64();
+        for (mounts, arch) in [(&native, "x86_64"), (&wow, "x86")] {
+            let Some(Ok(adv_nt::path::Lookup::Found(file))) = lookup(mounts, arch) else {
+                panic!("missing {arch} runtime");
+            };
+            assert!(file.starts_with(package.canonicalize().unwrap()));
+            assert!(mounts.read_only(&file));
+            assert!(
+                mounts
+                    .nt_name(&devices, &file)
+                    .eq_ignore_ascii_case(&name(arch))
+            );
+        }
+        let installed = drive.join("windows/mono/mono-2.0");
+        assert!(!installed.exists());
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::rename(&package, &installed).unwrap();
+        let mounted = start();
+        assert_eq!(
+            mounted.mono_runtime().unwrap(),
+            installed.canonicalize().unwrap()
+        );
+        assert!(mounted.read_only(mounted.mono_runtime().unwrap()));
+
+        // A chosen runtime goes first, whether it is a package or a folder of
+        // them; a broken choice changes nothing.
+        let components = root.join("components");
+        let package = |version: &str| {
+            let package = components.join(format!("wine-mono-{version}"));
+            std::fs::create_dir_all(package.join("lib/mono/4.5")).unwrap();
+            std::fs::create_dir_all(package.join("bin")).unwrap();
+            for arch in ["x86", "x86_64"] {
+                std::fs::write(package.join(format!("bin/libmono-2.0-{arch}.dll")), []).unwrap();
+            }
+            package.canonicalize().unwrap()
+        };
+        let (older, newer) = (package("9.4.0"), package("10.4.1"));
+        std::fs::create_dir_all(components.join("wine-mono-11.0.0/bin")).unwrap();
+        let chosen = |dir: &Path| {
+            let options = SessionOptions {
+                mono_dir: Some(dir.to_owned()),
+                ..Default::default()
+            };
+            let mounts = prepare(&config, &options, &prefix).unwrap().mounts;
+            let mono = mounts.mono_runtime().unwrap().to_owned();
+            assert!(mounts.read_only(&mono));
+            mono
+        };
+        assert_eq!(chosen(&components), newer);
+        assert_eq!(chosen(&older), older);
+        let installed = installed.canonicalize().unwrap();
+        assert_eq!(chosen(&root.join("absent")), installed);
+
+        std::fs::remove_dir_all(&installed).unwrap();
+        assert!(lookup(&start(), "x86").is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // spec: WINE-SES-1, WINE-SES-11, WINE-SES-12, WINE-SES-15

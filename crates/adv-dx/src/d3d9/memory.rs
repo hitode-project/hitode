@@ -5,10 +5,9 @@ pub(super) fn register(registry: &mut Registry) {
     registry.register(available_ABI);
 }
 
-#[win32(d3d9,name="IDirect3DDevice9::GetAvailableTextureMem",level=safe_fail)]
-fn available(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    let valid = env.ext.try_get::<State>().is_some() && device(env, this.addr()).is_some();
-    adv_abi::warn_unavailable(
+pub(super) fn available_op(env: &mut ServiceEnv<'_>, this: u32) -> u32 {
+    let valid = env.ext.try_get::<State>().is_some() && device(env, this).is_some();
+    adv_abi::warn_unavailable_service(
         env,
         "d3d9.dll!IDirect3DDevice9::GetAvailableTextureMem",
         if valid {
@@ -23,6 +22,11 @@ fn available(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
         },
     );
     0
+}
+
+#[win32(d3d9,name="IDirect3DDevice9::GetAvailableTextureMem",level=safe_fail)]
+pub(super) fn available(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
+    env.with_service_env(|env| available_op(env, this.addr()))
 }
 
 #[cfg(test)]

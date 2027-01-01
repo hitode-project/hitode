@@ -12,9 +12,8 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use adv_machine::Env;
-
 use crate::file::information::unix_name;
+use crate::host::Caller;
 use crate::protocol::EnumKeyRequest;
 use crate::server;
 use crate::status;
@@ -265,15 +264,15 @@ struct ProcessMarks {
 
 /// Whether the current machine has an active write journal attached.
 #[inline]
-pub(crate) fn active(env: &Env<'_>) -> bool {
-    env.ext.try_get::<SharedJournal>().is_some()
+pub(crate) fn active(env: &impl Caller) -> bool {
+    env.ext().try_get::<SharedJournal>().is_some()
 }
 
 /// Called after `NtCreateFile` / `NtOpenFile` succeeds on a non-read-only host
 /// file. `information` is `FILE_SUPERSEDED` (0), `FILE_OPENED` (1),
 /// `FILE_CREATED` (2), or `FILE_OVERWRITTEN` (3).
 pub(crate) fn on_open(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     handle: u32,
     host: &Path,
     information: u32,
@@ -287,7 +286,7 @@ pub(crate) fn on_open(
     if !created_or_overwritten && !delete_on_close && !writable_access {
         return;
     }
-    let Some(journal) = env.ext.try_get::<SharedJournal>().cloned() else {
+    let Some(journal) = env.ext().try_get::<SharedJournal>().cloned() else {
         return;
     };
     if delete_on_close {
@@ -304,13 +303,13 @@ pub(crate) fn on_open(
         journal
             .borrow_mut()
             .record_created_or_overwritten(host.to_path_buf(), information == 2);
-        let marks = env.ext.get_or_default::<ProcessMarks>();
+        let marks = env.ext_mut().get_or_default::<ProcessMarks>();
         marks.opened_paths.insert(handle, host.to_path_buf());
         marks.written_handles.insert(handle);
     } else if writable_access {
         // Opening an existing file with GENERIC_WRITE does NOT imply a write;
         // cache its path only so an actual write later avoids a server IPC.
-        env.ext
+        env.ext_mut()
             .get_or_default::<ProcessMarks>()
             .opened_paths
             .insert(handle, host.to_path_buf());
@@ -319,17 +318,17 @@ pub(crate) fn on_open(
 
 /// Called after `NtWriteFile`, `NtWriteFileGather` (with `count > 0`), or
 /// `FILE_END_OF_FILE_INFORMATION` succeeds on a regular file handle.
-pub(crate) fn on_write(env: &mut Env<'_>, handle: u32) {
-    let Some(journal) = env.ext.try_get::<SharedJournal>().cloned() else {
+pub(crate) fn on_write(env: &mut impl Caller, handle: u32) {
+    let Some(journal) = env.ext().try_get::<SharedJournal>().cloned() else {
         return;
     };
-    if let Some(marks) = env.ext.try_get::<ProcessMarks>()
+    if let Some(marks) = env.ext().try_get::<ProcessMarks>()
         && marks.written_handles.contains(&handle)
     {
         return;
     }
     let cached = env
-        .ext
+        .ext()
         .try_get::<ProcessMarks>()
         .and_then(|marks| marks.opened_paths.get(&handle).cloned());
     let path = match cached {
@@ -340,25 +339,25 @@ pub(crate) fn on_write(env: &mut Env<'_>, handle: u32) {
         },
     };
     journal.borrow_mut().record_write(path.clone());
-    let marks = env.ext.get_or_default::<ProcessMarks>();
+    let marks = env.ext_mut().get_or_default::<ProcessMarks>();
     marks.opened_paths.insert(handle, path);
     marks.written_handles.insert(handle);
 }
 
 /// Called after `FILE_RENAME_INFORMATION` succeeds.
 pub(crate) fn on_rename(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     handle: u32,
     old_path: Option<PathBuf>,
     new_path: PathBuf,
 ) {
-    let Some(journal) = env.ext.try_get::<SharedJournal>().cloned() else {
+    let Some(journal) = env.ext().try_get::<SharedJournal>().cloned() else {
         return;
     };
     journal
         .borrow_mut()
         .record_rename(old_path.clone(), new_path.clone());
-    let marks = env.ext.get_or_default::<ProcessMarks>();
+    let marks = env.ext_mut().get_or_default::<ProcessMarks>();
     // Rebase any duplicated handles to the same file or child handles beneath a
     // renamed directory so subsequent writes record against the new path.
     if let Some(ref old) = old_path {
@@ -384,8 +383,8 @@ pub(crate) fn on_rename(
 
 /// Called after `NtDeleteFile` or `FILE_DISPOSITION_INFORMATION` (delete=true)
 /// succeeds on a host path.
-pub(crate) fn on_delete_path(env: &mut Env<'_>, host: PathBuf) {
-    let Some(journal) = env.ext.try_get::<SharedJournal>().cloned() else {
+pub(crate) fn on_delete_path(env: &mut impl Caller, host: PathBuf) {
+    let Some(journal) = env.ext().try_get::<SharedJournal>().cloned() else {
         return;
     };
     journal.borrow_mut().record_delete(host);
@@ -394,7 +393,7 @@ pub(crate) fn on_delete_path(env: &mut Env<'_>, host: PathBuf) {
 /// Captures a pre-mapping baseline for a writable file-backed section BEFORE
 /// `CreateMappingRequest` can extend the backing file.
 pub(crate) fn prepare_writable_section(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     file_handle: u32,
 ) -> Option<MappedCandidate> {
     if !active(env) {
@@ -405,12 +404,12 @@ pub(crate) fn prepare_writable_section(
         return None;
     }
     let baseline = {
-        let journal = env.ext.try_get::<SharedJournal>().map(|j| j.borrow());
+        let journal = env.ext().try_get::<SharedJournal>().map(|j| j.borrow());
         stat_baseline_with_cache(fd.fd, journal.as_deref())?
     };
     drop(fd);
     let cached = env
-        .ext
+        .ext()
         .try_get::<ProcessMarks>()
         .and_then(|marks| marks.opened_paths.get(&file_handle).cloned());
     let path = match cached {
@@ -433,11 +432,11 @@ pub(crate) fn prepare_writable_section(
 /// its pre-section EOF (`section_size > baseline_size`), record the mutation
 /// immediately even if the guest never maps a view.
 pub(crate) fn commit_writable_section(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     candidate: MappedCandidate,
     section_size: u64,
 ) -> Option<usize> {
-    let journal = env.ext.try_get::<SharedJournal>()?;
+    let journal = env.ext().try_get::<SharedJournal>()?;
     let mut journal = journal.borrow_mut();
     if section_size > candidate.baseline_size {
         journal.record_write(candidate.path.clone());
@@ -464,11 +463,11 @@ pub(crate) fn fd_file_id(fd: RawFd) -> Option<(u64, u64)> {
 /// `(dev, ino)` when the mapping handle was opened via `NtOpenSection`,
 /// inherited, or duplicated across processes.
 pub(crate) fn on_map_writable_section(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     candidate: Option<usize>,
     fd_id: Option<(u64, u64)>,
 ) {
-    let Some(journal) = env.ext.try_get::<SharedJournal>() else {
+    let Some(journal) = env.ext().try_get::<SharedJournal>() else {
         return;
     };
     let mut journal = journal.borrow_mut();
@@ -482,14 +481,19 @@ pub(crate) fn on_map_writable_section(
 /// Called after `NtCreateKey` succeeds. Only marks a key volatile when a NEW
 /// key was created with `REG_OPTION_VOLATILE` (reopening an existing persistent
 /// key with `REG_OPTION_VOLATILE` preserves its persistent flag in Wine).
-pub(crate) fn on_registry_create(env: &mut Env<'_>, hkey: u32, options: u32, created_new: bool) {
+pub(crate) fn on_registry_create(
+    env: &mut impl Caller,
+    hkey: u32,
+    options: u32,
+    created_new: bool,
+) {
     if !created_new || options & REG_OPTION_VOLATILE == 0 {
         return;
     }
-    let Some(journal) = env.ext.try_get::<SharedJournal>().cloned() else {
+    let Some(journal) = env.ext().try_get::<SharedJournal>().cloned() else {
         return;
     };
-    env.ext
+    env.ext_mut()
         .get_or_default::<ProcessMarks>()
         .volatile_keys
         .insert(hkey);
@@ -499,11 +503,11 @@ pub(crate) fn on_registry_create(env: &mut Env<'_>, hkey: u32, options: u32, cre
 }
 
 /// Called after `NtSetValueKey` or `NtDeleteValueKey` succeeds.
-pub(crate) fn on_registry_write(env: &mut Env<'_>, hkey: u32) {
-    let Some(journal) = env.ext.try_get::<SharedJournal>().cloned() else {
+pub(crate) fn on_registry_write(env: &mut impl Caller, hkey: u32) {
+    let Some(journal) = env.ext().try_get::<SharedJournal>().cloned() else {
         return;
     };
-    if let Some(marks) = env.ext.try_get::<ProcessMarks>()
+    if let Some(marks) = env.ext().try_get::<ProcessMarks>()
         && (marks.volatile_keys.contains(&hkey) || marks.recorded_keys.contains(&hkey))
     {
         return;
@@ -512,33 +516,33 @@ pub(crate) fn on_registry_write(env: &mut Env<'_>, hkey: u32) {
         return;
     };
     if journal.borrow().is_volatile_registry_key(&path) {
-        env.ext
+        env.ext_mut()
             .get_or_default::<ProcessMarks>()
             .volatile_keys
             .insert(hkey);
         return;
     }
     journal.borrow_mut().record_registry_key(path);
-    env.ext
+    env.ext_mut()
         .get_or_default::<ProcessMarks>()
         .recorded_keys
         .insert(hkey);
 }
 
 /// Called after `NtRenameKey` succeeds.
-pub(crate) fn on_registry_rename(env: &mut Env<'_>, hkey: u32) {
+pub(crate) fn on_registry_rename(env: &mut impl Caller, hkey: u32) {
     if !active(env) {
         return;
     }
-    if let Some(marks) = env.ext.try_get_mut::<ProcessMarks>() {
+    if let Some(marks) = env.ext_mut().try_get_mut::<ProcessMarks>() {
         marks.recorded_keys.remove(&hkey);
     }
     on_registry_write(env, hkey);
 }
 
 /// Releases per-process handle caches after `NtClose` successfully retires `handle`.
-pub(crate) fn forget(env: &mut Env<'_>, handle: u32) {
-    if let Some(marks) = env.ext.try_get_mut::<ProcessMarks>() {
+pub(crate) fn forget(env: &mut impl Caller, handle: u32) {
+    if let Some(marks) = env.ext_mut().try_get_mut::<ProcessMarks>() {
         marks.opened_paths.remove(&handle);
         marks.written_handles.remove(&handle);
         marks.volatile_keys.remove(&handle);
@@ -548,7 +552,7 @@ pub(crate) fn forget(env: &mut Env<'_>, handle: u32) {
 
 /// Synchronizes per-process handle caches across `NtDuplicateObject`.
 pub(crate) fn duplicate_handle(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     src_process: u32,
     src_handle: u32,
     dst_process: u32,
@@ -562,7 +566,7 @@ pub(crate) fn duplicate_handle(
         return;
     }
     let local = dst_handle != 0 && crate::information::current_process(env, dst_process).is_ok();
-    let Some(marks) = env.ext.try_get_mut::<ProcessMarks>() else {
+    let Some(marks) = env.ext_mut().try_get_mut::<ProcessMarks>() else {
         return;
     };
     if local {
@@ -583,7 +587,7 @@ pub(crate) fn duplicate_handle(
 }
 
 /// Queries the full NT path of registry handle `hkey` via `KEY_NAME_INFORMATION`.
-fn query_key_name(env: &mut Env<'_>, hkey: u32) -> Option<String> {
+fn query_key_name(env: &mut impl Caller, hkey: u32) -> Option<String> {
     let mut capacity = 512usize;
     for _ in 0..4 {
         let mut request = EnumKeyRequest {

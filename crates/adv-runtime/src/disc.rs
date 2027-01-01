@@ -1,7 +1,7 @@
 //! What a disc offers before anything runs from it: the programs Explorer
 //! would show its player, and their files, read through the same reader the
 //! guest's drive uses.
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::Path;
 
 /// A disc image opened as drive `letter`.
@@ -26,11 +26,15 @@ impl Disc {
             .map_or("", |drive| drive.label.as_str())
     }
 
+    /// A file; `path` is a DOS path on this drive.
+    pub fn file(&self, path: &str) -> io::Result<impl Read + Seek + use<>> {
+        self.vfs.open_optical_file(path)
+    }
+
     /// A file's contents; `path` is a DOS path on this drive.
     pub fn read(&self, path: &str) -> io::Result<Vec<u8>> {
-        let mut file = self.vfs.open_optical_file(path)?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        self.file(path)?.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 

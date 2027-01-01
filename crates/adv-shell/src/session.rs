@@ -201,14 +201,17 @@ impl Session {
         Self::new_inner(view, options, on_finished, None)
     }
 
-    /// Starts one Wine game on the player's persistent execution owner.
+    /// Starts one Wine game on the player's persistent execution owner, on the
+    /// distribution of `options`, or else the owner's.
     pub fn new_with_execution(
         view: View,
         mut options: Options,
         on_finished: Box<dyn FnOnce(Result<Finished, RunError>)>,
         execution: &crate::Execution,
     ) -> Result<Self, String> {
-        options.wine = Some(execution.distribution.clone());
+        options
+            .wine
+            .get_or_insert_with(|| execution.distribution.clone());
         Self::new_inner(view, options, on_finished, Some(execution))
     }
 
@@ -227,7 +230,9 @@ impl Session {
         on_finished: Box<dyn FnOnce(Result<Finished, RunError>)>,
         execution: &crate::Execution,
     ) -> Result<Self, String> {
-        options.wine = Some(execution.distribution.clone());
+        options
+            .wine
+            .get_or_insert_with(|| execution.distribution.clone());
         let initial = unsafe { OwnedNativeWindow::acquire(window) };
         Self::start(
             view,
@@ -391,7 +396,7 @@ impl Session {
                     Some((environment, dist)) => crate::wine::run_execution(
                         environment,
                         &execution_options,
-                        dist,
+                        execution_options.wine.as_deref().unwrap_or(dist),
                         worker,
                         wake,
                         keys,

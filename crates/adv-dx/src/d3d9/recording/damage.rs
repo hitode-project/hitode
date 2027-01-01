@@ -23,7 +23,11 @@ pub(super) fn full(image: &Image) -> Rect {
         h: image.height(),
     }
 }
-pub(in crate::d3d9) fn bounds(env: &Env<'_>, device: &Device, operation: &Operation) -> Rect {
+pub(in crate::d3d9) fn bounds(
+    env: &ServiceEnv<'_>,
+    device: &Device,
+    operation: &Operation,
+) -> Rect {
     match operation {
         Operation::Clear { rectangle, .. } | Operation::Upload { rectangle, .. } => *rectangle,
         Operation::Copy { region, .. } => *region,
@@ -31,7 +35,7 @@ pub(in crate::d3d9) fn bounds(env: &Env<'_>, device: &Device, operation: &Operat
         _ => Rect::default(),
     }
 }
-fn draw_bounds(env: &Env<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> {
+fn draw_bounds(env: &ServiceEnv<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> {
     use crate::shader::sm::PLACED;
     if d.programmable
         .as_ref()

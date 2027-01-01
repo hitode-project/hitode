@@ -414,9 +414,9 @@ pub(crate) fn create(env: &mut Env<'_>, iid: Iid, outer: u32, output: u32) -> Ou
         },
     );
     let com = state(env).com;
-    let outcome = match com.query::<Obj>(&mut env.sys.objects, canonical, iid) {
+    let outcome = match com.query::<Obj>(&mut env.sys.objects, canonical.into(), iid) {
         Ok(pointer) => {
-            let _ = env.cpu.write_u32(output, pointer);
+            let _ = env.cpu.write_u32(output, pointer as u32);
             S_OK
         }
         Err(_) => E_NOINTERFACE,
@@ -444,9 +444,11 @@ pub(crate) fn inner_query(env: &mut Env<'_>, this: u32, iid: u32, output: u32) -
         return mapper::query(env, graph, iid, output);
     }
     let com = state(env).com;
-    let Ok(pointer) = com.resolve_interface::<Obj>(&mut env.sys.objects, this, requested) else {
+    let Ok(pointer) = com.resolve_interface::<Obj>(&mut env.sys.objects, this.into(), requested)
+    else {
         return Outcome::Return(E_NOINTERFACE);
     };
+    let pointer = pointer as u32;
     let (outer, _) = super::aggregate(env, this).unwrap();
     guest_call(env, outer, 1, vec![], move |env, _| {
         let _ = env.cpu.write_u32(output, pointer);
@@ -460,7 +462,7 @@ pub(crate) fn release_method(env: &mut Env<'_>, this: u32) -> Outcome {
     let graph = canonical(env, this).filter(|c| state(env).graphs.contains_key(c));
     let com = state(env).com;
     let last = graph.is_some_and(|_| {
-        com.identity::<Obj>(&env.sys.objects, this)
+        com.identity::<Obj>(&env.sys.objects, this.into())
             .and_then(|id| com.references(&env.sys.objects, id))
             == Some(1)
     });

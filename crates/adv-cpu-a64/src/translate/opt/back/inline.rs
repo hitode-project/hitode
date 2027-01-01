@@ -79,7 +79,7 @@ impl Emitter<'_> {
         self.body = self.asm.offset();
         if let Some((domain, offer)) = self.domain {
             let prices = (self.asm.label(), self.asm.label());
-            let head = self.func.records[0].eip;
+            let head = super::pc32(self.func.records[0].eip);
             if domain.target().is_none() {
                 self.count(head, super::Counter::RowArrival);
             }
@@ -216,6 +216,7 @@ impl Emitter<'_> {
                     self.asm.emit(ldr(W, out, CPU, runtime::FS_BASE));
                     Host::Register(out)
                 }
+                Source::GsBase => unreachable!("i386 forms have no GS base"),
                 Source::Mxcsr => {
                     let out = self.rd(param);
                     self.asm.emit(ldr(W, out, CPU, runtime::MXCSR));
@@ -560,6 +561,7 @@ impl Emitter<'_> {
     ) {
         let start = self.asm.offset();
         let record = recovery::lower_record(ir, &self.locations);
+        let eip = super::pc32(record.eip);
         self.asm.emit(ldr(X, CPU, RT, CPU_PTR));
         for &(offset, width, value) in &record.frame {
             let src = self.gp_at(numeric(value), T);
@@ -590,7 +592,7 @@ impl Emitter<'_> {
             self.keeps_unmapped_flags(ir.eflags.expect("normal exit has EFLAGS")),
         );
         for group in &record.flag_groups {
-            self.exit_flag_group(group);
+            self.exit_flag_group(group, FLAGS);
         }
         self.parallel_moves(
             record
@@ -628,17 +630,17 @@ impl Emitter<'_> {
                 if record.eip == self.func.records[0].eip {
                     Some(true)
                 } else {
-                    domain.completes_rows_at(record.eip).then_some(false)
+                    domain.completes_rows_at(eip).then_some(false)
                 }
             });
-            probation.exit(&mut self.asm, record.eip, rows);
+            probation.exit(&mut self.asm, eip, rows);
         }
         if leave == Leave::Checkpoint {
             let tier1 = self.asm.label();
             self.asm.emit(ldr(W, T, RT, runtime::DEFERRED));
             self.asm.cbz(W, false, T, tier1);
             self.asm.emit(movz(W, CPU, runtime::Exit::Budget.word(), 0));
-            emit_target(&mut self.asm, record.eip);
+            emit_target(&mut self.asm, eip);
             self.asm.emit_all(&[
                 ldr(X, T, RT, runtime::RESIDENT_CHECKPOINT_EXIT),
                 crate::encode::br(T),
@@ -646,8 +648,8 @@ impl Emitter<'_> {
             self.asm.bind(tier1);
         }
         let point = self.asm.offset();
-        self.links.push((point, record.eip));
-        emit_link_point(&mut self.asm, record.eip, false);
+        self.links.push((point, eip));
+        emit_link_point(&mut self.asm, eip, false);
         self.asm.emit(0); // Bound to the Tier-1 dispatch stub on placement.
         if arrival {
             let transition = emit_link_transition(&mut self.asm, point);
@@ -707,7 +709,8 @@ impl Emitter<'_> {
         }
     }
 
-    fn exit_flag_group(&mut self, group: &FlagGroup<Host>) {
+    /// Replaces the group's bits of the EFLAGS in `flags`.
+    pub(super) fn exit_flag_group(&mut self, group: &FlagGroup<Host>, flags: Reg) {
         let done = self.asm.label();
         let mut arms = group.arms.iter().peekable();
         while let Some((tag, expr)) = arms.next() {
@@ -731,7 +734,7 @@ impl Emitter<'_> {
             for bit in [0, 2, 4, 6, 7, 11] {
                 if group.mask & (1 << bit) != 0 {
                     self.exit_flag_bit(expr, bit);
-                    self.asm.emit(bfi(W, FLAGS, T, bit, 1));
+                    self.asm.emit(bfi(W, flags, T, bit, 1));
                 }
             }
             if arms.peek().is_some() {
@@ -1056,7 +1059,7 @@ pub(super) fn guest(i: u8) -> Reg {
     Reg::new(19 + i)
 }
 
-fn numeric(location: Location<Host>) -> Host {
+pub(super) fn numeric(location: Location<Host>) -> Host {
     match location {
         Location::At(host) | Location::Recipe(Recipe::Eflags(host)) => host,
         Location::Constant(bits) => Host::Constant(u128::from(bits)),

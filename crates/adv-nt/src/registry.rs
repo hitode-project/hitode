@@ -7,7 +7,11 @@ use adv_machine::{Env, Outcome};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::object::{Attributes, read_u32, read_unicode_string, write_bytes, write_u32};
+use crate::host::{Caller, Host, Reply, read_pointer};
+use crate::object::{
+    Attributes, read_handle, read_u32, read_unicode_string, unicode_string, write_bytes,
+    write_handle, write_u32,
+};
 use crate::protocol::{
     CreateKeyRequest, DeleteKeyRequest, DeleteKeyValueRequest, EnumKeyRequest, EnumKeyValueRequest,
     FlushKeyRequest, GetKeyValueRequest, GetTokenSidRequest, OpenKeyRequest, Request,
@@ -128,8 +132,12 @@ impl Values {
     }
 }
 
-fn read_value(env: &mut Env<'_>, key: u32, name: &[u8], limit: usize) -> Result<Value, Error> {
-    if let Some(value) = env.ext.get_or_default::<Values>().get(key, name, limit) {
+fn read_value(env: &mut impl Caller, key: u32, name: &[u8], limit: usize) -> Result<Value, Error> {
+    if let Some(value) = env
+        .ext_mut()
+        .get_or_default::<Values>()
+        .get(key, name, limit)
+    {
         return Ok(value);
     }
     let mut request = GetKeyValueRequest {
@@ -145,11 +153,16 @@ fn read_value(env: &mut Env<'_>, key: u32, name: &[u8], limit: usize) -> Result<
         total: reply.total,
         data,
     };
-    env.ext.get_mut::<Values>().insert(key, name, &value);
+    env.ext_mut().get_mut::<Values>().insert(key, name, &value);
     Ok(value)
 }
 
+/// STATUS_PREDEFINED_HANDLE
+const PREDEFINED_HANDLE: u32 = 0x4000_0016;
 const REG_OPTION_VOLATILE: u32 = 1;
+/// Names a key as given, whichever machine's process asks. The platform's own
+/// settings name the view they mean.
+const KEY_WOW64_64KEY: u32 = 0x100;
 const REG_SZ: i32 = 1;
 const KEY_SET_VALUE: u32 = 2;
 const KEY_CREATE_SUB_KEY: u32 = 4;
@@ -158,7 +171,7 @@ const KEY_CREATE_SUB_KEY: u32 = 4;
 /// for the platform itself. Missing parents are created as lasting keys,
 /// one at a time, as the server creates only the last element of a name.
 pub fn set_volatile_string(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key: &str,
     name: &str,
     value: &str,
@@ -169,7 +182,7 @@ pub fn set_volatile_string(
 
 /// Sets a list of strings, terminated by an additional NUL, for the platform.
 pub fn set_volatile_multi_string(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key: &str,
     name: &str,
     values: &[String],
@@ -184,7 +197,7 @@ pub fn set_volatile_multi_string(
 
 /// Sets typed bytes of a platform-owned volatile value.
 pub fn set_volatile_value(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key: &str,
     name: &str,
     kind: i32,
@@ -208,11 +221,12 @@ pub fn set_volatile_value(
             name: Some(element.encode_utf16().collect()),
         };
         let mut request = CreateKeyRequest {
-            access: if last {
-                KEY_SET_VALUE
-            } else {
-                KEY_CREATE_SUB_KEY
-            },
+            access: KEY_WOW64_64KEY
+                | if last {
+                    KEY_SET_VALUE
+                } else {
+                    KEY_CREATE_SUB_KEY
+                },
             options: if last { REG_OPTION_VOLATILE } else { 0 },
             ..Default::default()
         };
@@ -242,13 +256,19 @@ pub fn set_volatile_value(
     set
 }
 
+/// Opens the key at the full path `key` in the view that the path names.
+pub(crate) fn open_platform(env: &mut impl Caller, key: &str) -> Result<u32, Error> {
+    let path = bytes(&key.encode_utf16().collect::<Vec<_>>());
+    open_named(env, 0, KEY_READ | KEY_WOW64_64KEY, 0, &path)
+}
+
 /// Read a platform-owned setting before a temporary host override.
 pub fn platform_value(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key: &str,
     name: &str,
 ) -> Result<Option<(u32, Vec<u8>)>, Error> {
-    let hkey = match open_for_reading(env, 0, key) {
+    let hkey = match open_platform(env, key) {
         Ok(key) => key,
         Err(Error::Status(status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND)) => {
             return Ok(None);
@@ -266,11 +286,11 @@ pub fn platform_value(
 }
 
 /// Remove a temporary platform setting that had no original value.
-pub fn delete_platform_value(env: &mut Env<'_>, key: &str, name: &str) -> Result<(), Error> {
+pub fn delete_platform_value(env: &mut impl Caller, key: &str, name: &str) -> Result<(), Error> {
     let hkey = open_named(
         env,
         0,
-        KEY_SET_VALUE,
+        KEY_SET_VALUE | KEY_WOW64_64KEY,
         0,
         &bytes(&key.encode_utf16().collect::<Vec<_>>()),
     )?;
@@ -286,34 +306,36 @@ pub fn delete_platform_value(env: &mut Env<'_>, key: &str, name: &str) -> Result
 }
 
 /// NtOpenKey(*key, access, *attributes)
-pub fn open(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    status::finish(open_key(env, args[0], args[1], args[2]))
+pub fn open<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    status::finish(open_key(env, args[0], args[1] as u32, args[2]))
 }
 
 /// NtOpenKeyEx(*key, access, *attributes, options)
-pub fn open_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    status::finish(open_key(env, args[0], args[1], args[2]))
+pub fn open_ex<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    status::finish(open_key(env, args[0], args[1] as u32, args[2]))
 }
 
-fn open_key(env: &mut Env<'_>, key: u32, access: u32, attributes: u32) -> Result<(), Error> {
-    write_u32(env, key, 0)?;
-    if crate::object::read_u32(env, attributes)? != 24 {
+fn open_key(env: &mut impl Host, key: u64, access: u32, attributes: u64) -> Result<(), Error> {
+    write_handle(env, key, 0)?;
+    // OBJECT_ATTRIBUTES is six pointer-sized fields.
+    let size = env.pointer();
+    if u64::from(read_u32(env, attributes)?) != 6 * size {
         return Err(status::INVALID_PARAMETER.into());
     }
-    let name = read_unicode_string(env, crate::object::read_u32(env, attributes + 8)?)?;
-    let opened = open_named(
-        env,
-        crate::object::read_u32(env, attributes + 4)?,
-        access,
-        crate::object::read_u32(env, attributes + 12)?,
-        &bytes(&name),
-    )?;
-    write_u32(env, key, opened)?;
+    let name = read_pointer(env, attributes + 2 * size)?;
+    if env.is_64() && unicode_string(env, name)?.2 & 1 != 0 {
+        return Err(0x8000_0002.into()); // STATUS_DATATYPE_MISALIGNMENT
+    }
+    let name = read_unicode_string(env, name)?;
+    let root = read_handle(env, attributes + size)?;
+    let flags = read_u32(env, attributes + 3 * size)?;
+    let opened = open_named(env, root, access, flags, &bytes(&name))?;
+    write_handle(env, key, opened)?;
     Ok(())
 }
 
 fn open_named(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     parent: u32,
     access: u32,
     attributes: u32,
@@ -332,13 +354,13 @@ fn open_named(
 
 /// Opens key `name` under `parent`, or a full `\Registry` path, for the
 /// platform's own reads.
-pub fn open_for_reading(env: &mut Env<'_>, parent: u32, name: &str) -> Result<u32, Error> {
+pub fn open_for_reading(env: &mut impl Caller, parent: u32, name: &str) -> Result<u32, Error> {
     let name: Vec<u16> = name.encode_utf16().collect();
     open_named(env, parent, KEY_READ, 0, &bytes(&name))
 }
 
 /// The name of subkey `index` of `key`, or `None` past the last one.
-pub fn subkey(env: &mut Env<'_>, key: u32, index: u32) -> Result<Option<Vec<u16>>, Error> {
+pub fn subkey(env: &mut impl Caller, key: u32, index: u32) -> Result<Option<Vec<u16>>, Error> {
     let mut request = EnumKeyRequest {
         hkey: key,
         index: index as i32,
@@ -365,7 +387,7 @@ pub fn subkey(env: &mut Env<'_>, key: u32, index: u32) -> Result<Option<Vec<u16>
 /// The type and data of value `name` of `key`, if it exists and holds at
 /// most `limit` bytes.
 pub fn value(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key: u32,
     name: &str,
     limit: usize,
@@ -394,7 +416,7 @@ pub struct NamedValue {
 /// Value `index` of `key`, or `None` past the last one. Data beyond `limit`
 /// bytes is cut off.
 pub fn value_at(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key: u32,
     index: u32,
     limit: usize,
@@ -428,12 +450,13 @@ pub fn value_at(
 }
 
 /// NtCreateKey(*key, access, *attributes, index, *class, options, *disposition)
-pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn create<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[key, access, attributes, _, class, options, disposition] = args else {
         unreachable!()
     };
+    let [access, options] = [access, options].map(|arg| arg as u32);
     status::finish((|| {
-        write_u32(env, key, 0)?;
+        write_handle(env, key, 0)?;
         let mut attributes = Attributes::read(env, attributes)?;
         if attributes.name.as_ref().is_none_or(Vec::is_empty) && attributes.root == 0 {
             return Err(OBJECT_PATH_SYNTAX_BAD.into());
@@ -455,7 +478,7 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             status::OBJECT_NAME_EXISTS => REG_OPENED_EXISTING_KEY,
             error => return Err(error.into()),
         };
-        write_u32(env, key, reply.hkey)?;
+        write_handle(env, key, reply.hkey)?;
         if disposition != 0 {
             write_u32(env, disposition, created)?;
         }
@@ -470,10 +493,11 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtQueryValueKey(key, *name, class, *info, length, *result_length)
-pub fn query_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query_value<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[key, name, class, info, length, result_length] = args else {
         unreachable!()
     };
+    let [key, class, length] = [key, class, length].map(|arg| arg as u32);
     status::finish((|| {
         let name = read_unicode_string(env, name)?;
         if 2 * name.len() > MAX_VALUE_LENGTH {
@@ -492,7 +516,7 @@ pub fn query_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             + if name_at.is_some() {
                 name.len() as u32
             } else {
-                0
+                0u32
             };
         if let Some(at) = name_at.filter(|_| length > minimum) {
             let count = name.len().min((length - minimum) as usize);
@@ -505,7 +529,7 @@ pub fn query_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         };
         let value = read_value(env, key, &name, limit)?;
         if let Some(at) = data_at {
-            write_bytes(env, info + at, &value.data)?;
+            write_bytes(env, info + u64::from(at), &value.data)?;
         }
         let kind = value.kind;
         let header: Vec<u32> = match class {
@@ -543,10 +567,11 @@ pub fn query_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtSetValueKey(key, *name, index, type, *data, size)
-pub fn set_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn set_value<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[key, name, _, kind, data, size] = args else {
         unreachable!()
     };
+    let [key, kind, size] = [key, kind, size].map(|arg| arg as u32);
     status::finish((|| {
         let name = read_unicode_string(env, name)?;
         if 2 * name.len() > MAX_VALUE_LENGTH {
@@ -554,9 +579,7 @@ pub fn set_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         let name = bytes(&name);
         let mut value = vec![0u8; size as usize];
-        env.cpu
-            .read(data, &mut value)
-            .map_err(|_| status::ACCESS_VIOLATION)?;
+        env.load(data, &mut value)?;
         let mut request = SetKeyValueRequest {
             hkey: key,
             r#type: kind as i32,
@@ -572,7 +595,7 @@ pub fn set_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 
 /// NtNotifyChangeKey(key, event, apc, apc_context, *io, filter, subtree,
 /// *buffer, length, asynchronous)
-pub fn notify_change(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn notify_change<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[
         key,
         event,
@@ -610,7 +633,7 @@ pub fn notify_change(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 /// NtNotifyChangeMultipleKeys(key, count, *attributes, event, apc,
 /// apc_context, *io, filter, subtree, *buffer, length, asynchronous), as
 /// Wine implements it: the other keys, the APC and the buffer are ignored.
-pub fn notify_change_multiple(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn notify_change_multiple<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[
         key,
         _,
@@ -628,6 +651,7 @@ pub fn notify_change_multiple(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     else {
         unreachable!()
     };
+    let [key, event, filter] = [key, event, filter].map(|arg| arg as u32);
     let asynchronous = asynchronous as u8 != 0;
     let event = if asynchronous {
         event
@@ -638,7 +662,7 @@ pub fn notify_change_multiple(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         };
         match server::request(env, &mut request, &[], &mut []) {
             Ok((reply, _)) if reply.header.error == status::SUCCESS => reply.handle,
-            Ok((reply, _)) => return Outcome::Return(reply.header.error),
+            Ok((reply, _)) => return status::done(reply.header.error),
             Err(error) => return status::finish(Err::<(), _>(error)),
         }
     };
@@ -653,15 +677,13 @@ pub fn notify_change_multiple(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     if asynchronous {
         return status::finish(result.and_then(|(reply, _)| status::check(reply.header.error)));
     }
-    let close = move |env: &mut Env<'_>, status: Status| match server::close(env, event) {
-        Ok(()) => Outcome::Return(status),
-        Err(error) => status::finish(Err::<(), _>(error)),
-    };
     match result {
         Ok((reply, _)) if reply.header.error == status::PENDING => {
-            crate::sync::wait_then(env, event, close)
+            crate::sync::wait_then(env, event, move |env, status| {
+                end_notify(env, event, status)
+            })
         }
-        Ok((reply, _)) => close(env, reply.header.error),
+        Ok((reply, _)) => end_notify(env, event, reply.header.error),
         Err(error) => {
             let _ = server::close(env, event);
             status::finish(Err::<(), _>(error))
@@ -669,12 +691,20 @@ pub fn notify_change_multiple(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     }
 }
 
+/// Ends a synchronous notification, whose event is the platform's own.
+fn end_notify<H: Caller>(env: &mut H, event: u32, status: Status) -> Reply<H> {
+    match server::close(env, event) {
+        Ok(()) => status::done(status),
+        Err(error) => status::finish(Err::<(), _>(error)),
+    }
+}
+
 const EVENT_ALL_ACCESS: u32 = 0x1f_0003;
 
 /// NtDeleteKey(key)
-pub fn delete(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn delete<H: Caller>(env: &mut H, args: &[u64]) -> Reply<H> {
     let mut request = DeleteKeyRequest {
-        hkey: args[0],
+        hkey: args[0] as u32,
         ..Default::default()
     };
     status::finish(
@@ -684,9 +714,9 @@ pub fn delete(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtFlushKey(key)
-pub fn flush(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn flush<H: Caller>(env: &mut H, args: &[u64]) -> Reply<H> {
     let mut request = FlushKeyRequest {
-        hkey: args[0],
+        hkey: args[0] as u32,
         ..Default::default()
     };
     status::finish(
@@ -696,8 +726,9 @@ pub fn flush(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtDeleteValueKey(key, *name)
-pub fn delete_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn delete_value<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[key, name] = args else { unreachable!() };
+    let key = key as u32;
     status::finish((|| {
         let name = read_unicode_string(env, name)?;
         if 2 * name.len() > MAX_VALUE_LENGTH {
@@ -715,13 +746,14 @@ pub fn delete_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtEnumerateKey(key, index, class, *info, length, *result_length)
-pub fn enumerate(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn enumerate<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[key, index, class, info, length, result_length] = args else {
         unreachable!()
     };
+    let [key, index, class, length] = [key, index, class, length].map(|arg| arg as u32);
     // Index -1 queries the key itself.
     if index == u32::MAX {
-        return Outcome::Return(NO_MORE_ENTRIES);
+        return status::done(NO_MORE_ENTRIES);
     }
     status::finish(key_information(
         env,
@@ -735,10 +767,11 @@ pub fn enumerate(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtQueryKey(key, class, *info, length, *result_length)
-pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[key, class, info, length, result_length] = args else {
         unreachable!()
     };
+    let [key, class, length] = [key, class, length].map(|arg| arg as u32);
     status::finish(key_information(
         env,
         key,
@@ -753,13 +786,13 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 /// The KEY_*_INFORMATION of subkey `index` of `key`, or of `key` itself
 /// for -1, as Wine's `enumerate_key` lays it out.
 fn key_information(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     key: u32,
     index: i32,
     class: i32,
-    info: u32,
+    info: u64,
     length: u32,
-    result_length: u32,
+    result_length: u64,
 ) -> Result<(), Error> {
     let fixed: u32 = match class {
         KEY_BASIC_INFORMATION => 16,
@@ -778,7 +811,7 @@ fn key_information(
     let mut data = vec![0u8; length.saturating_sub(fixed) as usize];
     let (reply, size) = server::request(env, &mut request, &[], &mut data)?;
     status::check(reply.header.error)?;
-    write_bytes(env, info + fixed, &data[..size])?;
+    write_bytes(env, info + u64::from(fixed), &data[..size])?;
     let (low, high) = (reply.modif as u32, (reply.modif >> 32) as u32);
     let size = size as u32;
     let header: Vec<u32> = match class {
@@ -834,10 +867,11 @@ fn key_information(
 }
 
 /// NtEnumerateValueKey(key, index, class, *info, length, *result_length)
-pub fn enumerate_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn enumerate_value<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[key, index, class, info, length, result_length] = args else {
         unreachable!()
     };
+    let [key, index, class, length] = [key, index, class, length].map(|arg| arg as u32);
     status::finish((|| {
         let fixed: u32 = match class {
             KEY_VALUE_BASIC => 12,
@@ -854,7 +888,7 @@ pub fn enumerate_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let mut data = vec![0u8; length.saturating_sub(fixed) as usize];
         let (reply, size) = server::request(env, &mut request, &[], &mut data)?;
         status::check(reply.header.error)?;
-        write_bytes(env, info + fixed, &data[..size])?;
+        write_bytes(env, info + u64::from(fixed), &data[..size])?;
         let kind = reply.r#type as u32;
         let data_length = size as u32 - reply.namelen.min(size as u32);
         let header: Vec<u32> = match class {
@@ -919,7 +953,7 @@ pub fn rename(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 /// as Wine does. The server reads the hive through the opened guest file.
 pub fn load(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     status::finish((|| {
-        let file = crate::file::open_registry_file(env, args[1])?;
+        let file = crate::file::open_registry_file(env, args[1].into())?;
         let mut attributes = Attributes::read(env, args[0])?;
         attributes.attributes |= OBJ_OPENIF | OBJ_CASE_INSENSITIVE;
         let result = (|| {
@@ -1135,6 +1169,19 @@ impl<'a> Client<'a> {
             hkey = reply.hkey;
         }
         Ok(hkey)
+    }
+
+    /// Whether the registry has `key`.
+    pub fn has_key(&mut self, key: &str) -> Result<bool, Error> {
+        match self.open_key(0, KEY_READ, key) {
+            Ok(hkey) => self.close(hkey).map(|()| true),
+            // Performance data has keys that only the system opens.
+            Err(Error::Status(PREDEFINED_HANDLE)) => Ok(true),
+            Err(Error::Status(status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND)) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Creates a persistent registry key and any missing parents.

@@ -71,9 +71,11 @@ test("failures and nonzero status retain a symptom without creating a crash arch
 
 // spec: REPORT-SAVE-4
 test("a rejected start retains the repair choice without reusing a previous run", () => {
-  for (const recovery of ["permission", "access", "missing", "registry", { id: "vc140-mfc", name: "MFC", dll: "mfc140.dll" }] as const) {
+  for (const recovery of ["permission", "access", "missing", "registry", { id: "wine-x64", name: "Wine x86_64" }, { id: "vc140-mfc", name: "MFC", dll: "mfc140.dll" }] as const) {
     assert.deepEqual(startProblem("local", recovery), { reason: "local", recovery, summary: null, situation: "no_start" });
   }
+  // Repairing another program of the game starts that one again.
+  assert.equal(startProblem("local", { id: "wine-mono", name: "Wine Mono" }, "tool.exe").exe, "tool.exe");
   for (const recovery of ["save-tx", "save-conflict", "sync-error"] as const) {
     assert.deepEqual(startProblem("local", recovery), { reason: "local", recovery, summary: null, situation: "save" });
   }

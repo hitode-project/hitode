@@ -136,7 +136,7 @@ impl Emitter<'_> {
                         // an instruction in place.
                         let r = self.gp(value, T);
                         let high = matches!(self.defs[value.0 as usize], Some(Op::Int(IntOp::Shr, _, k))
-                            if matches!(self.defs[k.0 as usize], Some(Op::Constant(_, 32..))));
+                            if matches!(self.defs[k.0 as usize], Some(Op::Constant(_, 32..64))));
                         if !(r == d && (from == Type::I32 || high)) {
                             self.asm.emit(mov(self.size(out), d, r));
                         }

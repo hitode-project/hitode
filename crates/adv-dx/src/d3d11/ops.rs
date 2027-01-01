@@ -1,7 +1,8 @@
 //! Device-child COM operations.
 use super::object::{Error as ObjectError, Object, PrivateData, Release, Table};
 use super::{caps, desc};
-use adv_abi::{Env, com::Iid};
+use adv_abi::com::Iid;
+use adv_machine::ServiceEnv;
 
 #[derive(Clone, Copy)]
 pub(super) enum Error {
@@ -26,39 +27,44 @@ impl From<ObjectError> for Error {
 }
 
 pub(super) fn object<'a>(
-    env: &'a Env<'_>,
+    env: &'a ServiceEnv<'_>,
     table: Table,
     pointer: u32,
 ) -> Result<&'a Object, Error> {
     table
-        .get(&env.sys.objects, pointer)
+        .get(&env.services.objects, pointer)
         .ok_or(Error::InvalidArgument)
 }
 
 pub(super) fn object_mut<'a>(
-    env: &'a mut Env<'_>,
+    env: &'a mut ServiceEnv<'_>,
     table: Table,
     pointer: u32,
 ) -> Result<&'a mut Object, Error> {
     table
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .ok_or(Error::InvalidArgument)
 }
 
-pub(super) fn query(env: &mut Env<'_>, table: Table, pointer: u32, iid: Iid) -> Result<u32, Error> {
-    Ok(table.query(&mut env.sys.objects, pointer, iid)?)
+pub(super) fn query(
+    env: &mut ServiceEnv<'_>,
+    table: Table,
+    pointer: u32,
+    iid: Iid,
+) -> Result<u32, Error> {
+    Ok(table.query(&mut env.services.objects, pointer, iid)?)
 }
 
-pub(super) fn add_ref(env: &mut Env<'_>, table: Table, pointer: u32) -> Result<u32, Error> {
-    Ok(table.add_ref(&mut env.sys.objects, pointer)?)
+pub(super) fn add_ref(env: &mut ServiceEnv<'_>, table: Table, pointer: u32) -> Result<u32, Error> {
+    Ok(table.add_ref(&mut env.services.objects, pointer)?)
 }
 
-pub(super) fn release(env: &mut Env<'_>, table: Table, pointer: u32) -> Release {
-    table.release(&mut env.sys.objects, pointer)
+pub(super) fn release(env: &mut ServiceEnv<'_>, table: Table, pointer: u32) -> Release {
+    table.release(&mut env.services.objects, pointer)
 }
 
 pub(super) fn related(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     table: Table,
     pointer: u32,
     relation: impl FnOnce(&Object) -> Option<u32>,
@@ -69,7 +75,7 @@ pub(super) fn related(
 }
 
 pub(super) fn set_private(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     table: Table,
     pointer: u32,
     iid: Iid,

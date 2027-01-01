@@ -62,8 +62,13 @@ fn machine() -> (Machine<JitCpu>, u32) {
     let (device, _, _, unused) = super::super::tests::setup(&mut env(&mut machine));
     {
         let mut env = env(&mut machine);
-        if let Some(Some(dead)) = com(&env).release_internal(&mut env.sys.objects, unused) {
-            super::super::destroy(&mut env, dead);
+        if let Some(Some(dead)) = env
+            .ext
+            .get::<State>()
+            .com
+            .release_internal(&mut env.sys.objects, unused)
+        {
+            env.with_service_env(|e| super::super::destroy(e, dead));
         }
     }
     (machine, device)
@@ -94,7 +99,9 @@ fn okay(outcome: Outcome) {
 }
 fn packet<T: bytemuck::Pod>(machine: &mut Machine<JitCpu>, value: T) -> u32 {
     let mut env = env(machine);
-    let address = alloc(&mut env, std::mem::size_of::<T>() as u32).unwrap();
+    let address = env
+        .with_service_env(|e| alloc(e, std::mem::size_of::<T>() as u32))
+        .unwrap();
     GuestPtr::new(address).write(env.cpu, value).unwrap();
     address
 }
@@ -108,12 +115,14 @@ fn texture(machine: &mut Machine<JitCpu>, device: u32, levels: u32, pool: u32) -
     machine.cpu.read_u32(output).unwrap()
 }
 fn views(machine: &mut Machine<JitCpu>, texture: u32) -> Vec<Option<u32>> {
-    resources::resource(&env(machine), texture)
-        .unwrap()
-        .levels
-        .iter()
-        .map(|level| level.surface)
-        .collect()
+    machine.with_service_env(|e| {
+        resources::resource(e, texture)
+            .unwrap()
+            .levels
+            .iter()
+            .map(|level| level.surface)
+            .collect()
+    })
 }
 fn lock(machine: &mut Machine<JitCpu>, texture: u32, level: u32) -> D3DLOCKED_RECT {
     let output = packet(machine, D3DLOCKED_RECT::default());
@@ -187,14 +196,15 @@ fn managed_eviction_retains_cpu_and_mip_aliases_then_restores_real_pixels_and_ca
     ));
     let alias = machine.cpu.read_u32(alias_cell).unwrap();
     let (storage, references, bytes) = {
-        let env = env(&mut machine);
-        let r = resources::resource(&env, first).unwrap();
-        let id = com(&env)
-            .identity::<Payload>(&env.sys.objects, first)
+        let storage =
+            machine.with_service_env(|e| resources::resource(e, first).unwrap().storage) as u32;
+        let com = machine.ext.get::<State>().com;
+        let id = com
+            .identity::<Payload>(&machine.sys.objects, first.into())
             .unwrap();
         let mut bytes = vec![0; 84];
-        env.cpu.read(r.storage, &mut bytes).unwrap();
-        (r.storage, com(&env).references(&env.sys.objects, id), bytes)
+        machine.cpu.read(storage, &mut bytes).unwrap();
+        (storage, com.references(&machine.sys.objects, id), bytes)
     };
     let original = views(&mut machine, first);
     let all_views = machine.ext.get::<Surfaces>().targets.len();
@@ -229,9 +239,7 @@ fn managed_eviction_retains_cpu_and_mip_aliases_then_restores_real_pixels_and_ca
     assert_eq!(machine.ext.get::<Surfaces>().targets.len(), all_views);
     let rollback = views(&mut machine, first);
     assert_eq!(
-        resources::resource(&env(&mut machine), alias)
-            .unwrap()
-            .surface,
+        machine.with_service_env(|e| resources::resource(e, alias).unwrap().surface),
         rollback[1]
     );
     for (level, surface) in rollback.iter().enumerate() {
@@ -250,20 +258,25 @@ fn managed_eviction_retains_cpu_and_mip_aliases_then_restores_real_pixels_and_ca
     assert_eq!(views(&mut machine, ordinary), ordinary_view);
     assert_eq!(machine.ext.get::<Surfaces>().targets.len(), 1);
     {
-        let env = env(&mut machine);
-        let r = resources::resource(&env, first).unwrap();
-        assert_eq!(r.storage, storage);
-        assert_eq!(
-            resources::storage(&env, resources::resource(&env, alias).unwrap()),
-            Some(storage + 64)
-        );
-        assert!(resources::resource(&env, alias).unwrap().surface.is_none());
-        let id = com(&env)
-            .identity::<Payload>(&env.sys.objects, first)
+        let (r_storage, alias_storage, alias_surface_none) = machine.with_service_env(|e| {
+            let r = resources::resource(e, first).unwrap();
+            let alias_r = resources::resource(e, alias).unwrap();
+            (
+                r.storage,
+                resources::storage(e, alias_r),
+                alias_r.surface.is_none(),
+            )
+        });
+        assert_eq!(r_storage, u64::from(storage));
+        assert_eq!(alias_storage, Some(u64::from(storage) + 64));
+        assert!(alias_surface_none);
+        let com = machine.ext.get::<State>().com;
+        let id = com
+            .identity::<Payload>(&machine.sys.objects, first.into())
             .unwrap();
-        assert_eq!(com(&env).references(&env.sys.objects, id), references);
+        assert_eq!(com.references(&machine.sys.objects, id), references);
         let mut after = vec![0; 84];
-        env.cpu.read(storage, &mut after).unwrap();
+        machine.cpu.read(storage, &mut after).unwrap();
         assert_eq!(after, bytes);
     }
     // Cold borrowed aliases still return the existing guest CPU pointer.
@@ -340,14 +353,14 @@ fn managed_eviction_retains_cpu_and_mip_aliases_then_restores_real_pixels_and_ca
     ) else {
         panic!("paused upload must wait")
     };
-    assert!(
-        super::super::device(&env(&mut machine), device)
+    assert!(machine.with_service_env(|e| {
+        super::super::device(e, device)
             .unwrap()
             .hot
             .borrow()
             .texture
             .is_none()
-    );
+    }));
     assert!(matches!(
         call(
             &mut machine,
@@ -387,21 +400,21 @@ fn managed_eviction_retains_cpu_and_mip_aliases_then_restores_real_pixels_and_ca
     drop(pending);
     drop(pause);
     assert!(machine.ext.get::<State>().pending.is_empty());
-    assert!(
-        super::super::device(&env(&mut machine), device)
+    assert!(machine.with_service_env(|e| {
+        super::super::device(e, device)
             .unwrap()
             .hot
             .borrow()
             .texture
             .is_none()
-    );
-    assert!(
-        resources::resource(&env(&mut machine), first)
+    }));
+    assert!(machine.with_service_env(|e| {
+        resources::resource(e, first)
             .unwrap()
             .levels
             .iter()
             .all(|level| level.lock.is_none() && level.dirty.is_some())
-    );
+    }));
     okay(call(
         &mut machine,
         "IDirect3DDevice9::SetTexture",
@@ -412,10 +425,10 @@ fn managed_eviction_retains_cpu_and_mip_aliases_then_restores_real_pixels_and_ca
         "IDirect3DDevice9::SetTexture",
         &[device, 0, 0],
     ));
-    assert_eq!(release(&mut env(&mut machine), alias), 1);
-    assert_eq!(release(&mut env(&mut machine), first), 0);
-    assert_eq!(release(&mut env(&mut machine), second), 0);
-    assert_eq!(release(&mut env(&mut machine), ordinary), 0);
+    assert_eq!(machine.with_service_env(|e| release(e, alias)), 1);
+    assert_eq!(machine.with_service_env(|e| release(e, first)), 0);
+    assert_eq!(machine.with_service_env(|e| release(e, second)), 0);
+    assert_eq!(machine.with_service_env(|e| release(e, ordinary)), 0);
     assert!(machine.ext.get::<Surfaces>().targets.is_empty());
-    assert_eq!(release(&mut env(&mut machine), device), 0);
+    assert_eq!(machine.with_service_env(|e| release(e, device)), 0);
 }

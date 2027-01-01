@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ArchTag, { exeOption } from "./ArchTag.svelte";
   import FontOptions from "./FontOptions.svelte";
   import GameFontFiles from "./GameFontFiles.svelte";
   import GameFontMap from "./GameFontMap.svelte";
@@ -79,10 +80,11 @@
         <span class="t">{t("主程序")}</span>
         <label class="selw mono-sel">
           <span class="sel-label">{form.exe}</span>
+          <ArchTag arch={form.archOf(form.exe)} />
           {@render chevron()}
           <select aria-label={t("主程序")} onchange={(e) => form.setExe(e.currentTarget.value)}>
             {#each form.exes as exe (exe)}
-              <option value={exe} selected={exe === form.exe}>{exe}</option>
+              <option value={exe} selected={exe === form.exe}>{exeOption(exe, form.archOf(exe))}</option>
             {/each}
           </select>
         </label>
@@ -512,6 +514,8 @@
     cursor: pointer;
   }
   .selw.mono-sel {
+    flex-shrink: 1;
+    max-width: 232px;
     font-family: var(--font-mono);
   }
   .selw:has(select:focus-visible) {

@@ -198,7 +198,14 @@ pub(super) fn merge_unresolved_fonts(
     machine: &Machine<Cpu>,
     families: &mut std::collections::BTreeSet<String>,
 ) {
-    if let Some(fonts) = machine.ext.try_get::<crate::wine::fonts::Fonts>() {
+    merge_unresolved_fonts_ext(&machine.ext, families);
+}
+
+pub(super) fn merge_unresolved_fonts_ext(
+    ext: &adv_machine::Ext,
+    families: &mut std::collections::BTreeSet<String>,
+) {
+    if let Some(fonts) = ext.try_get::<crate::wine::fonts::Fonts>() {
         families.extend(fonts.text.unresolved_families().iter().cloned());
     }
 }
@@ -209,7 +216,14 @@ pub(super) fn merge_api_diagnostics(
     machine: &Machine<Cpu>,
     gaps: &mut adv_nt::exception::StubGaps,
 ) {
-    let Some(diagnostics) = machine.ext.try_get::<adv_abi::ApiDiagnostics>() else {
+    merge_api_diagnostics_ext(&machine.ext, gaps);
+}
+
+pub(super) fn merge_api_diagnostics_ext(
+    ext: &adv_machine::Ext,
+    gaps: &mut adv_nt::exception::StubGaps,
+) {
+    let Some(diagnostics) = ext.try_get::<adv_abi::ApiDiagnostics>() else {
         return;
     };
     for api in diagnostics
@@ -467,8 +481,8 @@ impl Session {
     /// that have exited.
     pub fn boundaries(&self) -> adv_nt::counters::Boundaries {
         let mut totals = self.retired_boundaries.clone();
-        self.debug_processes(|machine| {
-            totals.merge(&adv_nt::counters::Boundaries::of(&machine.ext));
+        self.visit_ext(|ext| {
+            totals.merge(&adv_nt::counters::Boundaries::of(ext));
         });
         totals
     }
@@ -564,22 +578,36 @@ impl Session {
     /// processes into `self.stub_gaps`.
     pub fn sync_api_diagnostics(&self) {
         let mut gaps = self.stub_gaps.borrow_mut();
-        self.debug_processes(|machine| merge_api_diagnostics(machine, &mut gaps));
+        self.visit_ext(|ext| merge_api_diagnostics_ext(ext, &mut gaps));
     }
 
     /// The font families the session's processes realized that no installed
     /// face or catalog replacement provides, at most 32 (DEV-FONT-13).
     pub fn unresolved_fonts(&self) -> Vec<String> {
         let mut families = self.retired_fonts.clone();
-        self.debug_processes(|machine| merge_unresolved_fonts(machine, &mut families));
+        self.visit_ext(|ext| merge_unresolved_fonts_ext(ext, &mut families));
         families.into_iter().take(32).collect()
     }
 
-    /// Visit the foreground and parked processes without changing execution state.
+    /// Visit the foreground and parked i386 processes without changing execution state.
     pub fn debug_processes(&self, mut visit: impl FnMut(&Machine<Cpu>)) {
         visit(&self.machine);
+        if let Some(mixed) = &self.mixed {
+            mixed.visit_i386(&mut visit);
+        }
         for machine in self.shared.driver.borrow().parked.values() {
             visit(machine);
+        }
+    }
+
+    /// Visit the host extensions of all live processes in this session.
+    pub(crate) fn visit_ext(&self, mut visit: impl FnMut(&adv_machine::Ext)) {
+        visit(&self.machine.ext);
+        if let Some(mixed) = &self.mixed {
+            mixed.visit_ext(&mut visit);
+        }
+        for machine in self.shared.driver.borrow().parked.values() {
+            visit(&machine.ext);
         }
     }
 }

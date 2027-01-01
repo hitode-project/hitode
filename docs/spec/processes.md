@@ -124,9 +124,11 @@ Before the first completed frame, automatic time skip MAY advance time only when
 Held or executing computations MUST prevent idle and time skip.
 **Verification**: Test
 
-### PROC-CLOCK-2 No time skip in a family
+### PROC-CLOCK-2 Time skip in a family
 
-**Rule**: Once a child process exists, the family MUST disable Ctrl time skip. A waiting process MUST NOT skip the runnable time of another process.
+**Rule**: A waiting process MUST NOT skip the runnable time or deadline of another process.
+In a family with an AMD64 process, only the foreground process MAY advance the clock under PROC-CLOCK-1. Every other live process MUST be idle without a deadline. The foreground MUST inherit the host's time skip and held input policy.
+An i386-only family MUST disable Ctrl time skip once a child process exists.
 **Verification**: Test
 
 ### PROC-CLOCK-3 Clock polling
@@ -150,20 +152,31 @@ An interval that read no clock, saw no event and made no host call besides its y
 CPU spin handoffs MUST leave the context ready and MUST NOT qualify as a polling or idle proof.
 Completed computations MUST contribute their retired instructions to the same accounting as owner execution.
 Direct bodies that read the clock or find the message queue empty MUST record those observations like host calls.
+I386 contexts and AMD64 threads MUST share this proof. AMD64 code MAY count a trace or strip that it leaves early in full.
 **Verification**: Test
 
 ### PROC-CLOCK-6 Timer ticks
 
 **Rule**: In real time, timed waits and waitable timers MUST expire on the first whole guest millisecond at or after their deadline. Display-paced waits MUST keep exact deadlines. Polling rounds MUST end on the next whole millisecond unless they are timeless.
-A round is timeless when every ready context's last interval was quiet and read no clock. It MUST wait only for a delivery or the next deadline.
+A round is timeless when its polls were quiet, read no clock, and returned every ready context to an earlier state. It MUST wait only for a delivery or the next deadline.
+Repeated calls alone MUST NOT prove that return, because a loop that bounds its tries repeats them too. Work or a clock read since the earlier state MUST void it.
 Clock reads are clock system calls and services, RDTSC, and loads from the constant addresses of the shared clock fields.
+Both I386 and AMD64 MUST compare the architectural state of every ready context and witness every stored byte before a round is timeless.
+RDTSC or access to memory with another owner MUST void that proof. Such memory includes the shared clock fields, shared sections and device mappings.
+After a timeless round, every ready context MUST poll again before the next one. Host work since its last poll MUST do the same.
+In a process family, a slice that may have changed what another timeless member polls MUST make that member poll again.
 **Verification**: Test
+
+Both engines run the witnessed lap in Tier 0. Work, a spent instruction allowance or a failed proof returns the thread to translated code. Failed proofs are retried after 16 rounds on I386 and 16 to 1024 rounds on AMD64.
+A failed try of an NT object is a quiet observation only under a witness.
 
 ### PROC-CLOCK-7 Quiet observation rounds
 
 **Rule**: As an alternative to PROC-CLOCK-5, repeated intervals containing only clock reads, empty message peeks and yields MAY wait before 64 repetitions. Every ready context MUST run during the round, with unchanged execution-delivery and object generations. New work or wake-source changes MUST invalidate this proof, preserving clock-tick deadlines and retained wakeups.
 While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-5's full repeated-interval proof.
 **Verification**: Test
+
+I386 and AMD64 test that every ready context yielded before consulting interval histories. New work breaks the quiet proof. Object changes and deliveries also restart the round. Each scheduler chooses its own deadline under PROC-CLOCK-6.
 
 ### PROC-CLOCK-8 Unpaced musica frames
 
@@ -210,6 +223,15 @@ Held input disables pacing. Time skipping retains the full repeated-interval req
 
 **Rule**: When a resumed thread's `Esp` leaves its startup frame unwritable, its whole process MUST end with `STATUS_ACCESS_VIOLATION`, as on Windows. This holds for the main thread and for any other thread. The rest of the session MUST keep running.
 **Verification**: Test
+
+### PROC-CREATE-6 64-bit programs without the Win64 layer
+
+**Rule**: On a distribution without `x86_64-windows` modules, starting a PE32+ executable MUST fail with an error that starts with `missing_component:wine-x64`. A 32-bit program that starts one there MUST see `CreateProcess` fail and MUST keep running. Its session MUST end with that same error when it stops within 300 presented frames.
+**Verification**: Test
+
+The first sentence includes a guest path, such as a disc's setup.
+
+> Note: A launcher shows an error box or ends at once when its game cannot start. A game that starts an optional 64-bit helper, such as a crash handler, plays on.
 
 ## Memory and handles
 

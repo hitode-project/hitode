@@ -5,12 +5,13 @@
 use super::*;
 use crate::argument::CallError;
 use crate::interop::{DcSurface, MemoryDc};
+use crate::win64::ComArena64;
 use adv_abi::{Env, GuestPtr, Handle, Outcome, Registry, win32};
-use adv_cpu::backend::{Backend, Guest, Prot};
-use adv_device::surface::{MemoryView, SurfaceStore};
-use adv_machine::{Ext, Machine};
-mod enumeration;
-mod extras;
+use adv_cpu::backend::{Backend, Prot};
+use adv_device::surface::SurfaceStore;
+use adv_machine::{Ext, Machine, ServiceContinuation, ServiceEnv, ServiceOutcome};
+pub(super) mod enumeration;
+pub(super) mod extras;
 pub(crate) mod modes;
 pub(super) mod palette;
 #[derive(Clone, Copy)]
@@ -23,18 +24,17 @@ pub struct WindowGeometry {
 #[derive(Clone, Copy)]
 pub struct Provider {
     pub dc: MemoryDc,
-    pub memory: for<'a> fn(&'a mut (dyn Guest + 'a)) -> MemoryView<'a, dyn Guest + 'a>,
     /// Resolve a window; zero selects the current presented game window.
     pub window: fn(&Ext, &Objects, u32) -> Option<WindowGeometry>,
     /// Notify the window driver of a submitted DirectDraw frame; `shared` is
     /// true for windowed primaries that share content with GDI (WINE-GFX-11).
     pub submitted: fn(&Ext, u32, u32, bool),
-    pub completed: fn(&mut Env<'_>, u64) -> Option<Outcome>,
+    pub completed: fn(&mut ServiceEnv<'_>, u64) -> Option<ServiceOutcome>,
     /// The DirectDraw object is gone: its windows present their own surfaces.
     pub released: fn(&Ext, u32),
     pub vsync: fn(&Ext) -> Option<(std::time::Duration, std::time::Duration)>,
 }
-type SetWindowRect = fn(&mut Env<'_>, u32, [i32; 4], adv_machine::Continuation) -> Outcome;
+type SetWindowRect = fn(&mut ServiceEnv<'_>, u32, [i32; 4], ServiceContinuation) -> ServiceOutcome;
 pub struct State {
     pub(super) draw: DirectDraw,
     pub(super) provider: Provider,
@@ -60,7 +60,7 @@ impl State {
         self.application_active = active;
     }
 
-    pub(super) fn sync_activation(env: &mut Env<'_>) -> Result<(), CallError> {
+    pub(super) fn sync_activation(env: &mut ServiceEnv<'_>) -> Result<(), CallError> {
         let state = env.ext.get::<Self>();
         if state.draw.display.is_none() {
             return Ok(());
@@ -68,7 +68,10 @@ impl State {
         let Some(active) = (|| {
             let owner = state.draw.exclusive_owner?;
             let identity = *state.draw.device_objects.get(&owner)?;
-            let object = state.draw.com?.get_identity(&env.sys.objects, identity)?;
+            let object = state
+                .draw
+                .com?
+                .get_identity(&env.services.objects, identity)?;
             Some(
                 state.application_active
                     && state
@@ -79,7 +82,7 @@ impl State {
         })() else {
             return Ok(());
         };
-        let memory = (env.ext.get::<Self>().provider.memory)(env.cpu);
+        let memory = crate::surface_memory(env.vm.mem_mut());
         let (state, store) = env.ext.get2_installed_mut::<Self, SurfaceStore>();
         state.draw.sync_activation(store, &memory, active)
     }
@@ -114,8 +117,21 @@ impl State {
     }
 
     fn device(&self, objects: &Objects, pointer: u32) -> Option<u32> {
-        let object = self.draw.com?.get::<ComState>(objects, pointer)?;
+        let object = self.draw.com?.get::<ComState>(objects, pointer.into())?;
         matches!(object.kind, Kind::Device).then_some(object.modern)
+    }
+
+    pub(super) fn clear_released_device(ext: &mut Ext, device: u32) {
+        let state = ext.get_mut::<Self>();
+        if state.binding.is_some_and(|(id, _)| id == device) {
+            state.binding = None;
+        }
+        if let Some((id, surface)) = state.presented
+            && id == device
+        {
+            state.presented = None;
+            (state.provider.released)(ext, surface);
+        }
     }
 }
 
@@ -207,6 +223,20 @@ pub fn install<B: Backend>(
     });
     Ok(entries)
 }
+
+/// Install DirectDraw host state for a pure 64-bit process without 32-bit thunks.
+pub fn install64(ext: &mut adv_machine::Ext, provider: Provider) -> Result<(), String> {
+    ext.insert(State {
+        draw: DirectDraw::new(BTreeMap::new()),
+        provider,
+        binding: None,
+        presented: None,
+        activation: None,
+        set_window_rect: None,
+        application_active: true,
+    });
+    Ok(())
+}
 /// CLSID_DirectDraw and CLSID_DirectDraw7, which assembly binds to [`activate`].
 pub const CLASSES: [[u8; 16]; 2] = [
     [
@@ -217,35 +247,148 @@ pub const CLASSES: [[u8; 16]; 2] = [
     ],
 ];
 pub fn activate(env: &mut Env<'_>, iid: [u8; 16], outer: u32, output: u32) -> Outcome {
-    let provider = env.ext.get::<State>().provider;
-    let result = {
-        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-        let mut memory = (provider.memory)(env.cpu);
-        state
-            .draw
-            .activate(&mut env.sys.objects, store, iid, outer, output, &mut memory)
-    };
-    publish_counters(env);
-    match result {
-        Ok(hr) => Outcome::Return(hr),
-        Err(error) => error.outcome(env),
+    crate::run_service_with(env, |env| {
+        let result = {
+            let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+            let mut memory = crate::surface_memory(env.vm.mem_mut());
+            state.draw.activate(
+                &mut env.services.objects,
+                store,
+                iid,
+                outer,
+                output,
+                &mut memory,
+            )
+        };
+        publish_counters(env);
+        match result {
+            Ok(hr) => ServiceOutcome::Return(hr),
+            Err(error) => error.service_outcome(env, "DirectDraw"),
+        }
+    })
+}
+
+pub(super) fn enter_win64(env: &mut ServiceEnv<'_>, reserve_slots: usize) {
+    if !env.is_64() {
+        return;
+    }
+    if env.ext.get::<State>().draw.win64.is_none() {
+        let dd_methods: Vec<String> = DEVICE_METHODS
+            .iter()
+            .map(|m| format!("IDirectDraw7::{m}"))
+            .collect();
+        let mut old_dd_methods = dd_methods.clone();
+        old_dd_methods[21] = "IDirectDraw::SetDisplayMode".to_owned();
+        let surf_methods: Vec<String> = SURFACE_METHODS
+            .iter()
+            .map(|m| format!("IDirectDrawSurface7::{m}"))
+            .collect();
+        let mut clipper_methods = vec![String::new(); 9];
+        for sig in adv_abi::signature::com_signatures()
+            .iter()
+            .filter(|s| s.module == "IDirectDrawClipper")
+        {
+            let slot = usize::from(sig.com_slot.expect("generated COM signature has a slot"));
+            if slot < clipper_methods.len() {
+                clipper_methods[slot] = format!("IDirectDrawClipper::{}", sig.name);
+            }
+        }
+        let palette_methods: Vec<String> = [
+            "IDirectDrawPalette::QueryInterface",
+            "IDirectDrawPalette::AddRef",
+            "IDirectDrawPalette::Release",
+            "IDirectDrawPalette::GetCaps",
+            "IDirectDrawPalette::GetEntries",
+            "IDirectDrawPalette::Initialize",
+            "IDirectDrawPalette::SetEntries",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let dd = ComArena64::ensure_vtable_dynamic(env, "ddraw.dll", &dd_methods).unwrap_or(0);
+        let old_dd =
+            ComArena64::ensure_vtable_dynamic(env, "ddraw.dll", &old_dd_methods).unwrap_or(0);
+        let surface =
+            ComArena64::ensure_vtable_dynamic(env, "ddraw.dll", &surf_methods).unwrap_or(0);
+        let clipper =
+            ComArena64::ensure_vtable_dynamic(env, "ddraw.dll", &clipper_methods).unwrap_or(0);
+        let palette =
+            ComArena64::ensure_vtable_dynamic(env, "ddraw.dll", &palette_methods).unwrap_or(0);
+        env.ext.get_mut::<State>().draw.win64 = Some(super::Win64Com {
+            dd,
+            old_dd,
+            surface,
+            clipper,
+            palette,
+            spare: Vec::new(),
+            allocated: Vec::new(),
+            freed: Vec::new(),
+        });
+    }
+    let have = env
+        .ext
+        .get::<State>()
+        .draw
+        .win64
+        .as_ref()
+        .map_or(0, |w| w.spare.len());
+    for _ in have..reserve_slots {
+        let Some(slot) = ComArena64::pop_raw_slot(env) else {
+            break;
+        };
+        if let Some(w64) = &mut env.ext.get_mut::<State>().draw.win64 {
+            w64.spare.push(slot);
+        }
     }
 }
-fn publish_counters(env: &mut Env<'_>) {
+
+pub(super) fn leave_win64(env: &mut ServiceEnv<'_>) {
+    if !env.is_64() {
+        return;
+    }
+    let Some((allocated, freed, spare)) =
+        env.ext.get_mut::<State>().draw.win64.as_mut().map(|w64| {
+            (
+                std::mem::take(&mut w64.allocated),
+                std::mem::take(&mut w64.freed),
+                std::mem::take(&mut w64.spare),
+            )
+        })
+    else {
+        return;
+    };
+    for key in allocated {
+        ComArena64::mark_live(env.ext, key);
+    }
+    for key in freed {
+        ComArena64::free_interface(env.ext, key);
+    }
+    for key in spare {
+        ComArena64::push_raw_slot(env.ext, key);
+    }
+}
+
+pub(super) fn publish_counters(env: &mut ServiceEnv<'_>) {
     let draw = &mut env.ext.get_mut::<State>().draw;
     let (com, pending) = (draw.com, std::mem::take(&mut draw.pending_guest));
+    if env.is_64() {
+        return;
+    }
     if let Some(com) = com {
         for id in pending {
-            com.enable_guest(env, id);
+            com.enable_guest_in(env.vm, env.services, id);
         }
     }
 }
 /// Map more guest address space into the store before a surface it cannot
 /// place: as on Windows, system-memory surfaces are bounded by the address
 /// space, not by the store's first mapping. A primary may bring a back buffer.
-fn reserve_surface(env: &mut Env<'_>, desc: u32) -> Result<(), u32> {
-    let provider = env.ext.get::<State>().provider;
-    let read = |env: &mut Env<'_>, offset| (provider.memory)(env.cpu).u32(desc + offset).ok();
+fn reserve_surface(env: &mut ServiceEnv<'_>, desc: u32) -> Result<(), u32> {
+    let read = |env: &mut ServiceEnv<'_>, offset: u32| {
+        crate::surface_memory(env.vm.mem_mut())
+            .u32(desc + offset)
+            .ok()
+    };
     let (caps, width, height) = (read(env, 104), read(env, 12), read(env, 8));
     let store = env.ext.get::<SurfaceStore>();
     let pixels = match (caps, width, height) {
@@ -258,21 +401,51 @@ fn reserve_surface(env: &mut Env<'_>, desc: u32) -> Result<(), u32> {
     // Front objects for the new interfaces come from the same store.
     reserve_arena(env, pixels + 4096)
 }
-fn reserve_arena(env: &mut Env<'_>, needed: u32) -> Result<(), u32> {
+pub(super) fn reserve_arena(env: &mut ServiceEnv<'_>, needed: u32) -> Result<(), u32> {
     const OUT_OF_MEMORY: u32 = 0x8007000e;
+    if env.is_64() {
+        let store = env.ext.get::<SurfaceStore>();
+        if !store.is_wide_arena() {
+            let size = needed.max(4 * 1024 * 1024);
+            let address = env
+                .vm
+                .alloc_storage(size, 4096)
+                .map_err(|_| OUT_OF_MEMORY)?;
+            let store = env.ext.get_mut::<SurfaceStore>();
+            if store.reset_arena_wide(address, u64::from(size)).is_err() {
+                env.vm.free_storage(address);
+                return Err(OUT_OF_MEMORY);
+            }
+            return Ok(());
+        }
+        let Some(growth) = store.arena_growth(needed).filter(|&growth| growth != 0) else {
+            return Ok(());
+        };
+        let address = env
+            .vm
+            .alloc_storage(growth, 4096)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        let store = env.ext.get_mut::<SurfaceStore>();
+        if store.extend_arena_wide(address, u64::from(growth)).is_err() {
+            env.vm.free_storage(address);
+            return Err(OUT_OF_MEMORY);
+        }
+        log::info!(
+            "DirectDraw surface storage grew by {growth} bytes: {:?}",
+            store.arena_usage()
+        );
+        return Ok(());
+    }
     let store = env.ext.get::<SurfaceStore>();
     let Some(growth) = store.arena_growth(needed).filter(|&growth| growth != 0) else {
         return Ok(());
     };
-    let address = env
-        .sys
-        .vm
-        .alloc(env.cpu, growth, Prot::RW)
-        .map_err(|_| OUT_OF_MEMORY)?;
-    let length = env.sys.vm.region(address).unwrap();
+    let (vm, cpu) = env.vm.as_win32_mut().ok_or(OUT_OF_MEMORY)?;
+    let address = vm.alloc(cpu, growth, Prot::RW).map_err(|_| OUT_OF_MEMORY)?;
+    let length = vm.region(address).unwrap();
     let store = env.ext.get_mut::<SurfaceStore>();
     if store.extend_arena(address, length).is_err() {
-        let _ = env.sys.vm.free(env.cpu, address);
+        let _ = vm.free(cpu, address);
         return Err(OUT_OF_MEMORY);
     }
     log::info!(
@@ -281,27 +454,152 @@ fn reserve_arena(env: &mut Env<'_>, needed: u32) -> Result<(), u32> {
     );
     Ok(())
 }
-fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
+pub(super) fn reserve_surface_desc(
+    env: &mut ServiceEnv<'_>,
+    d: &creation::Described,
+) -> Result<(), u32> {
+    let pixels = if d.flags & creation::DDSD_LPSURFACE != 0 && d.memory != 0 {
+        0
+    } else {
+        let store = env.ext.get::<SurfaceStore>();
+        if d.caps[0] & 0x200 != 0 {
+            2 * surface::size(store.width, store.height).unwrap_or(0)
+        } else if d.width != 0 && d.height != 0 {
+            surface::size(d.width, d.height).unwrap_or(0)
+        } else {
+            0
+        }
+    };
+    reserve_arena(env, pixels + 4096)
+}
+
+/// Run a decoded DirectDraw operation with the same activation sync, window
+/// geometry, text-move recording, presentation and frame-pacing hooks as `call`.
+pub(super) fn run_decoded<T>(
+    env: &mut ServiceEnv<'_>,
+    blt_this: Option<u32>,
+    body: impl FnOnce(
+        &mut State,
+        &mut SurfaceStore,
+        &mut Objects,
+        &mut dyn SurfaceMemory,
+    ) -> Result<T, CallError>,
+) -> Result<(T, Option<ServiceOutcome>), CallError> {
+    State::sync_activation(env)?;
+    enter_win64(env, 128);
+    let provider = env.ext.get::<State>().provider;
+    let binding = blt_this.and_then(|this| {
+        let state = env.ext.get::<State>();
+        let primary = env.ext.get::<SurfaceStore>().primary_id();
+        state
+            .draw
+            .surface_id(&env.services.objects, this)
+            .filter(|&sid| Some(sid) == primary)
+            .and_then(|sid| {
+                if let Some(&clipper) = state.draw.surface_clippers.get(&sid) {
+                    return state
+                        .draw
+                        .clipper_windows
+                        .get(&clipper)
+                        .filter(|&&hwnd| hwnd != 0)
+                        .map(|&hwnd| (hwnd, Some(clipper)));
+                }
+                let owner = state.draw.primary_owner?;
+                let device = state
+                    .draw
+                    .com?
+                    .get::<ComState>(&env.services.objects, owner.into())?;
+                device.windowed.then_some((device.focus_window, None))
+            })
+    });
+    let geometry = binding.and_then(|(window, clipper)| {
+        (provider.window)(env.ext, &env.services.objects, window)
+            .map(|geometry| (geometry, clipper))
+    });
+    let recording = crate::text::on_ext(env.ext);
+    let (result, presented, changed, submitted, mut moves) = {
+        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+        let mut memory = crate::surface_memory(env.vm.mem_mut());
+        state.draw.primary_origin = if blt_this.is_some() {
+            geometry.map(|(geometry, _)| geometry.origin)
+        } else {
+            None
+        };
+        if let Some((geometry, clipper)) = geometry {
+            let preserve_primary = store.exclusive_display_mode()
+                || store.primary_id().is_some_and(|primary| {
+                    state.draw.is_flippable(primary) || state.draw.is_exclusive_surface(primary)
+                });
+            if !preserve_primary {
+                store
+                    .configure_window(geometry.width, geometry.height, &mut memory)
+                    .map_err(|error| CallError::Fail(format!("DirectDraw window: {error}")))?;
+            }
+            if let Some(clipper) = clipper {
+                state.draw.configure_clipper(clipper, geometry.origin);
+            }
+        }
+        state.draw.context = env.context;
+        let before = store.stats.presentations;
+        state.draw.text.begin(recording);
+        let result = body(state, store, &mut env.services.objects, &mut memory);
+        if result.is_ok()
+            && state.draw.submitted.is_some()
+            && let Some((geometry, _)) = geometry
+        {
+            state.binding = state.draw.primary_owner.map(|owner| (owner, geometry.hwnd));
+        }
+        (
+            result,
+            store.stats.presentations,
+            store.stats.presentations != before,
+            state.draw.submitted.take(),
+            std::mem::take(&mut state.draw.text),
+        )
+    };
+    leave_win64(env);
+    moves.end_service(env, State::screen_window(env.ext));
+    if std::mem::take(&mut env.ext.get_mut::<State>().draw.showed) {
+        env.services.submit_frame(env.context);
+    }
+    if let Some(surface) = submitted {
+        State::submitted(env.ext, surface);
+    }
+    publish_counters(env);
+    while let Some(dc) = env.ext.get_mut::<State>().draw.discarded_dcs.pop() {
+        (env.ext.get::<State>().provider.dc.discard)(env, dc);
+    }
+    let value = result?;
+    let completed = if changed {
+        (provider.completed)(env, presented)
+    } else {
+        None
+    };
+    Ok((value, completed))
+}
+
+pub(super) fn call_service(env: &mut ServiceEnv<'_>, id: u32, words: &[u32]) -> ServiceOutcome {
     if let Err(error) = State::sync_activation(env) {
-        return error.outcome(env);
+        return error.service_outcome(env, "DirectDraw");
     }
     let provider = env.ext.get::<State>().provider;
     if id == api::COOPERATIVE
         && words[2] == 0x80
-        && (provider.window)(env.ext, &env.sys.objects, words[1]).is_none()
+        && (provider.window)(env.ext, &env.services.objects, words[1]).is_none()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if id == api::CREATE_SURFACE
         && let Err(hr) = reserve_surface(env, words[1])
     {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if id == api::DUPLICATE_SURFACE
         && let Err(hr) = reserve_arena(env, 4096)
     {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
+    enter_win64(env, 128);
     let binding = match id {
         api::COOPERATIVE if words[2] == 8 => Some((words[1], None)),
         api::CLIPPER_SET_HWND if words[2] != 0 => Some((words[2], Some(words[0]))),
@@ -310,7 +608,7 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
             let primary = env.ext.get::<SurfaceStore>().primary_id();
             state
                 .draw
-                .surface_id(&env.sys.objects, words[0])
+                .surface_id(&env.services.objects, words[0])
                 .filter(|&sid| Some(sid) == primary)
                 .and_then(|sid| {
                     if let Some(&clipper) = state.draw.surface_clippers.get(&sid) {
@@ -324,19 +622,23 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
                     // A window-backed primary still uses screen coordinates
                     // when the application has not attached a clipper.
                     let owner = state.draw.primary_owner?;
-                    let device = state.draw.com?.get::<ComState>(&env.sys.objects, owner)?;
+                    let device = state
+                        .draw
+                        .com?
+                        .get::<ComState>(&env.services.objects, owner.into())?;
                     device.windowed.then_some((device.focus_window, None))
                 })
         }
         _ => None,
     };
     let geometry = binding.and_then(|(window, clipper)| {
-        (provider.window)(env.ext, &env.sys.objects, window).map(|geometry| (geometry, clipper))
+        (provider.window)(env.ext, &env.services.objects, window)
+            .map(|geometry| (geometry, clipper))
     });
-    let recording = crate::text::on(env);
+    let recording = crate::text::on_ext(env.ext);
     let (result, presented, changed, submitted, release_front, mut moves) = {
         let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-        let mut memory = (provider.memory)(env.cpu);
+        let mut memory = crate::surface_memory(env.vm.mem_mut());
         // Refresh for each operation; never retain an origin across movement,
         // a mode change, or a different primary owner.
         state.draw.primary_origin = if id == api::BLT {
@@ -354,7 +656,8 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
                 && let Err(error) =
                     store.configure_window(geometry.width, geometry.height, &mut memory)
             {
-                return Outcome::Fail(format!("DirectDraw window: {error}"));
+                leave_win64(env);
+                return ServiceOutcome::Fail(format!("DirectDraw window: {error}"));
             }
             if let Some(clipper) = clipper {
                 state.draw.configure_clipper(clipper, geometry.origin);
@@ -366,7 +669,7 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
         state.draw.text.begin(recording);
         let result = state
             .draw
-            .call(id, words, store, &mut env.sys.objects, &mut memory);
+            .call(id, words, store, &mut env.services.objects, &mut memory);
         if matches!(result, Ok(0))
             && state.draw.submitted.is_some()
             && let Some((geometry, _)) = geometry
@@ -375,7 +678,7 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
         }
         if id == api::COOPERATIVE && matches!(result, Ok(0)) {
             state.binding = state
-                .device(&env.sys.objects, words[0])
+                .device(&env.services.objects, words[0])
                 .map(|device| (device, words[1]));
         }
         let left_exclusive = matches!(result, Ok(0))
@@ -384,7 +687,7 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
                 && state.draw.exclusive_owner.is_none())
                 || (id == api::RESTORE_MODE && !store.exclusive_display_mode()));
         let release_front = if left_exclusive {
-            let device = state.device(&env.sys.objects, words[0]);
+            let device = state.device(&env.services.objects, words[0]);
             if let Some((owner, surface)) = state.presented
                 && device == Some(owner)
             {
@@ -405,9 +708,10 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
             std::mem::take(&mut state.draw.text),
         )
     };
-    moves.end(env, State::screen_window(env.ext));
+    leave_win64(env);
+    moves.end_service(env, State::screen_window(env.ext));
     if std::mem::take(&mut env.ext.get_mut::<State>().draw.showed) {
-        env.sys.submitted_frame();
+        env.services.submit_frame(env.context);
     }
     if let Some(surface) = release_front {
         (provider.released)(env.ext, surface);
@@ -420,31 +724,42 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
         && result.is_ok()
         && let Some(outcome) = (provider.completed)(env, presented)
     {
-        return finish_private_releases(env, outcome);
+        return outcome;
     }
     // WINE-GFX-11. SetWindowPos can reenter DirectDraw, so publish the mode first.
     let state = env.ext.get::<State>();
-    let outcome = if matches!(id, api::DISPLAY_MODE | api::DISPLAY_MODE_OLD)
+    if matches!(id, api::DISPLAY_MODE | api::DISPLAY_MODE_OLD)
         && matches!(result, Ok(0))
         && let Some(place) = state.set_window_rect
         && let Some(com) = state.draw.com
-        && let Some(device) = com.get::<ComState>(&env.sys.objects, words[0])
+        && let Some(device) = com.get::<ComState>(&env.services.objects, words[0].into())
         && state.draw.exclusive_owner == Some(device.device_id)
         && let Some(hwnd) = device.mode_window
     {
         let rect = [0, 0, words[1] as i32, words[2] as i32];
-        place(env, hwnd, rect, Box::new(|_, _| Outcome::Return(0)))
+        place(env, hwnd, rect, Box::new(|_, _| ServiceOutcome::Return(0)))
     } else {
         match result {
-            Ok(value) => Outcome::Return(value),
-            Err(error) => error.outcome(env),
+            Ok(value) => ServiceOutcome::Return(value),
+            Err(error) => error.service_outcome(env, "DirectDraw"),
         }
-    };
+    }
+}
+
+pub(super) fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
+    let outcome = crate::run_service_with(env, |env| call_service(env, id, words));
     finish_private_releases(env, outcome)
 }
 // Surface destruction can happen in Release, DeleteAttachedSurface or D3D7
 // teardown; run guest IUnknown::Release calls outside host borrows.
 pub(super) fn finish_private_releases(env: &mut Env<'_>, outcome: Outcome) -> Outcome {
+    loop {
+        let dc = env.ext.get_mut::<State>().draw.discarded_dcs.pop();
+        let Some(dc) = dc else {
+            break;
+        };
+        env.with_service_env(|env| (env.ext.get::<State>().provider.dc.discard)(env, dc));
+    }
     match outcome {
         Outcome::Call {
             target,
@@ -482,7 +797,7 @@ pub(super) fn finish_private_releases(env: &mut Env<'_>, outcome: Outcome) -> Ou
             let Some(pointer) = env.ext.get_mut::<State>().draw.private_releases.pop() else {
                 return outcome;
             };
-            extras::release_unknown(env, pointer, move |env| {
+            extras::release_unknown(env, pointer as u32, move |env| {
                 finish_private_releases(env, outcome)
             })
         }
@@ -720,13 +1035,13 @@ fn create_surface(
 fn cooperative(env: &mut Env<'_>, this: GuestPtr<()>, arg1: Handle, arg2: u32) -> Outcome {
     call(env, api::COOPERATIVE, &[this.addr(), arg1.0, arg2])
 }
-fn validate_device(env: &Env<'_>, this: u32) -> Result<(), u32> {
-    let state = env.ext.get::<State>();
+pub(super) fn validate_device_objects(ext: &Ext, objects: &Objects, this: u32) -> Result<(), u32> {
+    let state = ext.get::<State>();
     let Some(object) = state
         .draw
         .com
         .as_ref()
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this))
+        .and_then(|com| com.get::<ComState>(objects, this.into()))
         .filter(|object| matches!(object.kind, Kind::Device))
     else {
         return Err(0x88760082); // DDERR_INVALIDOBJECT
@@ -735,6 +1050,9 @@ fn validate_device(env: &Env<'_>, this: u32) -> Result<(), u32> {
         return Err(0x800401f0); // DDERR_NOTINITIALIZED
     }
     Ok(())
+}
+pub(super) fn validate_device(env: &Env<'_>, this: u32) -> Result<(), u32> {
+    validate_device_objects(env.ext, &env.sys.objects, this)
 }
 fn writable_u32(env: &Env<'_>, output: GuestPtr<u32>) -> Result<(), u32> {
     if output.is_null()
@@ -1007,11 +1325,11 @@ fn get_attached(
 }
 #[win32(ddraw, name = "IDirectDrawSurface7::GetDC", level = implement)]
 fn surface_dc(env: &mut Env<'_>, this: GuestPtr<()>, arg1: GuestPtr<()>) -> Outcome {
-    get_dc(env, this.addr(), arg1.addr())
+    crate::run_service_with(env, |env| get_dc(env, this.addr(), arg1.addr()))
 }
 #[win32(ddraw, name = "IDirectDrawSurface7::ReleaseDC", level = implement)]
 fn surface_release_dc(env: &mut Env<'_>, this: GuestPtr<()>, arg1: Handle) -> Outcome {
-    release_dc(env, this.addr(), arg1.0)
+    crate::run_service_with(env, |env| release_dc(env, this.addr(), arg1.0))
 }
 #[win32(ddraw, name = "IDirectDrawSurface7::Restore", level = implement)]
 fn restore(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
@@ -1072,7 +1390,7 @@ fn get_device_identifier(
     let Some(object) = state
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
     else {
         return Outcome::Return(INVALID);
     };
@@ -1113,7 +1431,7 @@ fn get_fourcc_codes(
     let device = state
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
         .filter(|object| matches!(object.kind, Kind::Device));
     if device.is_none() || count.addr() == 0 {
         return Outcome::Return(INVALID);
@@ -1124,8 +1442,8 @@ fn get_fourcc_codes(
     }
 }
 
-fn dc_surface(env: &Env<'_>, sid: u32) -> DcSurface {
-    let surface = &env.ext.get::<SurfaceStore>()[sid];
+fn dc_surface(ext: &Ext, sid: u32) -> DcSurface {
+    let surface = &ext.get::<SurfaceStore>()[sid];
     DcSurface {
         surface: Some(sid),
         pixels: surface.pixels,
@@ -1135,39 +1453,42 @@ fn dc_surface(env: &Env<'_>, sid: u32) -> DcSurface {
         format: surface.format,
     }
 }
-fn get_dc(env: &mut Env<'_>, object: u32, output: u32) -> Outcome {
+fn get_dc(env: &mut ServiceEnv<'_>, object: u32, output: u32) -> ServiceOutcome {
     let state = env.ext.get::<State>();
-    let Some(sid) = state.draw.surface_id(&env.sys.objects, object) else {
-        return Outcome::Return(INVALID);
+    let Some(sid) = state.draw.surface_id(&env.services.objects, object) else {
+        return ServiceOutcome::Return(INVALID);
     };
+    if state.draw.surface_dcs.values().any(|&owner| owner == sid) {
+        return ServiceOutcome::Return(DC_ALREADY_CREATED);
+    }
     if env.ext.get::<SurfaceStore>()[sid].locked.is_some() {
-        return Outcome::Return(BUSY);
+        return ServiceOutcome::Return(BUSY);
     }
     let provider = state.provider;
-    if let Err(error) = (provider.memory)(env.cpu).writable(output, 4) {
-        return CallError::Argument(error).outcome(env);
+    if let Err(error) = crate::surface_memory(env.vm.mem_mut()).writable(output, 4) {
+        return CallError::Argument(error).service_outcome(env, "IDirectDrawSurface7::GetDC");
     }
     {
-        let mut memory = (provider.memory)(env.cpu);
+        let mut memory = crate::surface_memory(env.vm.mem_mut());
         let store = env.ext.get_mut::<SurfaceStore>();
         let full = store[sid].rect();
         if let Err(error) =
             store.cpu_access(sid, full, adv_device::surface::Access::Read, &mut memory)
         {
-            return Outcome::Fail(format!("DirectDraw: {error}"));
+            return ServiceOutcome::Fail(format!("DirectDraw: {error}"));
         }
     }
-    let surface = dc_surface(env, sid);
+    let surface = dc_surface(env.ext, sid);
     (provider.dc.create)(
         env,
         surface,
         Box::new(move |env, result| {
             let dc = match result {
                 Ok(dc) => dc,
-                Err(_) => return Outcome::Return(0x8007000e),
+                Err(_) => return ServiceOutcome::Return(0x8007000e),
             };
             let result = {
-                let mut memory = (provider.memory)(env.cpu);
+                let mut memory = crate::surface_memory(env.vm.mem_mut());
                 memory
                     .writable(output, 4)
                     .and_then(|()| memory.put_u32(output, dc))
@@ -1176,45 +1497,122 @@ fn get_dc(env: &mut Env<'_>, object: u32, output: u32) -> Outcome {
                 return (provider.dc.release)(
                     env,
                     dc,
-                    Box::new(move |env, _| CallError::Argument(error).outcome(env)),
+                    Box::new(move |env, _| {
+                        CallError::Argument(error)
+                            .service_outcome(env, "IDirectDrawSurface7::GetDC")
+                    }),
                 );
             }
             env.ext.get_mut::<State>().draw.surface_dcs.insert(dc, sid);
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }),
     )
 }
-fn release_dc(env: &mut Env<'_>, object: u32, dc: u32) -> Outcome {
+pub(super) fn scanline_state(env: &mut ServiceEnv<'_>, this: u32) -> Result<(bool, u32), u32> {
+    validate_device_objects(env.ext, &env.services.objects, this)?;
+    let vsync = (env.ext.get::<State>().provider.vsync)(env.ext);
+    let height = env.ext.get::<SurfaceStore>().height;
+    let now = env.services.clock.guest_now_us();
+    Ok(crate::pacing::scanline(height, 60, now, vsync))
+}
+
+pub(super) fn device_identifier_value(
+    env: &ServiceEnv<'_>,
+    this: u32,
+    flags: u32,
+) -> Result<adv_abi::types::DDDEVICEIDENTIFIER2, u32> {
+    validate_device_objects(env.ext, &env.services.objects, this)?;
+    if flags & !1 != 0 {
+        return Err(INVALID);
+    }
+    let mut value = adv_abi::types::DDDEVICEIDENTIFIER2::default();
+    let driver = b"adv-ddraw";
+    let description = b"ADV virtual DirectDraw adapter";
+    for (out, byte) in value.szDriver.iter_mut().zip(driver) {
+        *out = *byte as i8;
+    }
+    for (out, byte) in value.szDescription.iter_mut().zip(description) {
+        *out = *byte as i8;
+    }
+    value.liDriverVersion = 1;
+    value.guidDeviceIdentifier = [0x66445641, 0x4e87461b, 0x219a38aa, 0x015eda1e];
+    Ok(value)
+}
+
+pub(super) fn get_dc_with(
+    env: &mut ServiceEnv<'_>,
+    object: u32,
+    on_dc: impl FnOnce(&mut ServiceEnv<'_>, u32, u32) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     let state = env.ext.get::<State>();
-    let Some(sid) = state.draw.surface_id(&env.sys.objects, object) else {
-        return Outcome::Return(INVALID);
+    let Some(sid) = state.draw.surface_id(&env.services.objects, object) else {
+        return ServiceOutcome::Return(INVALID_OBJECT);
     };
+    if state.draw.surface_dcs.values().any(|&owner| owner == sid) {
+        return ServiceOutcome::Return(DC_ALREADY_CREATED);
+    }
+    if env.ext.get::<SurfaceStore>()[sid].locked.is_some() {
+        return ServiceOutcome::Return(BUSY);
+    }
     let provider = state.provider;
-    let surface = dc_surface(env, sid);
+    {
+        let mut memory = crate::surface_memory(env.vm.mem_mut());
+        let store = env.ext.get_mut::<SurfaceStore>();
+        let full = store[sid].rect();
+        if let Err(error) =
+            store.cpu_access(sid, full, adv_device::surface::Access::Read, &mut memory)
+        {
+            return ServiceOutcome::Fail(format!("DirectDraw: {error}"));
+        }
+    }
+    let surface = dc_surface(env.ext, sid);
+    (provider.dc.create)(
+        env,
+        surface,
+        Box::new(move |env, result| {
+            let dc = match result {
+                Ok(dc) => dc,
+                Err(_) => return ServiceOutcome::Return(0x8007000e),
+            };
+            on_dc(env, sid, dc)
+        }),
+    )
+}
+
+pub(super) fn release_dc(env: &mut ServiceEnv<'_>, object: u32, dc: u32) -> ServiceOutcome {
+    let state = env.ext.get::<State>();
+    let Some(sid) = state.draw.surface_id(&env.services.objects, object) else {
+        return ServiceOutcome::Return(INVALID);
+    };
+    if state.draw.surface_dcs.get(&dc) != Some(&sid) {
+        return ServiceOutcome::Return(INVALID);
+    }
+    let provider = state.provider;
+    let surface = dc_surface(env.ext, sid);
     (provider.dc.flush)(
         env,
         dc,
         surface,
         Box::new(move |env, result| {
             if result.is_err() {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
             (provider.dc.release)(
                 env,
                 dc,
                 Box::new(move |env, result| {
                     if result.is_err() {
-                        return Outcome::Return(INVALID);
+                        return ServiceOutcome::Return(INVALID);
                     }
                     env.ext.get_mut::<State>().draw.surface_dcs.remove(&dc);
                     let store = env.ext.get::<SurfaceStore>();
-                    if store.primary_id() == Some(sid) && crate::text::on(env) {
+                    if store.primary_id() == Some(sid) && crate::text::on_ext(env.ext) {
                         crate::text::SurfaceMove::shown(&store[sid], store[sid].rect())
-                            .note(env, State::screen_window(env.ext));
+                            .note_service(env, State::screen_window(env.ext));
                     }
                     let (present_result, serial) = {
                         let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                        let mut memory = (provider.memory)(env.cpu);
+                        let mut memory = crate::surface_memory(env.vm.mem_mut());
                         let full = store[sid].rect();
                         let access = store
                             .cpu_access(sid, full, adv_device::surface::Access::Write, &mut memory)
@@ -1233,7 +1631,7 @@ fn release_dc(env: &mut Env<'_>, object: u32, dc: u32) -> Outcome {
                         (present, store.stats.presentations)
                     };
                     if let Err(error) = present_result {
-                        return Outcome::Fail(format!("DirectDraw: {error}"));
+                        return ServiceOutcome::Fail(format!("DirectDraw: {error}"));
                     }
                     if env.ext.get::<SurfaceStore>().primary_id() == Some(sid) {
                         State::submitted(env.ext, sid);
@@ -1241,7 +1639,7 @@ fn release_dc(env: &mut Env<'_>, object: u32, dc: u32) -> Outcome {
                             return outcome;
                         }
                     }
-                    Outcome::Return(0)
+                    ServiceOutcome::Return(0)
                 }),
             )
         }),

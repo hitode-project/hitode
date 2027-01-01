@@ -718,13 +718,18 @@ fn create_counted(
         }
     }
     let com = state(env).com;
-    let Some(id) = com.create(&mut env.sys.objects, block, faces[0].iids()[0], value) else {
+    let Some(id) = com.create(
+        &mut env.sys.objects,
+        block.into(),
+        faces[0].iids()[0],
+        value,
+    ) else {
         free(env, block);
         return Err(E_OUTOFMEMORY);
     };
     for (&face, &pointer) in faces.iter().zip(&pointers) {
         for &iid in face.iids() {
-            if !com.register_interface(&mut env.sys.objects, id, iid, pointer) {
+            if !com.register_interface(&mut env.sys.objects, id, iid, pointer.into()) {
                 release(env, block);
                 return Err(E_OUTOFMEMORY);
             }
@@ -732,7 +737,12 @@ fn create_counted(
     }
     if aggregated {
         let inner = *pointers.last().unwrap();
-        if !com.register_separate(&mut env.sys.objects, id, adv_os::com::IUNKNOWN, inner) {
+        if !com.register_separate(
+            &mut env.sys.objects,
+            id,
+            adv_os::com::IUNKNOWN,
+            inner.into(),
+        ) {
             release(env, block);
             return Err(E_OUTOFMEMORY);
         }
@@ -745,18 +755,20 @@ fn create_counted(
 /// Canonical (IUnknown) pointer of a host object, given any of its faces.
 pub(crate) fn canonical(env: &Env<'_>, pointer: u32) -> Option<u32> {
     let state = env.ext.try_get::<State>()?;
-    let id = state.com.identity::<Obj>(&env.sys.objects, pointer)?;
-    state.com.canonical(&env.sys.objects, id)
+    let id = state
+        .com
+        .identity::<Obj>(&env.sys.objects, pointer.into())?;
+    state.com.canonical(&env.sys.objects, id).map(|p| p as u32)
 }
 
 pub(crate) fn payload<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Obj> {
     let state = env.ext.try_get::<State>()?;
-    state.com.get::<Obj>(&env.sys.objects, pointer)
+    state.com.get::<Obj>(&env.sys.objects, pointer.into())
 }
 
 pub(crate) fn payload_mut<'a>(env: &'a mut Env<'_>, pointer: u32) -> Option<&'a mut Obj> {
     let com = env.ext.try_get::<State>()?.com;
-    com.get_mut::<Obj>(&mut env.sys.objects, pointer)
+    com.get_mut::<Obj>(&mut env.sys.objects, pointer.into())
 }
 
 pub(crate) fn add_ref(env: &mut Env<'_>, pointer: u32) -> u32 {
@@ -770,7 +782,7 @@ pub(crate) fn add_ref(env: &mut Env<'_>, pointer: u32) -> u32 {
         .unwrap_or(pointer);
     state
         .com
-        .add_ref::<Obj>(&mut env.sys.objects, owner)
+        .add_ref::<Obj>(&mut env.sys.objects, owner.into())
         .unwrap_or(0)
 }
 
@@ -788,7 +800,7 @@ pub(crate) fn release(env: &mut Env<'_>, pointer: u32) -> u32 {
     }
     let com = state.com;
     let canonical = canonical(env, pointer);
-    let Some(released) = com.release::<Obj>(&mut env.sys.objects, pointer) else {
+    let Some(released) = com.release::<Obj>(&mut env.sys.objects, pointer.into()) else {
         return 0;
     };
     if released.references == 0
@@ -802,7 +814,7 @@ pub(crate) fn release(env: &mut Env<'_>, pointer: u32) -> u32 {
         }
         // All faces share one block, which starts at the canonical pointer.
         if let Some(&first) = destroyed.interfaces.iter().min() {
-            free(env, first);
+            free(env, first as u32);
         }
     }
     released.references
@@ -861,7 +873,7 @@ fn destroyed_object(env: &mut Env<'_>, canonical: u32, value: &Obj) {
 /// Keep a host object alive without a guest-visible reference.
 pub(crate) fn retain_internal(env: &mut Env<'_>, pointer: u32) -> bool {
     let com = state(env).com;
-    let Some(id) = com.identity::<Obj>(&env.sys.objects, pointer) else {
+    let Some(id) = com.identity::<Obj>(&env.sys.objects, pointer.into()) else {
         return false;
     };
     com.retain_internal(&mut env.sys.objects, id)
@@ -870,12 +882,12 @@ pub(crate) fn retain_internal(env: &mut Env<'_>, pointer: u32) -> bool {
 /// Drop a reference from [`retain_internal`].
 pub(crate) fn release_internal(env: &mut Env<'_>, pointer: u32) {
     let com = state(env).com;
-    if let Some(id) = com.identity::<Obj>(&env.sys.objects, pointer)
+    if let Some(id) = com.identity::<Obj>(&env.sys.objects, pointer.into())
         && let Some(Some(destroyed)) = com.release_internal::<Obj>(&mut env.sys.objects, id)
     {
         destroyed_object(env, pointer, &destroyed.value);
         if let Some(&first) = destroyed.interfaces.iter().min() {
-            free(env, first);
+            free(env, first as u32);
         }
     }
 }
@@ -905,10 +917,10 @@ pub(crate) fn last_reference(env: &Env<'_>, this: u32) -> Option<u32> {
         Obj::Filter => object,
         Obj::Pin => state.pins.get(&object)?.filter,
         // An enumerator holds its filter.
-        Obj::EnumPins { filter, .. } if last(object) => *filter,
+        Obj::EnumPins { filter, .. } if last(object.into()) => *filter,
         _ => return None,
     };
-    last(filter).then_some(filter)
+    last(filter.into()).then_some(filter)
 }
 
 fn dispatch(env: &mut Env<'_>) -> Outcome {
@@ -1068,9 +1080,10 @@ pub(crate) fn query_interface(env: &mut Env<'_>, this: u32, iid: u32, output: u3
         return E_NOINTERFACE;
     }
     let com = state(env).com;
-    let resolved = com.resolve_interface::<Obj>(&mut env.sys.objects, this, requested);
+    let resolved = com.resolve_interface::<Obj>(&mut env.sys.objects, this.into(), requested);
     match resolved {
         Ok(pointer) => {
+            let pointer = pointer as u32;
             if add_ref(env, pointer) == 0 {
                 return E_OUTOFMEMORY;
             }

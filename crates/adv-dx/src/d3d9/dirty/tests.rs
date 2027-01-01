@@ -70,7 +70,9 @@ fn okay(outcome: Outcome) {
 }
 fn packet<T: bytemuck::Pod>(m: &mut Machine<JitCpu>, value: T) -> u32 {
     let mut e = env(m);
-    let pointer = alloc(&mut e, std::mem::size_of::<T>() as u32).unwrap();
+    let pointer = e
+        .with_service_env(|e| alloc(e, std::mem::size_of::<T>() as u32))
+        .unwrap();
     GuestPtr::new(pointer).write(e.cpu, value).unwrap();
     pointer
 }
@@ -105,11 +107,12 @@ fn unlock(m: &mut Machine<JitCpu>, texture: u32, level: u32) -> Outcome {
     call(m, "IDirect3DTexture9::UnlockRect", &[texture, level])
 }
 fn image(m: &mut Machine<JitCpu>, texture: u32, level: usize) -> Image {
-    let e = env(m);
-    let surface = resources::resource(&e, texture).unwrap().levels[level]
-        .surface
-        .unwrap();
-    e.ext.get::<Surfaces>().targets[&surface].image.clone()
+    let surface = m.with_service_env(|e| {
+        resources::resource(e, texture).unwrap().levels[level]
+            .surface
+            .unwrap()
+    });
+    m.ext.get::<Surfaces>().targets[&surface].image.clone()
 }
 fn pixels(m: &mut Machine<JitCpu>, image: &Image) -> Vec<u8> {
     super::super::tests::flush_recordings(&mut env(m));
@@ -174,7 +177,11 @@ fn system_memory_dirty_metadata_is_shared_and_bad_rectangles_do_not_mark_or_allo
     ] {
         let rect = packet(&mut m, rect);
         let e = env(&mut m);
-        if let Some(Payload::Resource(r)) = com(&e).get_mut::<Payload>(&mut e.sys.objects, texture)
+        if let Some(Payload::Resource(r)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get_mut::<Payload>(&mut e.sys.objects, texture.into())
         {
             for level in &mut r.levels {
                 level.dirty = None;
@@ -184,13 +191,13 @@ fn system_memory_dirty_metadata_is_shared_and_bad_rectangles_do_not_mark_or_allo
             add_rect(&mut m, texture, rect),
             Outcome::Return(INVALID)
         ));
-        assert!(
-            resources::resource(&env(&mut m), texture)
+        assert!(m.with_service_env(|e| {
+            resources::resource(e, texture)
                 .unwrap()
                 .levels
                 .iter()
                 .all(|level| level.dirty.is_none())
-        );
+        }));
     }
     for (this, rect) in [(texture, 1), (texture, 0x551000), (device, 0), (0, 0)] {
         assert!(matches!(
@@ -201,18 +208,18 @@ fn system_memory_dirty_metadata_is_shared_and_bad_rectangles_do_not_mark_or_allo
     let locked = lock(&mut m, texture, 0, partial, 0x8000);
     m.cpu.write(locked.pBits, &[1, 2, 3, 4]).unwrap();
     okay(add_rect(&mut m, texture, partial));
-    assert!(
-        resources::resource(&env(&mut m), texture)
+    assert!(m.with_service_env(|e| {
+        resources::resource(e, texture)
             .unwrap()
             .levels
             .iter()
             .all(|level| level.dirty.is_some())
-    );
-    assert!(
-        resources::resource(&env(&mut m), texture).unwrap().levels[0]
+    }));
+    assert!(m.with_service_env(|e| {
+        resources::resource(e, texture).unwrap().levels[0]
             .lock
             .is_some()
-    );
+    }));
     okay(unlock(&mut m, texture, 0));
     okay(add_rect(&mut m, texture, 0));
     assert_eq!(m.sys.objects.object_count(), objects);
@@ -223,7 +230,7 @@ fn system_memory_dirty_metadata_is_shared_and_bad_rectangles_do_not_mark_or_allo
         aliases
     );
     assert!(m.ext.get::<Surfaces>().targets.is_empty());
-    assert_eq!(release(&mut env(&mut m), texture), 0);
+    assert_eq!(m.with_service_env(|e| release(e, texture)), 0);
     let mut registry = Registry::default();
     register(&mut registry);
     assert_eq!(
@@ -245,7 +252,7 @@ fn managed_no_dirty_lock_defers_explicit_updates_until_unlock_and_no_mark_keeps_
     let (mut m, device) = machine(true);
     let texture = texture(&mut m, device, 1, 1);
     let target = image(&mut m, texture, 0);
-    let storage = resources::resource(&env(&mut m), texture).unwrap().storage;
+    let storage = m.with_service_env(|e| resources::resource(e, texture).unwrap().storage) as u32;
     let mut expected = [0x11u8, 0x22, 0x33, 0x44].repeat(16);
     m.cpu.write(storage, &expected).unwrap();
     okay(add_rect(&mut m, texture, 0));
@@ -279,13 +286,13 @@ fn managed_no_dirty_lock_defers_explicit_updates_until_unlock_and_no_mark_keeps_
     );
     okay(unlock(&mut m, texture, 0));
     assert_eq!(pixels(&mut m, &target), expected);
-    assert!(
-        resources::resource(&env(&mut m), texture)
+    assert!(m.with_service_env(|e| {
+        resources::resource(e, texture)
             .unwrap()
             .levels
             .iter()
             .all(|level| level.dirty.is_none() && level.lock.is_none())
-    );
+    }));
 
     let locked = lock(&mut m, texture, 0, 0, 0x8000);
     m.cpu.write(locked.pBits, &[7; 4]).unwrap();
@@ -300,7 +307,7 @@ fn managed_no_dirty_lock_defers_explicit_updates_until_unlock_and_no_mark_keeps_
     let before = submissions(&m);
     okay(unlock(&mut m, texture, 0));
     assert_eq!(submissions(&m), before, "READONLY must not auto-mark");
-    assert_eq!(release(&mut env(&mut m), texture), 0);
+    assert_eq!(m.with_service_env(|e| release(e, texture)), 0);
     assert!(m.ext.get::<Surfaces>().targets.is_empty());
 }
 
@@ -331,30 +338,33 @@ fn mip_dirty_expansion_waits_for_last_lock_and_failed_storage_read_can_be_retrie
             vec![value; (4usize >> level).pow(2) * 4]
         );
     }
-    let storage = resources::resource(&env(&mut m), texture).unwrap().storage;
+    let storage = m.with_service_env(|e| resources::resource(e, texture).unwrap().storage) as u32;
     lock(&mut m, texture, 0, 0, 0);
     let page = storage & !4095;
     m.cpu.protect(page, 4096, Prot(0)).unwrap();
     okay(unlock(&mut m, texture, 0));
     assert!(matches!(
-        dirty::flush(&mut env(&mut m), texture),
-        Outcome::Return(INVALID)
+        m.with_service_env(|e| dirty::flush(e, texture)),
+        ServiceOutcome::Return(INVALID)
     ));
-    assert!(
-        resources::resource(&env(&mut m), texture).unwrap().levels[0]
+    assert!(m.with_service_env(|e| {
+        resources::resource(e, texture).unwrap().levels[0]
             .dirty
             .is_some()
-    );
+    }));
     m.cpu.protect(page, 4096, Prot::RW).unwrap();
-    okay(dirty::flush(&mut env(&mut m), texture));
-    assert!(
-        resources::resource(&env(&mut m), texture)
+    assert!(matches!(
+        m.with_service_env(|e| dirty::flush(e, texture)),
+        ServiceOutcome::Return(0)
+    ));
+    assert!(m.with_service_env(|e| {
+        resources::resource(e, texture)
             .unwrap()
             .levels
             .iter()
             .all(|level| level.dirty.is_none() && level.lock.is_none())
-    );
-    assert_eq!(release(&mut env(&mut m), texture), 0);
+    }));
+    assert_eq!(m.with_service_env(|e| release(e, texture)), 0);
 }
 
 #[test]
@@ -367,10 +377,13 @@ fn partial_locks_upload_only_their_rectangle_and_scale_to_sublevels() {
     okay(unlock(&mut m, texture, 0));
     okay(unlock(&mut m, texture, 1));
     okay(unlock(&mut m, texture, 2));
-    okay(dirty::flush(&mut env(&mut m), texture));
+    assert!(matches!(
+        m.with_service_env(|e| dirty::flush(e, texture)),
+        ServiceOutcome::Return(0)
+    ));
     // Bytes outside the locked rectangle change too, but only the rectangle
     // is marked, so the GPU keeps the earlier texels around it.
-    let storage = resources::resource(&env(&mut m), texture).unwrap().storage;
+    let storage = m.with_service_env(|e| resources::resource(e, texture).unwrap().storage) as u32;
     m.cpu.write(storage, &[0x55; 64]).unwrap();
     let rect = packet(
         &mut m,
@@ -382,19 +395,18 @@ fn partial_locks_upload_only_their_rectangle_and_scale_to_sublevels() {
         },
     );
     lock(&mut m, texture, 0, rect, 0);
-    {
-        let e = env(&mut m);
-        let levels = &resources::resource(&e, texture).unwrap().levels;
+    m.with_service_env(|e| {
+        let levels = &resources::resource(e, texture).unwrap().levels;
         let rect = |x, y, w, h| Some(Rect { x, y, w, h });
         assert_eq!(levels[0].dirty, rect(1, 1, 2, 1));
         assert_eq!(levels[1].dirty, rect(0, 0, 2, 1));
         assert_eq!(levels[2].dirty, rect(0, 0, 1, 1));
-    }
+    });
     okay(unlock(&mut m, texture, 0));
     let mut expected = [0x11; 64];
     expected[(4 + 1) * 4..(4 + 3) * 4].fill(0x55);
     assert_eq!(pixels(&mut m, &target), expected);
-    assert_eq!(release(&mut env(&mut m), texture), 0);
+    assert_eq!(m.with_service_env(|e| release(e, texture)), 0);
 }
 
 #[test]
@@ -402,7 +414,7 @@ fn busy_upload_preserves_new_marks_and_cancellation_releases_only_the_reservatio
     let (mut m, device) = machine(true);
     let texture = texture(&mut m, device, 1, 1);
     let target = image(&mut m, texture, 0);
-    let storage = resources::resource(&env(&mut m), texture).unwrap().storage;
+    let storage = m.with_service_env(|e| resources::resource(e, texture).unwrap().storage) as u32;
     m.cpu.write(storage, &[0x66; 64]).unwrap();
     super::super::tests::force_recording_limit(&mut env(&mut m), device);
     let pause = adv_device::gpu::test_support::pause_submissions(
@@ -410,24 +422,28 @@ fn busy_upload_preserves_new_marks_and_cancellation_releases_only_the_reservatio
     )
     .unwrap();
     okay(add_rect(&mut m, texture, 0));
-    let Outcome::Block { then, .. } = dirty::flush(&mut env(&mut m), texture) else {
+    let ServiceOutcome::Block { then, .. } = m.with_service_env(|e| dirty::flush(e, texture))
+    else {
         panic!("paused GPU must wait");
     };
     okay(add_rect(&mut m, texture, 0)); // Must survive the older pending upload.
-    assert!(
-        resources::resource(&env(&mut m), texture).unwrap().levels[0]
+    assert!(m.with_service_env(|e| {
+        resources::resource(e, texture).unwrap().levels[0]
             .dirty
             .is_some()
-    );
+    }));
     drop(pause);
     assert!(super::super::pump(&mut m).unwrap());
-    okay(then(&mut env(&mut m), Resume::Woke(WakeReason::Signaled)));
+    assert!(matches!(
+        m.with_service_env(|e| then(e, Resume::Woke(WakeReason::Signaled))),
+        ServiceOutcome::Return(0)
+    ));
     assert_eq!(pixels(&mut m, &target), [0x66; 64]);
-    assert!(
-        resources::resource(&env(&mut m), texture).unwrap().levels[0]
+    assert!(m.with_service_env(|e| {
+        resources::resource(e, texture).unwrap().levels[0]
             .dirty
             .is_none()
-    );
+    }));
     assert!(m.ext.get::<State>().pending.is_empty());
     let objects = m.sys.objects.object_count();
     super::super::tests::force_recording_limit(&mut env(&mut m), device);
@@ -436,21 +452,23 @@ fn busy_upload_preserves_new_marks_and_cancellation_releases_only_the_reservatio
     )
     .unwrap();
     okay(add_rect(&mut m, texture, 0));
-    let outcome = dirty::flush(&mut env(&mut m), texture);
-    assert!(matches!(outcome, Outcome::Block { .. }));
+    let outcome = m.with_service_env(|e| dirty::flush(e, texture));
+    assert!(matches!(outcome, ServiceOutcome::Block { .. }));
     super::super::cancel_pending(&mut m);
     drop(outcome);
     drop(pause);
-    {
-        let e = env(&mut m);
-        let r = resources::resource(&e, texture).unwrap();
+    m.with_service_env(|e| {
+        let r = resources::resource(e, texture).unwrap();
         assert!(r.levels[0].dirty.is_some());
         assert!(r.levels[0].lock.is_none());
-    }
+    });
     assert_eq!(m.sys.objects.object_count(), objects);
     assert!(m.ext.get::<State>().pending.is_empty());
-    okay(dirty::flush(&mut env(&mut m), texture));
-    assert_eq!(release(&mut env(&mut m), texture), 0);
+    assert!(matches!(
+        m.with_service_env(|e| dirty::flush(e, texture)),
+        ServiceOutcome::Return(0)
+    ));
+    assert_eq!(m.with_service_env(|e| release(e, texture)), 0);
 }
 
 /// A 4x4 opaque X8R8G8B8 target installed as the device back buffer.
@@ -473,26 +491,39 @@ fn attach_target(m: &mut Machine<JitCpu>, device_pointer: u32) -> Image {
     };
     {
         let e = env(m);
-        let owner = com(&e)
-            .identity::<Payload>(&e.sys.objects, device_pointer)
+        let owner = e
+            .ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.sys.objects, device_pointer.into())
             .unwrap();
         let back = e
             .sys
             .objects
-            .hosts_in::<adv_abi::com::ComObject<Payload>>(com(&e).namespace())
+            .hosts_in::<adv_abi::com::ComObject<Payload>>(e.ext.get::<State>().com.namespace())
             .find_map(|(id, _)| {
-                matches!(com(&e).get_identity(&e.sys.objects, id),
+                matches!(e.ext.get::<State>().com.get_identity(&e.sys.objects, id),
                 Some(Payload::Resource(r)) if r.kind == Kind::Surface)
                 .then_some(id)
             })
             .unwrap();
-        if let Some(Payload::Resource(r)) = com(&e).get_identity_mut(&mut e.sys.objects, back) {
+        if let Some(Payload::Resource(r)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut e.sys.objects, back)
+        {
             r.surface = Some(target_surface);
             r.desc.Format = 22;
             r.desc.Width = 4;
             r.desc.Height = 4;
         }
-        if let Some(Payload::Device(d)) = com(&e).get_identity_mut(&mut e.sys.objects, owner) {
+        if let Some(Payload::Device(d)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut e.sys.objects, owner)
+        {
             d.chain.surface = target_surface;
             d.chain.back_buffer = Some(back);
             d.hot.borrow_mut().fixed.target_changed(4, 4);
@@ -570,7 +601,7 @@ fn draws_sample_the_last_unlocked_contents_of_a_locked_texture() {
         "IDirect3DDevice9::SetTexture",
         &[device_pointer, 0, 0],
     ));
-    assert_eq!(release(&mut env(&mut m), texture), 0);
+    assert_eq!(m.with_service_env(|e| release(e, texture)), 0);
 }
 
 #[test]
@@ -671,7 +702,7 @@ fn argb_font_coverage_survives_managed_upload_and_typed_draw_while_rgbx_is_opaqu
             "IDirect3DDevice9::SetTexture",
             &[device_pointer, 0, 0],
         ));
-        assert_eq!(release(&mut env(&mut m), texture), 0);
+        assert_eq!(m.with_service_env(|e| release(e, texture)), 0);
     }
 }
 
@@ -685,10 +716,7 @@ fn packed_argb_mip_and_surface_alias_locks_share_two_byte_storage_and_deferred_u
         &[device, 4, 4, 3, 0, 26, 1, output, 0],
     ));
     let texture = m.cpu.read_u32(output).unwrap();
-    let levels = resources::resource(&env(&mut m), texture)
-        .unwrap()
-        .levels
-        .clone();
+    let levels = m.with_service_env(|e| resources::resource(e, texture).unwrap().levels.clone());
     assert_eq!(
         levels.iter().map(|level| level.offset).collect::<Vec<_>>(),
         [0, 32, 40]
@@ -699,7 +727,8 @@ fn packed_argb_mip_and_surface_alias_locks_share_two_byte_storage_and_deferred_u
         assert_eq!(locked.Pitch, (width * 2) as i32);
         assert_eq!(
             locked.pBits,
-            resources::resource(&env(&mut m), texture).unwrap().storage + levels[level].offset
+            m.with_service_env(|e| resources::resource(e, texture).unwrap().storage) as u32
+                + levels[level].offset
         );
         m.cpu
             .write(locked.pBits, &[0x23, 0x81].repeat((width * width) as usize))
@@ -771,8 +800,8 @@ fn packed_argb_mip_and_surface_alias_locks_share_two_byte_storage_and_deferred_u
     ));
     let desc: adv_abi::types::D3DSURFACE_DESC = GuestPtr::new(desc_output).read(&m.cpu).unwrap();
     assert_eq!((desc.Format, desc.Width, desc.Height), (26, 4, 4));
-    assert_eq!(release(&mut env(&mut m), alias), 1);
-    assert_eq!(release(&mut env(&mut m), texture), 0);
+    assert_eq!(m.with_service_env(|e| release(e, alias)), 1);
+    assert_eq!(m.with_service_env(|e| release(e, texture)), 0);
 }
 
 #[test]
@@ -804,7 +833,7 @@ fn packed_argb_rejects_render_targets_and_keeps_offscreen_guest_locks_packed() {
         },
     );
     let locked_output = packet(&mut m, D3DLOCKED_RECT::default());
-    let storage = resources::resource(&env(&mut m), surface).unwrap().storage;
+    let storage = m.with_service_env(|e| resources::resource(e, surface).unwrap().storage) as u32;
     okay(call(
         &mut m,
         "IDirect3DSurface9::LockRect",
@@ -827,7 +856,7 @@ fn packed_argb_rejects_render_targets_and_keeps_offscreen_guest_locks_packed() {
     okay(call(&mut m, "IDirect3DSurface9::UnlockRect", &[surface]));
     assert!(m.ext.get::<State>().pending.is_empty());
     assert!(m.ext.get::<State>().transfers.is_empty());
-    assert_eq!(release(&mut env(&mut m), surface), 0);
+    assert_eq!(m.with_service_env(|e| release(e, surface)), 0);
 }
 
 #[test]
@@ -879,11 +908,8 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
         &[device, 4, 4, 3, 0, 28, 1, output, 0],
     ));
     let texture = m.cpu.read_u32(output).unwrap();
-    let storage = resources::resource(&env(&mut m), texture).unwrap().storage;
-    let levels = resources::resource(&env(&mut m), texture)
-        .unwrap()
-        .levels
-        .clone();
+    let storage = m.with_service_env(|e| resources::resource(e, texture).unwrap().storage) as u32;
+    let levels = m.with_service_env(|e| resources::resource(e, texture).unwrap().levels.clone());
     assert_eq!(
         levels.iter().map(|level| level.offset).collect::<Vec<_>>(),
         [0, 16, 20]
@@ -942,7 +968,7 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
     okay(unlock(&mut m, texture, 0));
     // Let the acquired surface reference be the texture's sole public owner;
     // the fixture's three-reference ceiling leaves room for normal binding.
-    assert_eq!(release(&mut env(&mut m), texture), 1);
+    assert_eq!(m.with_service_env(|e| release(e, texture)), 1);
 
     // A driver may pad A8 rows. The conversion consumes alpha bytes only and
     // restores one guest byte per pixel, irrespective of canonical RGB.
@@ -981,12 +1007,22 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
     };
     {
         let e = env(&mut m);
-        let owner = com(&e).identity::<Payload>(&e.sys.objects, device).unwrap();
-        let back = com(&e).get_identity(&e.sys.objects, owner).and_then(|payload| {
+        let owner = e
+            .ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.sys.objects, device.into())
+            .unwrap();
+        let back = e.ext.get::<State>().com.get_identity(&e.sys.objects, owner).and_then(|payload| {
             if let Payload::Device(d) = payload { d.chain.back_buffer } else { None }
-        }).unwrap_or_else(|| e.sys.objects.hosts_in::<adv_abi::com::ComObject<Payload>>(com(&e).namespace())
-            .find_map(|(id, _)| matches!(com(&e).get_identity(&e.sys.objects, id), Some(Payload::Resource(r)) if r.kind == Kind::Surface && r.container.is_none()).then_some(id)).unwrap());
-        if let Some(Payload::Resource(r)) = com(&e).get_identity_mut(&mut e.sys.objects, back) {
+        }).unwrap_or_else(|| e.sys.objects.hosts_in::<adv_abi::com::ComObject<Payload>>(e.ext.get::<State>().com.namespace())
+            .find_map(|(id, _)| matches!(e.ext.get::<State>().com.get_identity(&e.sys.objects, id), Some(Payload::Resource(r)) if r.kind == Kind::Surface && r.container.is_none()).then_some(id)).unwrap());
+        if let Some(Payload::Resource(r)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut e.sys.objects, back)
+        {
             r.surface = Some(target_surface);
             r.desc.Format = 21;
             r.desc.Pool = 0;
@@ -994,7 +1030,12 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
             r.desc.Width = 4;
             r.desc.Height = 4;
         }
-        if let Some(Payload::Device(d)) = com(&e).get_identity_mut(&mut e.sys.objects, owner) {
+        if let Some(Payload::Device(d)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut e.sys.objects, owner)
+        {
             d.chain.surface = target_surface;
             d.chain.back_buffer = Some(back);
             d.hot.borrow_mut().fixed.target_changed(4, 4);
@@ -1051,14 +1092,11 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
                 &[device],
             ));
             assert!(
-                resources::resource(&env(&mut m), alias)
-                    .unwrap()
-                    .surface
-                    .is_none()
+                m.with_service_env(|e| resources::resource(e, alias).unwrap().surface.is_none())
             );
             assert_eq!(
-                resources::resource(&env(&mut m), texture).unwrap().storage,
-                storage
+                m.with_service_env(|e| resources::resource(e, texture).unwrap().storage),
+                u64::from(storage)
             );
         }
         okay(call(
@@ -1066,11 +1104,12 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
             "IDirect3DDevice9::SetTexture",
             &[device, 0, texture],
         ));
-        let e = env(&mut m);
-        assert_eq!(
-            resources::resource(&e, alias).unwrap().surface,
-            resources::resource(&e, texture).unwrap().levels[0].surface
-        );
+        m.with_service_env(|e| {
+            assert_eq!(
+                resources::resource(e, alias).unwrap().surface,
+                resources::resource(e, texture).unwrap().levels[0].surface
+            );
+        });
         okay(call(
             &mut m,
             "IDirect3DDevice9::Clear",
@@ -1104,9 +1143,9 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
     assert_eq!(m.cpu.read_u32(output).unwrap(), 0);
     assert!(m.ext.get::<State>().pending.is_empty());
     assert!(m.ext.get::<State>().transfers.is_empty());
-    assert_eq!(release(&mut env(&mut m), alias), 0);
-    assert_eq!(release(&mut env(&mut m), factory), 0);
-    assert_eq!(release(&mut env(&mut m), device), 0);
+    assert_eq!(m.with_service_env(|e| release(e, alias)), 0);
+    assert_eq!(m.with_service_env(|e| release(e, factory)), 0);
+    assert_eq!(m.with_service_env(|e| release(e, device)), 0);
     assert!(m.ext.get::<Surfaces>().targets.is_empty());
 }
 
@@ -1120,7 +1159,7 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     m.cpu.write(locked_small.pBits, &[0x33u8; 64]).unwrap();
     okay(unlock(&mut m, small, 0));
     assert_eq!(
-        resources::resource(&env(&mut m), small).unwrap().levels[0].upload_probe,
+        m.with_service_env(|e| resources::resource(e, small).unwrap().levels[0].upload_probe),
         None
     );
 
@@ -1132,7 +1171,7 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     ));
     let large = m.cpu.read_u32(output).unwrap();
     assert_eq!(
-        resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe,
+        m.with_service_env(|e| resources::resource(e, large).unwrap().levels[0].upload_probe),
         None
     );
 
@@ -1141,16 +1180,24 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     assert_eq!(locked.Pitch, 256);
     m.cpu.write(locked.pBits, &pattern).unwrap();
     okay(unlock(&mut m, large, 0));
-    okay(dirty::flush(&mut env(&mut m), large));
-    let probe1 = resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe;
+    assert!(matches!(
+        m.with_service_env(|e| dirty::flush(e, large)),
+        ServiceOutcome::Return(0)
+    ));
+    let probe1 =
+        m.with_service_env(|e| resources::resource(e, large).unwrap().levels[0].upload_probe);
     assert!(probe1.is_some());
 
     pattern.fill(0x22);
     let locked = lock(&mut m, large, 0, 0, 0);
     m.cpu.write(locked.pBits, &pattern).unwrap();
     okay(unlock(&mut m, large, 0));
-    okay(dirty::flush(&mut env(&mut m), large));
-    let probe2 = resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe;
+    assert!(matches!(
+        m.with_service_env(|e| dirty::flush(e, large)),
+        ServiceOutcome::Return(0)
+    ));
+    let probe2 =
+        m.with_service_env(|e| resources::resource(e, large).unwrap().levels[0].upload_probe);
     assert!(probe2.is_some() && probe2 != probe1);
 
     // Byte offset 48 lies between sample probe windows 0 and 1.
@@ -1158,9 +1205,12 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     let locked = lock(&mut m, large, 0, 0, 0);
     m.cpu.write(locked.pBits, &pattern).unwrap();
     okay(unlock(&mut m, large, 0));
-    okay(dirty::flush(&mut env(&mut m), large));
+    assert!(matches!(
+        m.with_service_env(|e| dirty::flush(e, large)),
+        ServiceOutcome::Return(0)
+    ));
     assert_eq!(
-        resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe,
+        m.with_service_env(|e| resources::resource(e, large).unwrap().levels[0].upload_probe),
         probe2
     );
     let img = image(&mut m, large, 0);
@@ -1178,14 +1228,17 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     let locked = lock(&mut m, large, 0, partial, 0);
     m.cpu.write(locked.pBits, &[0x44u8; 32 * 4]).unwrap();
     okay(unlock(&mut m, large, 0));
-    okay(dirty::flush(&mut env(&mut m), large));
+    assert!(matches!(
+        m.with_service_env(|e| dirty::flush(e, large)),
+        ServiceOutcome::Return(0)
+    ));
     assert_eq!(
-        resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe,
+        m.with_service_env(|e| resources::resource(e, large).unwrap().levels[0].upload_probe),
         None
     );
 
-    assert_eq!(release(&mut env(&mut m), small), 0);
-    assert_eq!(release(&mut env(&mut m), large), 0);
+    assert_eq!(m.with_service_env(|e| release(e, small)), 0);
+    assert_eq!(m.with_service_env(|e| release(e, large)), 0);
 }
 
 // spec: GFX-SAMPLER-3, DEV-UPDATE-4
@@ -1285,5 +1338,5 @@ fn repeated_unlock_and_add_dirty_rect_coalesce_until_bind_and_preserve_locked_dr
         "IDirect3DDevice9::SetTexture",
         &[device_pointer, 0, 0],
     ));
-    assert_eq!(release(&mut env(&mut m), tex), 0);
+    assert_eq!(m.with_service_env(|e| release(e, tex)), 0);
 }

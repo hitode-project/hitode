@@ -14,42 +14,7 @@ mod wine {
     ));
 }
 
-const IMAGE: &[u8] = include_bytes!("../../adv-os/tests/fixtures/optical.iso");
-
-/// Append authored PE files to the fixture's Joliet root without changing its
-/// original files. Both endian copies of the volume and record sizes agree.
-fn with_modules(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    fn both(bytes: &mut [u8], value: u32) {
-        bytes[..4].copy_from_slice(&value.to_le_bytes());
-        bytes[4..8].copy_from_slice(&value.to_be_bytes());
-    }
-    let mut image = IMAGE.to_vec();
-    let mut at = 21 * 2048;
-    while image[at] != 0 {
-        at += image[at] as usize;
-    }
-    let template = image[21 * 2048 + 68..21 * 2048 + 102].to_vec();
-    for (name, contents) in files {
-        let lba = image.len() / 2048;
-        image.extend_from_slice(contents);
-        image.resize(image.len().next_multiple_of(2048), 0);
-        let name: Vec<_> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        let length = 34 + name.len();
-        image[at..at + 34].copy_from_slice(&template);
-        image[at] = length as u8;
-        both(&mut image[at + 2..at + 10], lba as u32);
-        both(&mut image[at + 10..at + 18], contents.len() as u32);
-        image[at + 32] = name.len() as u8;
-        image[at + 33..at + 33 + name.len()].copy_from_slice(&name);
-        image[at + length - 1] = 0;
-        at += length;
-    }
-    let sectors = (image.len() / 2048) as u32;
-    for sector in [16, 17] {
-        both(&mut image[sector * 2048 + 80..sector * 2048 + 88], sectors);
-    }
-    image
-}
+include!("fixtures/optical.rs");
 
 // spec: DEV-DISC-1, DEV-DISC-3, DEV-DISC-4, DEV-DISC-6, DEV-DISC-7, WINE-SES-1, WINE-SES-4, WINE-SES-9, WINE-SES-10, WINE-SES-15
 #[test]
@@ -294,7 +259,7 @@ fn cabinet(files: &[(&str, &[u8])]) -> Vec<u8> {
     cab
 }
 
-// spec: WINE-SES-10, WINE-SES-12, WINE-SES-14
+// spec: WINE-SES-10, WINE-SES-12, WINE-SES-14, WINE-SES-15
 #[test]
 fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
     let wine::Wine { dist, probes } = wine::wine();
@@ -347,41 +312,115 @@ fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
             text
         };
 
-    // No game folder: the setup's own directory on the disc is where it starts.
-    let output = std::fs::File::create(root.join("setup")).unwrap();
+    // A 32-bit setup has places of its own.
+    let software = r"Software\\Wow6432Node";
     let mut host = Host::default();
-    let setup = SessionOptions {
-        cdroms: vec![('D', root.join("disc.iso"))],
-        program: Some(Program {
-            output: Some(output.as_raw_fd()),
-            ..Program::new(Image::Guest(r"D:\SETUP.EXE".into())) // privacy: allow authored guest optical path
-        }),
-        ..SessionOptions::default()
-    };
-    run(&mut host, None, &setup, "setup-stdout");
-    let text = std::fs::read_to_string(root.join("setup")).unwrap();
-    assert!(
-        text.contains("stage_exit=0") && text.contains("msiexec=ok"),
-        "{text}"
-    );
-    let installed = prefix.join("drive_c/Program Files/Probe Vendor/Probe Game");
-    assert_eq!(
-        std::fs::read(installed.join("readme.txt")).unwrap(),
-        b"from a cabinet"
-    );
-    assert_eq!(
-        std::fs::read(installed.join("data.bin")).unwrap(),
-        [7; 3000]
-    );
-    let system = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
-    assert!(
-        system.contains(r"[Software\\Probe Vendor\\Probe Game]"),
-        "{system}"
-    );
-    assert!(
-        system.contains(r"[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProbeGame]")
-    );
-    // Its uninstall entry tells where it went.
+    // First in the prefix, then in a folder the player chose.
+    for install_dir in [None, Some(root.join("chosen"))] {
+        let options = || SessionOptions {
+            install_dir: install_dir.clone(),
+            ..SessionOptions::default()
+        };
+        // No game folder: the setup's own directory on the disc is where it starts.
+        let output = std::fs::File::create(root.join("setup")).unwrap();
+        let setup = SessionOptions {
+            cdroms: vec![('D', root.join("disc.iso"))],
+            program: Some(Program {
+                output: Some(output.as_raw_fd()),
+                ..Program::new(Image::Guest(r"D:\SETUP.EXE".into())) // privacy: allow authored guest optical path
+            }),
+            ..options()
+        };
+        run(&mut host, None, &setup, "setup-stdout");
+        let text = std::fs::read_to_string(root.join("setup")).unwrap();
+        assert!(
+            text.contains("stage_exit=0") && text.contains("msiexec=ok"),
+            "{text}"
+        );
+        let programs = match &install_dir {
+            None => prefix.join("drive_c/Program Files (x86)"),
+            Some(folder) => folder.join("Program Files (x86)"),
+        };
+        let installed = programs.join("Probe Vendor/Probe Game");
+        assert_eq!(
+            std::fs::read(installed.join("readme.txt")).unwrap(),
+            b"from a cabinet"
+        );
+        assert_eq!(
+            std::fs::read(installed.join("data.bin")).unwrap(),
+            [7; 3000]
+        );
+        let system = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+        assert!(
+            system.contains(&format!(r"[{software}\\Probe Vendor\\Probe Game]")),
+            "{system}"
+        );
+        assert!(system.contains(&format!(
+            r"[{software}\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProbeGame]"
+        )));
+        // Its uninstall entry tells where it went.
+        let config = Config {
+            dist: &dist,
+            prefix: &prefix,
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: None,
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let found = host.installed(&config, &options()).unwrap();
+        assert!(
+            found.iter().any(|program| program.name == "Probe Game"
+                && program.folder == installed.canonicalize().unwrap()),
+            "{found:?}"
+        );
+
+        // The installed game keeps its drive C: path, so what the setup wrote
+        // about it holds.
+        let text = run(
+            &mut host,
+            Some(&installed.join("game.exe")),
+            &options(),
+            "game-stdout",
+        );
+        assert!(text.contains("played=ok"), "{text}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// spec: WINE-SES-10, WINE-SES-12
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn a_64_bit_disc_setup_runs_from_its_disc_and_then_from_drive_c() {
+    let dist = wine::dist();
+    if !dist.join("lib/wine/x86_64-windows").try_exists().unwrap() {
+        eprintln!("skipped: the Wine distribution has no Win64 half");
+        return;
+    }
+    if !in_own_process("a_64_bit_disc_setup_runs_from_its_disc_and_then_from_drive_c") {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("adv-wine-setup64-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = root.join("setup.exe");
+    let built = std::process::Command::new("x86_64-w64-mingw32-gcc")
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/win64_setup.c"))
+        .args(["-municode", "-o"])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let disc = with_modules(&[
+        ("SETUP.EXE", std::fs::read(&exe).unwrap()),
+        ("DATA.BIN", vec![7; 3000]),
+    ]);
+    std::fs::write(root.join("disc.iso"), disc).unwrap();
+    let prefix = root.join("prefix");
     let config = Config {
         dist: &dist,
         prefix: &prefix,
@@ -395,22 +434,34 @@ fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
         debug: "",
         stdout: None,
     };
-    let found = host.installed(&config, &SessionOptions::default()).unwrap();
-    assert!(
-        found.iter().any(|program| program.name == "Probe Game"
-            && program.folder == installed.canonicalize().unwrap()),
-        "{found:?}"
+    let mut host = Host::default();
+    let mut run = |image: &str| {
+        let options = SessionOptions {
+            cdroms: vec![('D', root.join("disc.iso"))],
+            program: Some(Program::new(Image::Guest(image.into()))),
+            ..SessionOptions::default()
+        };
+        let mut session = host
+            .start_amd64_with_options(&config, options, |_, _| Ok(()))
+            .map_err(|error| error.to_string())?;
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(120)));
+        Ok::<_, String>(session.run())
+    };
+    let stop = run(r"D:\setup.exe").unwrap(); // privacy: allow authored guest optical path
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+    let installed = prefix.join("drive_c/Program Files/Wide Probe");
+    assert_eq!(
+        std::fs::read(installed.join("data.bin")).unwrap(),
+        [7; 3000]
     );
-
-    // The installed game keeps its drive C: path, so what the setup wrote
-    // about it holds.
-    let text = run(
-        &mut host,
-        Some(&installed.join("game.exe")),
-        &SessionOptions::default(),
-        "game-stdout",
-    );
-    assert!(text.contains("played=ok"), "{text}");
+    // What it installed starts from drive C:, in any case of its path.
+    let stop = run(r"C:\program files\WIDE PROBE\game.exe").unwrap();
+    assert!(matches!(stop, Stop::Exited(7)), "{stop:?}");
+    let error = run(r"D:\absent.exe").unwrap_err(); // privacy: allow authored guest path
+    assert!(error.contains("cannot open program"), "{error}");
+    drop(host);
     std::fs::remove_dir_all(root).unwrap();
 }
 

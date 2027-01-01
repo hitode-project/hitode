@@ -213,9 +213,29 @@ pub(crate) struct X87<L> {
     pub opcode: Option<Location<L>>,
 }
 
+/// The registers an AMD64 record adds to the i386 ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UpperBank<L> {
+    /// R8–R15.
+    pub regs: [Option<Location<L>>; 8],
+    /// XMM8–XMM15.
+    pub xmm: [Option<Location<L>>; 8],
+}
+
+impl<L: Copy> UpperBank<L> {
+    pub(crate) fn locations(&self) -> impl Iterator<Item = &Option<Location<L>>> {
+        self.regs.iter().chain(&self.xmm)
+    }
+
+    pub(crate) fn locations_mut(&mut self) -> impl Iterator<Item = &mut Option<Location<L>>> {
+        self.regs.iter_mut().chain(&mut self.xmm)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Record<L> {
-    pub eip: u32,
+    /// The guest PC: EIP or RIP.
+    pub eip: u64,
     /// Instructions charged to the countdown and not retired at `eip`: the
     /// trace's `owed` at a head, its `unused` after an instruction.
     pub refund: u32,
@@ -227,6 +247,8 @@ pub(crate) struct Record<L> {
     /// registers stand.
     pub x87: Option<X87<L>>,
     pub xmm: [Option<Location<L>>; 8],
+    /// Present exactly in the records of an AMD64 form.
+    pub upper: Option<Box<UpperBank<L>>>,
     pub mmx: [Option<Location<L>>; 8],
     /// MMX alias metadata for units with MMX/EMMS: bits 0–7 mark written MMX
     /// registers whose x87 exponent is `0xffff`; bits 8–9 encode tag state
@@ -251,6 +273,7 @@ impl<L: Copy> Record<L> {
             .chain(x87);
         held.chain(&self.xmm)
             .chain(&self.mmx)
+            .chain(self.upper.iter().flat_map(|upper| upper.locations()))
             .flatten()
             .chain(self.frame.iter().map(|(_, _, location)| location))
             .flat_map(|location| match *location {
@@ -266,10 +289,30 @@ impl<L: Copy> Record<L> {
             .chain(self.flag_groups.iter().flat_map(FlagGroup::uses))
     }
 
-    /// Whether every component is present but the registers in `kept`
-    /// (bits 0–7, XMM at 8–15, MMX at 16–23), as exits require (A64-OPT-6).
+    /// The sixteen general registers and the sixteen XMM registers of an
+    /// AMD64 record.
+    pub(crate) fn banks(&self) -> Option<[[Option<Location<L>>; 16]; 2]> {
+        let upper = self.upper.as_ref()?;
+        let join = |low: &[Option<Location<L>>; 8], high: &[Option<Location<L>>; 8]| {
+            std::array::from_fn(|r| if r < 8 { low[r] } else { high[r - 8] })
+        };
+        Some([join(&self.regs, &upper.regs), join(&self.xmm, &upper.xmm)])
+    }
+
+    /// Whether every component is present but the registers in `kept`, as
+    /// exits require (A64-OPT-6). An i386 record has its registers at bits
+    /// 0–7, XMM at 8–15 and MMX at 16–23, and an AMD64 record its registers
+    /// at bits 0–15 and XMM at 16–31.
     pub(crate) fn complete(&self, kept: u32) -> bool {
         let held = |bit: usize, loc: &Option<Location<L>>| loc.is_some() || kept >> bit & 1 != 0;
+        if let Some(banks) = self.banks() {
+            return self.eflags.is_some()
+                && banks
+                    .as_flattened()
+                    .iter()
+                    .enumerate()
+                    .all(|(bit, loc)| held(bit, loc));
+        }
         self.regs.iter().enumerate().all(|(r, loc)| held(r, loc))
             && self.xmm.iter().enumerate().all(|(r, loc)| held(8 + r, loc))
             && self
@@ -493,7 +536,7 @@ pub(crate) fn materialize(
             cpu.eflags = cpu.eflags & !group.mask | group.bits(|v| values.get(v));
         }
     }
-    cpu.eip = record.eip;
+    cpu.eip = super::ir::pc32(record.eip);
     if let Some(x87) = &record.x87 {
         materialize_x87(x87, &values, cpu);
     }
@@ -643,6 +686,12 @@ pub(crate) fn lower_record(record: &IrRecord, locations: &[Host]) -> Record<Host
             opcode: x.opcode.map(loc),
         }),
         xmm: record.xmm.map(|l| l.map(loc)),
+        upper: record.upper.as_ref().map(|upper| {
+            Box::new(UpperBank {
+                regs: upper.regs.map(|l| l.map(loc)),
+                xmm: upper.xmm.map(|l| l.map(loc)),
+            })
+        }),
         mmx: record.mmx.map(|l| l.map(loc)),
         mmx_meta: record.mmx_meta.map(loc),
         frame: record
@@ -709,7 +758,7 @@ pub(crate) fn leaves_of(
             leaves_of(
                 b,
                 defs,
-                width == 4
+                matches!(width, 4 | 8)
                     && matches!(kind, super::ir::FlagKind::Add | super::ir::FlagKind::Sub)
                     && encodable,
                 out,

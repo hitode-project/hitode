@@ -59,10 +59,10 @@ fn grants_check_the_program_before_any_offer_without_a_ui_probe() {
     let mut f = Fixture::new();
     let server = Publisher::new(&f.data);
     let path = f.game.folder.join(&f.game.exe);
-    let mut x64 = crate::sharing::test_program();
-    x64[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    let mut arm64 = crate::sharing::test_program();
+    arm64[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
     for (image, codepage) in [
-        (x64, 932),
+        (arm64, 932),
         (b"unrecognized".to_vec(), 932),
         (crate::sharing::test_program(), 1252),
     ] {
@@ -87,6 +87,13 @@ fn grants_check_the_program_before_any_offer_without_a_ui_probe() {
             assert!(!rule.offered);
         }
     }
+    fs::write(&path, crate::sharing::compatibility::tests::image64(false)).unwrap();
+    f.game.codepage = 932;
+    server
+        .grant("phone", &f.game, Some(Access::Download), true)
+        .unwrap();
+    let item = f.catalog(&server, "phone").pop().unwrap();
+    assert!(item.offered && item.readiness.machine == "x64" && item.readiness.supported());
     fs::write(
         &path,
         crate::sharing::compatibility::tests::image(Some(true)),

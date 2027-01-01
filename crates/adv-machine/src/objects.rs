@@ -201,7 +201,7 @@ pub struct Objects {
     changed: ObjectChanges,
     changes: std::sync::mpsc::Receiver<(u64, crate::WakePriority)>,
     entries: HashMap<u64, Entry>,
-    targets: HashMap<(u32, u32), u64>,
+    targets: HashMap<(u32, u64), u64>,
     kernel_identities: HashMap<Handle, u64>,
     /// Armed timer entries, indexed by deadline and stable payload identity.
     timer_deadlines: BTreeSet<(u64, u64)>,
@@ -253,7 +253,11 @@ impl Objects {
     pub(crate) fn mark_changed(&self, handle: Handle, priority: crate::WakePriority) {
         if let Some(id) = self.object_id(handle) {
             self.generation.set(self.generation.get().wrapping_add(1));
-            let _ = self.changed.send((id, priority));
+            // Standalone schedulers acquire directly. Only registered Sys
+            // waiters need a queued change, and registration polls immediately.
+            if !self.entries[&id].waiters.is_empty() {
+                let _ = self.changed.send((id, priority));
+            }
         }
     }
 
@@ -321,20 +325,49 @@ impl Objects {
     }
 
     pub(crate) fn sync_handle_context_index(&mut self, handle: Handle) {
-        if let Some(&id) = self.targets.get(&(0, handle)) {
+        if let Some(&id) = self.targets.get(&(0, u64::from(handle))) {
+            self.sync_context_index(id);
+        }
+    }
+
+    fn sync_context_objects(&mut self) {
+        while let Some(id) = self.dirty_context_index.pop() {
             self.sync_context_index(id);
         }
     }
 
     pub(crate) fn context_finished(&mut self, context: crate::CtxId) {
-        while let Some(id) = self.dirty_context_index.pop() {
-            self.sync_context_index(id);
-        }
+        self.sync_context_objects();
         if let Some(ids) = self.context_objects.get(&context) {
             for &id in ids {
                 let _ = self.changed.send((id, crate::WakePriority::Normal));
             }
         }
+    }
+
+    /// Standalone schedulers reuse context slots and have no retired
+    /// contexts for the next mutex acquisition to consult. Return whether
+    /// releasing the locks can make a pending call ready.
+    pub fn abandon_mutexes(&mut self, context: crate::CtxId) -> bool {
+        self.sync_context_objects();
+        let mut released = false;
+        if let Some(ids) = self.context_objects.get_mut(&context) {
+            ids.retain(|id| {
+                let entry = self.entries.get_mut(id).unwrap();
+                let Object::Mutex { owner, recursion } = &mut entry.value else {
+                    return true;
+                };
+                *owner = None;
+                *recursion = 0;
+                entry.indexed_context = None;
+                released = true;
+                false
+            });
+            if ids.is_empty() {
+                self.context_objects.remove(&context);
+            }
+        }
+        released
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -403,11 +436,13 @@ impl Objects {
             .is_some_and(|count| count <= self.limits.references)
     }
 
-    fn vacant_alias(&self, ns: u32, alias: u32) -> bool {
+    fn vacant_alias(&self, ns: u32, alias: u64) -> bool {
         // A closed original kernel handle remains an identity while its payload
         // survives. Reusing that number would make alias_identity ambiguous.
         !self.targets.contains_key(&(ns, alias))
-            && (ns != 0 || (alias != 0 && !self.kernel_identities.contains_key(&alias)))
+            && (ns != 0
+                || u32::try_from(alias)
+                    .is_ok_and(|h| h != 0 && !self.kernel_identities.contains_key(&h)))
     }
 
     fn next_alias(&self, ns: u32) -> Option<u32> {
@@ -418,7 +453,7 @@ impl Objects {
         let mut next = state.next;
         loop {
             next = next.checked_add(4).filter(|next| *next <= state.last)?;
-            if self.vacant_alias(ns, next) {
+            if self.vacant_alias(ns, u64::from(next)) {
                 return Some(next);
             }
         }
@@ -426,12 +461,12 @@ impl Objects {
 
     fn insert_aliased(&mut self, ns: u32, value: Object) -> Option<u32> {
         let alias = self.next_alias(ns)?;
-        self.insert_at(ns, alias, value)?;
+        self.insert_at(ns, u64::from(alias), value)?;
         self.namespaces.get_mut(&ns).unwrap().next = alias;
         Some(alias)
     }
 
-    fn insert_at(&mut self, ns: u32, alias: u32, value: Object) -> Option<()> {
+    fn insert_at(&mut self, ns: u32, alias: u64, value: Object) -> Option<()> {
         if self.entries.len() >= self.limits.objects || self.limits.references == 0 {
             return None;
         }
@@ -440,7 +475,7 @@ impl Objects {
         }
         let id = self.next_object.checked_add(1)?;
         self.next_object = id;
-        let kernel_identity = (ns == 0).then_some(alias);
+        let kernel_identity = (ns == 0).then(|| u32::try_from(alias).ok()).flatten();
         if let Some(completion) = value.completion() {
             completion.subscribe(self.table, id, self.changed.clone());
         }
@@ -469,7 +504,7 @@ impl Objects {
         Some(())
     }
 
-    fn add_alias(&mut self, ns: u32, alias: u32, id: u64) -> bool {
+    fn add_alias(&mut self, ns: u32, alias: u64, id: u64) -> bool {
         if self.targets.len() >= self.limits.aliases || !self.vacant_alias(ns, alias) {
             return false;
         }
@@ -483,8 +518,9 @@ impl Objects {
         entry.aliases += 1;
         entry.namespaces.increment(ns);
         if ns == 0 && entry.kernel_identity.is_none() {
-            entry.kernel_identity = Some(alias);
-            self.kernel_identities.insert(alias, id);
+            let handle = u32::try_from(alias).expect("vacant_alias validated kernel handle");
+            entry.kernel_identity = Some(handle);
+            self.kernel_identities.insert(handle, id);
         }
         self.targets.insert((ns, alias), id);
         self.namespaces.get_mut(&ns).unwrap().aliases += 1;
@@ -681,8 +717,8 @@ impl Objects {
     }
 
     /// Bind a specified alias, retaining the payload. Existing aliases are never
-    /// overwritten. A guest pointer may be an alias in a nondefault namespace.
-    pub fn bind_alias<T: Any>(&mut self, ns: Namespace, alias: u32, id: Identity<T>) -> bool {
+    /// overwritten. A guest pointer (32-bit or 64-bit) may be an alias in a nondefault namespace.
+    pub fn bind_alias<T: Any>(&mut self, ns: Namespace, alias: u64, id: Identity<T>) -> bool {
         let Some(ns) = self.namespace_id(ns) else {
             return false;
         };
@@ -693,7 +729,7 @@ impl Objects {
     }
 
     /// Borrow an identity without retaining it; refuses stale, foreign or wrong types.
-    pub fn lookup_alias<T: Any>(&self, ns: Namespace, alias: u32) -> Option<Identity<T>> {
+    pub fn lookup_alias<T: Any>(&self, ns: Namespace, alias: u64) -> Option<Identity<T>> {
         let ns = self.namespace_id(ns)?;
         let token = self.token(*self.targets.get(&(ns, alias))?);
         self.entry(token)?;
@@ -701,7 +737,7 @@ impl Objects {
     }
 
     /// `lookup_alias` and `owned` in one pass.
-    pub fn resolve_alias<T: Any>(&self, ns: Namespace, alias: u32) -> Option<(Identity<T>, &T)> {
+    pub fn resolve_alias<T: Any>(&self, ns: Namespace, alias: u64) -> Option<(Identity<T>, &T)> {
         let ns = self.namespace_id(ns)?;
         let token = self.token(*self.targets.get(&(ns, alias))?);
         Some((token, self.owned(token)?))
@@ -709,7 +745,7 @@ impl Objects {
 
     /// Whether `alias` names `id`; equals `lookup_alias(ns, alias) == Some(id)`
     /// for a live identity.
-    pub fn aliases<T: Any>(&self, ns: Namespace, alias: u32, id: Identity<T>) -> bool {
+    pub fn aliases<T: Any>(&self, ns: Namespace, alias: u64, id: Identity<T>) -> bool {
         id.table == self.table
             && self
                 .namespace_id(ns)
@@ -717,11 +753,13 @@ impl Objects {
     }
 
     /// Release one alias reference in precisely this namespace.
-    pub fn close_alias(&mut self, ns: Namespace, alias: u32) -> Option<Option<Object>> {
+    pub fn close_alias(&mut self, ns: Namespace, alias: u64) -> Option<Option<Object>> {
         let ns = self.namespace_id(ns)?;
         let id = self.targets.remove(&(ns, alias))?;
-        if ns == 0 {
-            self.handle_flags.remove(&alias);
+        if ns == 0
+            && let Ok(handle) = u32::try_from(alias)
+        {
+            self.handle_flags.remove(&handle);
         }
         self.namespaces.get_mut(&ns).unwrap().aliases -= 1;
         let entry = self.entries.get_mut(&id).unwrap();
@@ -739,7 +777,7 @@ impl Objects {
 
     /// Insert a new payload directly at a specified alias with one reference.
     /// Refuses collisions without replacing or leaking the previous payload.
-    pub fn insert_host_at<T: Any>(&mut self, ns: Namespace, alias: u32, value: T) -> bool {
+    pub fn insert_host_at<T: Any>(&mut self, ns: Namespace, alias: u64, value: T) -> bool {
         self.namespace_id(ns).is_some_and(|ns| {
             self.insert_at(ns, alias, Object::Host(Box::new(value)))
                 .is_some()
@@ -819,12 +857,12 @@ impl Objects {
     /// Insert a transferred kernel object at the inherited numeric handle.
     /// Existing aliases/identities are never replaced on collision.
     pub fn insert_handle_at(&mut self, handle: Handle, object: Object) -> bool {
-        self.insert_at(0, handle, object).is_some()
+        self.insert_at(0, u64::from(handle), object).is_some()
     }
 
     /// Properties belong to the live kernel alias, rather than its payload.
     pub fn handle_flags(&self, handle: Handle) -> Option<u32> {
-        self.targets.get(&(0, handle))?;
+        self.targets.get(&(0, u64::from(handle)))?;
         Some(self.handle_flags.get(&handle).copied().unwrap_or(0))
     }
 
@@ -854,16 +892,21 @@ impl Objects {
     }
 
     pub fn get(&self, handle: Handle) -> Option<&Object> {
-        Some(&self.entries.get(self.targets.get(&(0, handle))?)?.value)
+        Some(
+            &self
+                .entries
+                .get(self.targets.get(&(0, u64::from(handle)))?)?
+                .value,
+        )
     }
 
     pub(crate) fn get_mut_preserving_context(&mut self, handle: Handle) -> Option<&mut Object> {
-        let id = self.targets.get(&(0, handle))?;
+        let id = self.targets.get(&(0, u64::from(handle)))?;
         Some(&mut self.entries.get_mut(id)?.value)
     }
 
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut Object> {
-        let id = *self.targets.get(&(0, handle))?;
+        let id = *self.targets.get(&(0, u64::from(handle)))?;
         let entry = self.entries.get_mut(&id)?;
         self.dirty_context_index.push(id);
         Some(&mut entry.value)
@@ -904,7 +947,7 @@ impl Objects {
     }
 
     pub fn close(&mut self, handle: Handle) -> Option<Option<Object>> {
-        self.close_alias(Namespace::DEFAULT, handle)
+        self.close_alias(Namespace::DEFAULT, u64::from(handle))
     }
 
     pub fn duplicate(&mut self, handle: Handle) -> Option<Handle> {
@@ -913,14 +956,14 @@ impl Objects {
 
     pub fn identity(&self, handle: Handle) -> Option<Handle> {
         self.entries
-            .get(self.targets.get(&(0, handle))?)?
+            .get(self.targets.get(&(0, u64::from(handle)))?)?
             .kernel_identity
     }
 
     /// Borrow the process-local, never-reused owner ID behind a kernel alias.
     /// Looking it up neither retains the object nor creates a handle alias.
     pub fn object_id(&self, handle: Handle) -> Option<u64> {
-        self.targets.get(&(0, handle)).copied()
+        self.targets.get(&(0, u64::from(handle))).copied()
     }
 
     pub fn has_identity(&self, identity: Handle) -> bool {
@@ -935,7 +978,7 @@ impl Objects {
     pub fn alias_identity(&mut self, identity: Handle) -> Option<Handle> {
         let id = *self.kernel_identities.get(&identity)?;
         let alias = self.next_alias(0)?;
-        if !self.add_alias(0, alias, id) {
+        if !self.add_alias(0, u64::from(alias), id) {
             return None;
         }
         self.namespaces.get_mut(&0).unwrap().next = alias;
@@ -953,7 +996,7 @@ mod tests {
         let handle = objects.insert_host(7u32);
         let owner = objects.object_id(handle).unwrap();
         let token = objects
-            .lookup_alias::<u32>(Namespace::DEFAULT, handle)
+            .lookup_alias::<u32>(Namespace::DEFAULT, u64::from(handle))
             .unwrap();
         assert_eq!(objects.strong_count(token), Some(1));
         assert_eq!(objects.object_id(handle), Some(owner));
@@ -969,7 +1012,7 @@ mod tests {
             objects.owned(token).is_none(),
             "borrowed ID does not retain ownership"
         );
-        assert!(objects.insert_host_at(Namespace::DEFAULT, handle, 8u32));
+        assert!(objects.insert_host_at(Namespace::DEFAULT, u64::from(handle), 8u32));
         assert_ne!(objects.object_id(handle), Some(owner));
         assert_eq!(objects.object_id(0), None);
     }
@@ -979,29 +1022,33 @@ mod tests {
         let mut objects = Objects::default();
         let handle = objects.insert_host(7u32);
         let id = objects
-            .lookup_alias::<u32>(Namespace::DEFAULT, handle)
+            .lookup_alias::<u32>(Namespace::DEFAULT, u64::from(handle))
             .unwrap();
         let (resolved, value) = objects
-            .resolve_alias::<u32>(Namespace::DEFAULT, handle)
+            .resolve_alias::<u32>(Namespace::DEFAULT, u64::from(handle))
             .unwrap();
         assert_eq!((resolved, *value), (id, 7));
-        assert!(objects.aliases(Namespace::DEFAULT, handle, id));
+        assert!(objects.aliases(Namespace::DEFAULT, u64::from(handle), id));
         // Wrong types, foreign namespaces and closed aliases resolve to nothing.
         assert!(
             objects
-                .resolve_alias::<u64>(Namespace::DEFAULT, handle)
+                .resolve_alias::<u64>(Namespace::DEFAULT, u64::from(handle))
                 .is_none()
         );
         let other = objects.new_namespace().unwrap();
-        assert!(objects.resolve_alias::<u32>(other, handle).is_none());
-        assert!(!objects.aliases(other, handle, id));
+        assert!(
+            objects
+                .resolve_alias::<u32>(other, u64::from(handle))
+                .is_none()
+        );
+        assert!(!objects.aliases(other, u64::from(handle), id));
         objects.close(handle);
         assert!(
             objects
-                .resolve_alias::<u32>(Namespace::DEFAULT, handle)
+                .resolve_alias::<u32>(Namespace::DEFAULT, u64::from(handle))
                 .is_none()
         );
-        assert!(!objects.aliases(Namespace::DEFAULT, handle, id));
+        assert!(!objects.aliases(Namespace::DEFAULT, u64::from(handle), id));
         assert!(objects.owned(id).is_none());
     }
 
@@ -1099,6 +1146,21 @@ mod tests {
         assert!(objects.release(wrong).is_none());
         assert!(!objects.bind_alias(Namespace::DEFAULT, 0x104, wrong));
         assert_eq!(objects.strong_count(id), Some(1));
+    }
+
+    // spec: PROC-MACH-10 PROC-CLOCK-7
+    #[test]
+    fn standalone_signals_change_generation_without_queueing_notifications() {
+        let mut services = crate::Services::new(crate::Clock::virtual_time());
+        let event = services.objects.insert(Object::Event {
+            manual_reset: true,
+            signaled: false,
+        });
+        let before = services.poll_generation();
+        assert!(services.set_event(event));
+        assert_ne!(services.poll_generation(), before);
+        assert!(services.try_acquire(0, event));
+        assert!(services.objects.changes.try_recv().is_err());
     }
 
     #[test]

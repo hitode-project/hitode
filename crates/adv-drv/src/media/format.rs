@@ -188,11 +188,15 @@ pub(super) fn media(codec: &CodecFormat) -> (Vec<u8>, Vec<u8>) {
 }
 pub(super) fn parse_media(
     env: &Env<'_>,
-    at: u32,
+    at: u64,
 ) -> Result<(CodecFormat, Output, Vec<u8>, Vec<u8>), String> {
     let major = bytes(env, at, 16)?;
     let size = read(env, at + 16)? as usize;
-    let data = bytes(env, read(env, at + 20)?, size)?;
+    let data = bytes(
+        env,
+        read_pointer(env, at + guest::pick(env.ext, 20, 24))?,
+        size,
+    )?;
     if major == AUDIO {
         let tag = word(&data, 0) as u16;
         let channels = word(&data, 0) >> 16;

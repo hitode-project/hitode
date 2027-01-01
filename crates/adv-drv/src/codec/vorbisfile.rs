@@ -5,18 +5,25 @@
 use std::collections::BTreeSet;
 
 use super::Mode;
-use adv_cpu::backend::{Backend, GuestExt, Prot};
+use super::service::{self, arg};
+use crate::ServiceHandler;
+use adv_cpu::backend::{Backend, GuestExt};
+use adv_cpu::{GuestMemExt, GuestVa};
 use adv_device::vorbis::{ByteOrder, DecodeError, Next, Packet, PcmFormat, Stream as CodecStream};
-use adv_machine::{Conv, Env, Ext, HostFn, Identity, Machine, Outcome};
+use adv_machine::amd64::{Placement, RX, Vm64};
+use adv_machine::layout::PAGE;
+use adv_machine::{
+    CallAbi, Conv, Env, Ext, HostFn, Identity, Machine, Outcome, ServiceEnv, ServiceOutcome,
+};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+mod image;
 mod store;
 use store::{Provider, StreamSlot};
 
 const READ_SIZE: u32 = 65_536;
 const ARENA_SIZE: u32 = 131_072;
-const VF_PREFIX: usize = 0x64;
 const OV_EREAD: i32 = -128;
 const OV_EFAULT: i32 = -129;
 const OV_EINVAL: i32 = -131;
@@ -39,28 +46,89 @@ impl Selection {
     }
 }
 
-// Export ordinals follow the standard older vorbisfile DLL ABI. Unsupported
-// functions are deliberately absent: preflight selects the complete guest DLL.
-const EXPORTS: &[(&str, u8, u16)] = &[
-    ("ov_clear", 1, 3),
-    ("ov_comment", 2, 4),
-    ("ov_info", 2, 5),
-    ("ov_open_callbacks", 8, 7),
-    ("ov_pcm_seek", 3, 8),
-    ("ov_pcm_tell", 1, 10),
-    ("ov_pcm_total", 2, 11),
-    ("ov_raw_tell", 1, 13),
-    ("ov_raw_total", 2, 14),
-    ("ov_read", 7, 15),
-    ("ov_seekable", 1, 16),
-    ("ov_serialnumber", 2, 17),
-    ("ov_streams", 1, 18),
-    ("ov_test_callbacks", 8, 20),
-    ("ov_test_open", 1, 21),
-    ("ov_time_seek", 3, 22),
-    ("ov_time_tell", 1, 24),
-    ("ov_time_total", 2, 25),
-];
+macro_rules! exports {
+    ($($name:literal $argc:literal $ordinal:literal,)*) => {
+        const EXPORTS: &[(&str, u8, u16)] = &[$(($name, $argc, $ordinal)),*];
+        /// The host function of each export, for either pointer width.
+        const HANDLERS: &[ServiceHandler] = &[$(|e| call(e, $name)),*];
+    };
+}
+
+// i386 export ordinals follow the standard older vorbisfile DLL ABI.
+// Unsupported functions are deliberately absent: preflight selects the
+// complete guest DLL.
+exports! {
+    "ov_clear" 1 3,
+    "ov_comment" 2 4,
+    "ov_info" 2 5,
+    "ov_open_callbacks" 8 7,
+    "ov_pcm_seek" 3 8,
+    "ov_pcm_tell" 1 10,
+    "ov_pcm_total" 2 11,
+    "ov_raw_tell" 1 13,
+    "ov_raw_total" 2 14,
+    "ov_read" 7 15,
+    "ov_seekable" 1 16,
+    "ov_serialnumber" 2 17,
+    "ov_streams" 1 18,
+    "ov_test_callbacks" 8 20,
+    "ov_test_open" 1 21,
+    "ov_time_seek" 3 22,
+    "ov_time_tell" 1 24,
+    "ov_time_total" 2 25,
+}
+
+/// Where the public structures of the guest's width have their fields.
+struct Layout {
+    width: usize,
+    /// `OggVorbis_File`: the source offset, `links` and the first of the six
+    /// pointers from `offsets` to `vc`.
+    offset: usize,
+    links: usize,
+    pointers: usize,
+    /// In the arena after the scratch buffer, which begins with
+    /// `vorbis_info`: `vorbis_comment` and the arrays of the only link.
+    comment: usize,
+    arrays: usize,
+}
+
+const I386: Layout = Layout {
+    width: 4,
+    offset: 8,
+    links: 0x34,
+    pointers: 0x38,
+    comment: 32,
+    arrays: 64,
+};
+const AMD64: Layout = Layout {
+    width: 8,
+    offset: 16,
+    links: 64,
+    pointers: 72,
+    comment: 48,
+    arrays: 96,
+};
+
+impl Layout {
+    fn of(e: &ServiceEnv<'_>) -> &'static Self {
+        if e.is_64() { &AMD64 } else { &I386 }
+    }
+
+    /// `pcm_offset`, which `ready_state`, `current_serialno` and
+    /// `current_link` follow.
+    fn pcm(&self) -> usize {
+        self.pointers + 6 * self.width
+    }
+
+    /// The size of the fields that programs read.
+    fn prefix(&self) -> usize {
+        self.pcm() + 20
+    }
+
+    fn pointer<'a>(&self, value: &'a [u8; 8]) -> &'a [u8] {
+        &value[..self.width]
+    }
+}
 
 /// Select one provider before creating any decoder. Direct libvorbis/libogg
 /// imports or an unsupported vorbisfile export keep the entire guest codec.
@@ -68,17 +136,18 @@ fn select_policy_with_reason(
     files: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
     executable: &str,
     requested: Mode,
+    wide: bool,
 ) -> Selection {
     if requested == Mode::Guest {
         return Selection::guest("explicit Guest policy");
     }
-    let lower_symbols = lower_symbols(files);
-    let mut verified_ordinal_layout = false;
+    let lower_symbols = lower_symbols(files, wide);
+    let mut layout = None;
     if let Some((path, bytes)) = module_file(files, "vorbisfile.dll", None) {
-        if let Some(reason) = ordinal_layout_error(&bytes) {
-            return Selection::guest(format!("{path}: {reason}"));
+        match image::layout(&bytes, wide) {
+            Ok(found) => layout = Some(found),
+            Err(reason) => return Selection::guest(format!("{path}: {reason}")),
         }
-        verified_ordinal_layout = true;
     }
     let mut pending = vec![executable.to_owned()];
     let mut visited = BTreeSet::new();
@@ -101,32 +170,10 @@ fn select_policy_with_reason(
         // process loader. Packed or otherwise uninspectable dependencies cannot
         // prove the Native ABI safe. Leave them and all codec state to Guest;
         // the loader still reports errors in required image/import data itself.
-        let pe = match adv_pe::Pe::parse(&bytes) {
-            Ok(pe) => pe,
-            Err(e) => {
-                return Selection::guest(format!(
-                    "codec preflight {path}: PE headers/image unavailable: {e}"
-                ));
-            }
-        };
-        let normal = match pe.imports() {
+        let imports = match image::imports(&bytes, wide) {
             Ok(imports) => imports,
-            Err(e) => {
-                return Selection::guest(format!(
-                    "codec preflight {path}: imports unavailable: {e}"
-                ));
-            }
+            Err(e) => return Selection::guest(format!("codec preflight {path}: {e}")),
         };
-        let delay = match pe.delay_imports() {
-            Ok(imports) => imports,
-            Err(e) => {
-                return Selection::guest(format!(
-                    "codec preflight {path}: delay imports unavailable: {e}"
-                ));
-            }
-        };
-        let mut imports: Vec<_> = normal.into_iter().map(|m| (m.dll, m.imports)).collect();
-        imports.extend(delay.into_iter().map(|m| (m.dll, m.imports)));
         for (dll, symbols) in imports {
             let key = dll
                 .rsplit(['/', '\\'])
@@ -137,28 +184,30 @@ fn select_policy_with_reason(
                 return Selection::guest(format!("{path}: direct lower codec import {dll}"));
             }
             if key == "vorbisfile.dll" {
-                if !verified_ordinal_layout {
+                if layout.is_none() {
                     let dir = path.rfind(['/', '\\']).map(|i| &path[..i]);
                     if let Some((codec_path, bytes)) = module_file(files, &dll, dir) {
-                        if let Some(reason) = ordinal_layout_error(&bytes) {
-                            return Selection::guest(format!("{codec_path}: {reason}"));
+                        match image::layout(&bytes, wide) {
+                            Ok(found) => layout = Some(found),
+                            Err(reason) => {
+                                return Selection::guest(format!("{codec_path}: {reason}"));
+                            }
                         }
-                        verified_ordinal_layout = true;
                     }
                 }
                 for import in symbols {
-                    let description = import.name.to_string();
-                    let supported = match import.name {
-                        adv_pe::ImportName::Name { name, .. } => {
-                            EXPORTS.iter().any(|&(n, _, _)| n == name)
-                        }
-                        adv_pe::ImportName::Ordinal(ordinal) => {
-                            verified_ordinal_layout && EXPORTS.iter().any(|&(_, _, o)| o == ordinal)
-                        }
+                    let supported = match &import {
+                        adv_pe::ImportName::Name { name, .. } => match &layout {
+                            Some(layout) if wide => layout.values().any(|n| n == name),
+                            _ => EXPORTS.iter().any(|(n, _, _)| n == name),
+                        },
+                        adv_pe::ImportName::Ordinal(ordinal) => layout
+                            .as_ref()
+                            .is_some_and(|layout| layout.contains_key(ordinal)),
                     };
                     if !supported {
                         return Selection::guest(format!(
-                            "{path}: unsupported or unverified import {dll}!{description}"
+                            "{path}: unsupported or unverified import {dll}!{import}"
                         ));
                     }
                 }
@@ -174,32 +223,6 @@ fn select_policy_with_reason(
         mode: Mode::Native,
         reason: None,
     }
-}
-
-fn ordinal_layout_error(bytes: &[u8]) -> Option<String> {
-    let pe = match adv_pe::Pe::parse(bytes) {
-        Ok(pe) => pe,
-        Err(e) => return Some(format!("invalid codec PE: {e}")),
-    };
-    let exports = match pe.exports() {
-        Ok(exports) => exports,
-        Err(e) => return Some(format!("invalid codec exports: {e}")),
-    };
-    for &(name, _, ordinal) in EXPORTS {
-        let actual = exports.iter().find(|export| export.ordinal == ordinal);
-        if actual.is_none_or(|export| {
-            export.name.as_deref() != Some(name)
-                || !matches!(export.target, adv_pe::ExportTarget::Rva(_))
-        }) {
-            return Some(format!(
-                "ordinal #{ordinal} expected {name}, actual {}",
-                actual
-                    .and_then(|e| e.name.as_deref())
-                    .unwrap_or("<missing/unnamed>")
-            ));
-        }
-    }
-    None
 }
 
 // Public function names from Xiph's ogg.h and codec.h. A resource key or
@@ -220,7 +243,7 @@ vorbis_synthesis_headerin vorbis_synthesis_init vorbis_synthesis_restart vorbis_
 vorbis_synthesis_trackonly vorbis_synthesis_blockin vorbis_synthesis_pcmout vorbis_synthesis_lapout
 vorbis_synthesis_read vorbis_synthesis_halfrate vorbis_synthesis_halfrate_p vorbis_packet_blocksize
 vorbis_info_blocksize";
-fn lower_symbols(files: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> BTreeSet<String> {
+fn lower_symbols(files: &mut dyn FnMut(&str) -> Option<Vec<u8>>, wide: bool) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = LOWER_APIS
         .split_ascii_whitespace()
         .map(str::to_owned)
@@ -251,8 +274,7 @@ fn lower_symbols(files: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> BTreeSet<Str
     }
     for dll in ["vorbis.dll", "ogg.dll"] {
         if let Some((_, bytes)) = module_file(files, dll, None)
-            && let Ok(pe) = adv_pe::Pe::parse(&bytes)
-            && let Ok(exports) = pe.exports()
+            && let Ok(exports) = image::exports(&bytes, wide)
         {
             names.extend(exports.into_iter().filter_map(|e| e.name));
         }
@@ -283,7 +305,7 @@ pub(super) fn host_fn(module: &str, name: &str) -> Option<HostFn> {
         conv: Conv::Cdecl {
             argc: EXPORTS[index].1,
         },
-        handler: call,
+        handler: call32,
         data: index as u64,
         trace: false,
         guest: None,
@@ -295,8 +317,9 @@ struct Images {
     dlls: BTreeSet<PathBuf>,
 }
 
-/// Inspect through the same drive links, redirects and volumes as Wine.
-pub fn prepare(ext: &mut Ext, devices: &Path, image: &str) {
+/// Inspect through the same drive links, redirects and volumes as Wine. The
+/// program and its libraries are AMD64 images when `wide`.
+pub fn prepare(ext: &mut Ext, devices: &Path, image: &str, wide: bool) {
     let mode = super::mode(ext);
     let directory = image.rsplit_once('\\').map_or("", |(dir, _)| dir);
     let mounts = ext
@@ -331,12 +354,21 @@ pub fn prepare(ext: &mut Ext, devices: &Path, image: &str) {
         }
         Some(bytes)
     };
-    let selection = select_policy_with_reason(&mut read, image, mode);
+    let selection = select_policy_with_reason(&mut read, image, mode, wide);
     if selection.mode != Mode::Guest {
         ext.insert(Provider::default());
     }
     ext.insert(Images { dlls });
     ext.insert(selection);
+}
+
+/// Whether the host serves the library mapped from `path`.
+fn admitted(ext: &Ext, path: &Path) -> bool {
+    ext.try_get::<Provider>().is_some()
+        && ext.try_get::<Images>().is_some_and(|images| {
+            path.canonicalize()
+                .is_ok_and(|path| images.dlls.contains(&path))
+        })
 }
 
 /// Bind the mapped EAT before Wine resolves imports or runs DllMain. The file,
@@ -347,14 +379,7 @@ pub(super) fn bind(
     pe: &adv_pe::Pe,
     path: Option<&Path>,
 ) -> Result<bool, String> {
-    let Some(images) = env.ext.try_get::<Images>() else {
-        return Ok(false);
-    };
-    if env.ext.try_get::<Provider>().is_none()
-        || !path
-            .and_then(|path| path.canonicalize().ok())
-            .is_some_and(|path| images.dlls.contains(&path))
-    {
+    if !path.is_some_and(|path| admitted(env.ext, path)) {
         return Ok(false);
     }
     let exports = pe.exports().map_err(|error| error.to_string())?;
@@ -390,6 +415,77 @@ pub(super) fn bind(
             .map_err(|error| error.to_string())?;
     }
     Ok(true)
+}
+
+/// The entry of each AMD64 export, in the order of [`EXPORTS`].
+struct Entries(Vec<GuestVa>);
+
+/// The export slots of the AMD64 library mapped from `path`, as RVAs, and what
+/// to bind them to. Empty for a library whose code the guest runs. As with
+/// [`bind`], everything else stays with the original image.
+pub fn bind64(
+    vm: &mut Vm64,
+    ext: &mut Ext,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Vec<(u32, GuestVa)>, String> {
+    if !admitted(ext, path) {
+        return Ok(Vec::new());
+    }
+    if ext.try_get::<Entries>().is_none() {
+        let entries = entries64(vm, ext)?;
+        ext.insert(Entries(entries));
+    }
+    let slots = image::slots64(bytes, &image::layout(bytes, true)?).map_err(|e| e.to_string())?;
+    let entries = &ext.get::<Entries>().0;
+    Ok(slots
+        .into_iter()
+        .map(|(name, slot)| {
+            let index = EXPORTS.iter().position(|export| export.0 == name).unwrap();
+            (slot, entries[index])
+        })
+        .collect())
+}
+
+/// Traps for the exports. A trap has the integer registers only, so those
+/// that take or return a `double` are entered through guest code that moves it.
+fn entries64(vm: &mut Vm64, ext: &mut Ext) -> Result<Vec<GuestVa>, String> {
+    const STUB: u64 = 32;
+    let mut entries = service::publish(vm, ext, HANDLERS)?;
+    let mut code = Vec::new();
+    let mut stubs = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let name = EXPORTS[index].0;
+        let target = entry.0.to_le_bytes();
+        code.resize(stubs.len() * STUB as usize, 0xcc);
+        match name {
+            "ov_time_seek" => {
+                code.extend([0x66, 0x48, 0x0f, 0x7e, 0xca]); // movq rdx, xmm1
+                code.extend([0x48, 0xb8]); // mov rax, target
+                code.extend(target);
+                code.extend([0xff, 0xe0]); // jmp rax
+            }
+            _ if is_real(name) => {
+                code.extend([0x48, 0xb8]); // mov rax, target
+                code.extend(target);
+                code.extend([0xff, 0xd0]); // call rax
+                code.extend([0x66, 0x48, 0x0f, 0x6e, 0xc0]); // movq xmm0, rax
+                code.push(0xc3); // ret
+            }
+            _ => continue,
+        }
+        stubs.push(index);
+    }
+    let failed = |e| format!("vorbisfile entries: {e:?}");
+    let base = vm
+        .allocate(Placement::ApertureTopDown, code.len() as u64)
+        .map_err(failed)?;
+    vm.memory.write(base.0, &code).map_err(failed)?;
+    vm.protect(base, code.len() as u64, RX).map_err(failed)?;
+    for (stub, index) in stubs.into_iter().enumerate() {
+        entries[index] = GuestVa(base.0 + stub as u64 * STUB);
+    }
+    Ok(entries)
 }
 
 fn module_file(
@@ -447,12 +543,12 @@ enum Callback {
     Close,
 }
 fn callback(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     kind: Callback,
-    target: u32,
-    args: impl Into<Vec<u32>>,
-    then: impl FnOnce(&mut Env<'_>, adv_machine::Resume) -> Outcome + 'static,
-) -> Outcome {
+    target: u64,
+    args: impl Into<Vec<u64>>,
+    then: impl FnOnce(&mut ServiceEnv<'_>, u32) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     let stats = &mut e.ext.get_mut::<Provider>().stats;
     stats.guest_callbacks += 1;
     match kind {
@@ -461,7 +557,24 @@ fn callback(
         Callback::Tell => stats.tell_callbacks += 1,
         Callback::Close => stats.close_callbacks += 1,
     }
-    Outcome::call(target, args, then)
+    ServiceOutcome::call(target, CallAbi::Windows, args, move |e, resume| {
+        let result = service::returned(e, resume);
+        // `size_t` has the guest's width; `int` and `long` have 32 bits.
+        let result = match kind {
+            Callback::Read => u32::try_from(result).unwrap_or(u32::MAX),
+            _ => result as u32,
+        };
+        then(e, result)
+    })
+}
+
+/// Arguments of the seek callback, whose offset has 64 bits in either width.
+fn seek_args(e: &ServiceEnv<'_>, source: u64, offset: u64, whence: u64) -> Vec<u64> {
+    if e.is_64() {
+        vec![source, offset, whence]
+    } else {
+        vec![source, offset & 0xffff_ffff, offset >> 32, whence]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -477,36 +590,34 @@ enum ReadMode {
 // item only after two single-byte reads from a seekable source. Streaming
 // sources and ordinary fread callbacks keep their byte-sized items.
 fn read_callback(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     id: Identity<StreamSlot>,
     request: u32,
-    then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
-) -> Outcome {
-    let Some(s) = Provider::at(&e.sys.objects, id) else {
+    then: impl FnOnce(&mut ServiceEnv<'_>, u32) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let Some(s) = Provider::at(&e.services.objects, id) else {
         return then(e, u32::MAX);
     };
     let (source, scratch, [read, _, _, tell]) = (s.datasource, s.arena, s.callbacks);
-    let args = [scratch, 1, request, source];
+    let args = [scratch, 1, request.into(), source];
     if !s.seekable || request == 1 || s.read_mode == ReadMode::Bytes {
-        return callback(e, Callback::Read, read, args, move |e, r| {
-            then(e, r.value())
-        });
+        return callback(e, Callback::Read, read, args, then);
     }
     if matches!(s.read_mode, ReadMode::Observe | ReadMode::SingleByte) {
         return callback(e, Callback::Read, read, args, move |e, r| {
-            if let Some(s) = Provider::at_mut(&mut e.sys.objects, id) {
-                s.read_mode = match (s.read_mode, r.value()) {
+            if let Some(s) = Provider::at_mut(&mut e.services.objects, id) {
+                s.read_mode = match (s.read_mode, r) {
                     (ReadMode::Observe, 1) => ReadMode::SingleByte,
                     (ReadMode::SingleByte, 1) => ReadMode::Probe,
                     _ => ReadMode::Observe,
                 };
             }
-            then(e, r.value())
+            then(e, r)
         });
     }
     callback(e, Callback::Tell, tell, [source], move |e, r| {
-        let start = r.value();
-        let Some(s) = Provider::at_mut(&mut e.sys.objects, id) else {
+        let start = r;
+        let Some(s) = Provider::at_mut(&mut e.services.objects, id) else {
             return then(e, u32::MAX);
         };
         if (start as i32) < 0 {
@@ -524,17 +635,17 @@ fn read_callback(
         if size == 0 {
             return then(e, 0);
         }
-        let args = [scratch, size, 1, source];
+        let args = [scratch, size.into(), 1, source];
         callback(e, Callback::Read, read, args, move |e, r| {
-            let n = r.value();
-            if n > size || Provider::at(&e.sys.objects, id).is_none() {
+            let n = r;
+            if n > size || Provider::at(&e.services.objects, id).is_none() {
                 return then(e, u32::MAX);
             }
             callback(e, Callback::Tell, tell, [source], move |e, r| {
-                let Some(s) = Provider::at_mut(&mut e.sys.objects, id) else {
+                let Some(s) = Provider::at_mut(&mut e.services.objects, id) else {
                     return then(e, u32::MAX);
                 };
-                let advanced = r.value().checked_sub(start);
+                let advanced = r.checked_sub(start);
                 // One complete item and a byte count are both unambiguous
                 // when the source confirms how far it moved.
                 if n == 1 && advanced == Some(size) {
@@ -545,14 +656,14 @@ fn read_callback(
                     if n == 0 {
                         // A source that only returns complete items may still
                         // have a short tail. Confirm EOF with byte-sized items.
-                        let args = [scratch, 1, request, source];
+                        let args = [scratch, 1, request.into(), source];
                         return callback(e, Callback::Read, read, args, move |e, r| {
-                            if r.value() != 0
-                                && let Some(s) = Provider::at_mut(&mut e.sys.objects, id)
+                            if r != 0
+                                && let Some(s) = Provider::at_mut(&mut e.services.objects, id)
                             {
                                 s.read_mode = ReadMode::Bytes;
                             }
-                            then(e, r.value())
+                            then(e, r)
                         });
                     }
                     s.read_mode = if n == 1 {
@@ -583,26 +694,27 @@ fn read_callback(
 }
 
 fn measure_block_source(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     id: Identity<StreamSlot>,
     position: u32,
     request: u32,
-    then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
-) -> Outcome {
-    let s = Provider::at(&e.sys.objects, id).unwrap();
+    then: impl FnOnce(&mut ServiceEnv<'_>, u32) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let s = Provider::at(&e.services.objects, id).unwrap();
     let (source, [_, seek, _, tell]) = (s.datasource, s.callbacks);
-    callback(e, Callback::Seek, seek, [source, 0, 0, 2], move |e, r| {
-        let Some(s) = Provider::at_mut(&mut e.sys.objects, id) else {
+    let args = seek_args(e, source, 0, 2);
+    callback(e, Callback::Seek, seek, args, move |e, r| {
+        let Some(s) = Provider::at_mut(&mut e.services.objects, id) else {
             return then(e, u32::MAX);
         };
-        if r.value() != 0 {
+        if r != 0 {
             s.read_mode = ReadMode::Bytes;
             return read_callback(e, id, request, then);
         }
         callback(e, Callback::Tell, tell, [source], move |e, r| {
-            let end = r.value() as i32;
+            let end = r as i32;
             seek_absolute(e, id, u64::from(position), move |e, ok| {
-                let Some(s) = Provider::at_mut(&mut e.sys.objects, id) else {
+                let Some(s) = Provider::at_mut(&mut e.services.objects, id) else {
                     return then(e, u32::MAX);
                 };
                 if !ok {
@@ -621,30 +733,30 @@ fn measure_block_source(
 
 // Only commit decoder state or resume a read at a confirmed position.
 fn seek_absolute(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     id: Identity<StreamSlot>,
     position: u64,
-    then: impl FnOnce(&mut Env<'_>, bool) -> Outcome + 'static,
-) -> Outcome {
-    let Some(s) = Provider::at(&e.sys.objects, id) else {
+    then: impl FnOnce(&mut ServiceEnv<'_>, bool) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let Some(s) = Provider::at(&e.services.objects, id) else {
         return then(e, false);
     };
     let (source, [_, seek, _, tell]) = (s.datasource, s.callbacks);
-    let args = [source, position as u32, (position >> 32) as u32, 0];
+    let args = seek_args(e, source, position, 0);
     callback(e, Callback::Seek, seek, args, move |e, r| {
-        if r.value() != 0 || Provider::at(&e.sys.objects, id).is_none() {
+        if r != 0 || Provider::at(&e.services.objects, id).is_none() {
             return then(e, false);
         }
         callback(e, Callback::Tell, tell, [source], move |e, r| {
-            then(e, u64::from(r.value()) == position)
+            then(e, u64::from(r) == position)
         })
     })
 }
 
 struct Stream {
-    datasource: u32,
-    callbacks: [u32; 4],
-    arena: u32,
+    datasource: u64,
+    callbacks: [u64; 4],
+    arena: u64,
     read_mode: ReadMode,
     seekable: bool,
     partial: bool,
@@ -657,39 +769,80 @@ struct Stream {
 enum Operation {
     Open,
     Read {
-        output: u32,
+        output: u64,
         length: u32,
         endian: bool,
         word: u32,
         signed: bool,
-        section: u32,
+        section: u64,
     },
     Seek {
         target: u64,
     },
 }
 
-fn error(code: i32) -> Outcome {
-    Outcome::Return(code as u32)
+fn error(code: i32) -> ServiceOutcome {
+    ServiceOutcome::Return(code as u32)
 }
-fn total_error(name: &str, code: i32) -> Outcome {
-    if matches!(name, "ov_time_total" | "ov_time_tell") {
-        Outcome::ReturnF64(f64::from(code))
+/// Whether the function returns a `double`.
+fn is_real(name: &str) -> bool {
+    matches!(name, "ov_time_total" | "ov_time_tell")
+}
+/// A `double` result, whose bits the entry of either width moves to its place.
+fn real(value: f64) -> ServiceOutcome {
+    ServiceOutcome::Return64(value.to_bits())
+}
+fn pointer(e: &ServiceEnv<'_>, at: u64) -> ServiceOutcome {
+    if e.is_64() {
+        ServiceOutcome::Return64(at)
     } else {
-        Outcome::Return64(code as i64 as u64)
+        ServiceOutcome::Return(at as u32)
+    }
+}
+fn total_error(name: &str, code: i32) -> ServiceOutcome {
+    if is_real(name) {
+        real(f64::from(code))
+    } else {
+        ServiceOutcome::Return64(code as i64 as u64)
     }
 }
 
-fn call(e: &mut Env<'_>) -> Outcome {
-    let name = EXPORTS[e.sys.thunks.get(e.thunk).f.data as usize].0;
-    let vf = e.arg(0);
+/// An i386 export. The bits of a `double` go to the x87 stack.
+fn call32(e: &mut Env<'_>) -> Outcome {
+    fn x87(outcome: Outcome) -> Outcome {
+        match outcome {
+            Outcome::Return64(bits) => Outcome::ReturnF64(f64::from_bits(bits)),
+            Outcome::Call {
+                target,
+                args,
+                then,
+                stack,
+                unwindable,
+            } => Outcome::Call {
+                target,
+                args,
+                then: Box::new(move |e, resume| x87(then(e, resume))),
+                stack,
+                unwindable,
+            },
+            other => other,
+        }
+    }
+    let index = e.sys.thunks.get(e.thunk).f.data as usize;
+    let (name, argc, _) = EXPORTS[index];
+    let outcome = crate::run_service(e, argc.into(), HANDLERS[index]);
+    if is_real(name) { x87(outcome) } else { outcome }
+}
+
+fn call(e: &mut ServiceEnv<'_>, name: &'static str) -> ServiceOutcome {
+    let vf = arg(e, 0);
     if matches!(
         name,
         "ov_read" | "ov_clear" | "ov_pcm_seek" | "ov_time_seek" | "ov_test_open"
     ) && e
         .ext
         .get::<Provider>()
-        .get(&e.sys.objects, vf)
+        .get(&e.services.objects, vf)
         .is_some_and(|s| s.busy)
     {
         return error(OV_EINVAL);
@@ -698,8 +851,8 @@ fn call(e: &mut Env<'_>) -> Outcome {
         "ov_open_callbacks" | "ov_test_callbacks" => open(e, name == "ov_test_callbacks"),
         "ov_clear" => clear(e, vf),
         "ov_read" => {
-            let word = e.arg(4);
-            let length = e.arg(2);
+            let word = arg(e, 4) as u32;
+            let length = arg(e, 2) as u32;
             if !matches!(word, 1 | 2) || length > i32::MAX as u32 {
                 return error(OV_EINVAL);
             }
@@ -707,18 +860,22 @@ fn call(e: &mut Env<'_>) -> Outcome {
                 e,
                 vf,
                 Operation::Read {
-                    output: e.arg(1),
+                    output: arg(e, 1),
                     length,
-                    endian: e.arg(3) != 0,
+                    endian: arg(e, 3) as u32 != 0,
                     word,
-                    signed: e.arg(5) != 0,
-                    section: e.arg(6),
+                    signed: arg(e, 5) as u32 != 0,
+                    section: arg(e, 6),
                 },
             )
         }
         "ov_pcm_seek" | "ov_time_seek" => {
-            let bits = u64::from(e.arg(1)) | (u64::from(e.arg(2)) << 32);
-            let Some(s) = e.ext.get::<Provider>().get(&e.sys.objects, vf) else {
+            let bits = if e.is_64() {
+                arg(e, 1)
+            } else {
+                arg(e, 1) | (arg(e, 2) << 32)
+            };
+            let Some(s) = e.ext.get::<Provider>().get(&e.services.objects, vf) else {
                 return error(OV_EINVAL);
             };
             if s.partial {
@@ -735,12 +892,10 @@ fn call(e: &mut Env<'_>) -> Outcome {
             };
             seek(e, vf, target)
         }
-        "ov_time_total" | "ov_pcm_total" | "ov_raw_total" => {
-            totals(e, vf, e.arg(1) as i32, name.to_owned())
-        }
+        "ov_time_total" | "ov_pcm_total" | "ov_raw_total" => totals(e, vf, arg(e, 1) as i32, name),
         _ => {
-            let link = e.arg(1) as i32;
-            let Some(s) = e.ext.get::<Provider>().get_mut(&mut e.sys.objects, vf) else {
+            let link = arg(e, 1) as i32;
+            let Some(s) = e.ext.get::<Provider>().get_mut(&mut e.services.objects, vf) else {
                 return if matches!(name, "ov_time_tell" | "ov_pcm_tell" | "ov_raw_tell") {
                     total_error(name, OV_EINVAL)
                 } else {
@@ -748,7 +903,7 @@ fn call(e: &mut Env<'_>) -> Outcome {
                         name,
                         "ov_info" | "ov_comment" | "ov_streams" | "ov_seekable"
                     ) {
-                        Outcome::Return(0)
+                        ServiceOutcome::Return(0)
                     } else {
                         error(OV_EINVAL)
                     }
@@ -764,60 +919,69 @@ fn call(e: &mut Env<'_>) -> Outcome {
                     }
                     s.partial = false;
                     publish(e, vf);
-                    Outcome::Return(0)
+                    ServiceOutcome::Return(0)
                 }
-                "ov_info" => Outcome::Return(if s.seekable && link > 0 {
-                    0
-                } else {
-                    s.arena + READ_SIZE
-                }),
-                "ov_comment" => Outcome::Return(if s.seekable && link > 0 {
-                    0
-                } else {
-                    s.arena + READ_SIZE + 32
-                }),
-                "ov_pcm_tell" => Outcome::Return64(s.codec.pcm_position()),
-                "ov_raw_tell" => Outcome::Return64(s.codec.raw_position()),
-                "ov_time_tell" => Outcome::ReturnF64(
-                    s.codec.pcm_position() as f64 / f64::from(s.codec.format().sample_rate),
-                ),
-                "ov_seekable" => Outcome::Return(u32::from(s.seekable)),
-                "ov_streams" => Outcome::Return(1),
-                "ov_serialnumber" => Outcome::Return(s.codec.format().serial),
+                "ov_info" | "ov_comment" if s.seekable && link > 0 => pointer(e, 0),
+                "ov_info" => {
+                    let at = s.arena + u64::from(READ_SIZE);
+                    pointer(e, at)
+                }
+                "ov_comment" => {
+                    let at = s.arena + u64::from(READ_SIZE);
+                    pointer(e, at + Layout::of(e).comment as u64)
+                }
+                "ov_pcm_tell" => ServiceOutcome::Return64(s.codec.pcm_position()),
+                "ov_raw_tell" => ServiceOutcome::Return64(s.codec.raw_position()),
+                "ov_time_tell" => {
+                    real(s.codec.pcm_position() as f64 / f64::from(s.codec.format().sample_rate))
+                }
+                "ov_seekable" => ServiceOutcome::Return(u32::from(s.seekable)),
+                "ov_streams" => ServiceOutcome::Return(1),
+                "ov_serialnumber" => ServiceOutcome::Return(s.codec.format().serial),
                 _ => error(OV_EINVAL),
             }
         }
     }
 }
 
-fn open(e: &mut Env<'_>, partial: bool) -> Outcome {
-    let vf = e.arg(1);
-    let initial = e.arg(2);
-    let initial_len = e.arg(3);
-    let callbacks = [e.arg(4), e.arg(5), e.arg(6), e.arg(7)];
-    let datasource = e.arg(0);
+fn open(e: &mut ServiceEnv<'_>, partial: bool) -> ServiceOutcome {
+    let vf = arg(e, 1);
+    let initial = arg(e, 2);
+    let initial_len = arg(e, 3) as u32;
+    let mut callbacks = [4, 5, 6, 7].map(|index| arg(e, index));
+    let datasource = arg(e, 0);
+    if e.is_64() {
+        // A structure of this size is passed as a pointer to a copy.
+        let at = callbacks[0];
+        for (index, callback) in callbacks.iter_mut().enumerate() {
+            let Ok(target) = e.mem().read_ptr(at + 8 * index as u64) else {
+                return error(OV_EINVAL);
+            };
+            *callback = target;
+        }
+    }
     if vf == 0
         || callbacks[0] == 0
         || initial_len > i32::MAX as u32
         || e.ext
             .get::<Provider>()
-            .identity(&e.sys.objects, vf)
+            .identity(&e.services.objects, vf)
             .is_some()
     {
         return error(OV_EINVAL);
     }
     let mut raw = vec![0; initial_len as usize];
-    if initial_len != 0 && e.cpu.read(initial, &mut raw).is_err() {
+    if initial_len != 0 && e.mem().read(initial, &mut raw).is_err() {
         return error(OV_EINVAL);
     }
-    if e.cpu.write(vf, &[0; VF_PREFIX]).is_err() {
+    if erase(e, vf).is_err() {
         return error(OV_EFAULT);
     }
-    let Ok(arena) = e.sys.vm.alloc(e.cpu, ARENA_SIZE, Prot::RW) else {
+    let Ok(arena) = e.vm.alloc_storage(ARENA_SIZE, PAGE) else {
         return error(OV_EFAULT);
     };
     let inserted = e.ext.get_mut::<Provider>().insert(
-        &mut e.sys.objects,
+        &mut e.services.objects,
         vf,
         Stream {
             datasource,
@@ -832,79 +996,79 @@ fn open(e: &mut Env<'_>, partial: bool) -> Outcome {
         },
     );
     if !inserted {
-        let _ = e.sys.vm.free(e.cpu, arena);
+        e.vm.free_storage(arena);
         return error(OV_EFAULT);
     }
     e.ext.get_mut::<Provider>().stats.opens += 1;
     let identity = e
         .ext
         .get::<Provider>()
-        .identity(&e.sys.objects, vf)
+        .identity(&e.services.objects, vf)
         .unwrap();
     if callbacks[1] == 0 || callbacks[3] == 0 {
         return advance(e, vf, Operation::Open);
     }
-    let datasource = e.arg(0);
-    callback(
-        e,
-        Callback::Seek,
-        callbacks[1],
-        [datasource, 0, 0, 1],
-        move |e, r| {
-            if Provider::at(&e.sys.objects, identity).is_none() {
-                return error(OV_EINVAL);
-            }
-            if r.value() as i32 != 0 {
-                return advance(e, vf, Operation::Open);
-            }
-            callback(
-                e,
-                Callback::Tell,
-                callbacks[3],
-                [datasource],
-                move |e, r| {
-                    let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
-                        return error(OV_EINVAL);
-                    };
-                    if r.value() as i32 >= 0 {
-                        s.seekable = true;
-                        s.codec.set_source_position(u64::from(r.value()));
-                    }
-                    advance(e, vf, Operation::Open)
-                },
-            )
-        },
-    )
+    let args = seek_args(e, datasource, 0, 1);
+    callback(e, Callback::Seek, callbacks[1], args, move |e, r| {
+        if Provider::at(&e.services.objects, identity).is_none() {
+            return error(OV_EINVAL);
+        }
+        if r as i32 != 0 {
+            return advance(e, vf, Operation::Open);
+        }
+        callback(
+            e,
+            Callback::Tell,
+            callbacks[3],
+            [datasource],
+            move |e, r| {
+                let Some(s) = Provider::at_mut(&mut e.services.objects, identity) else {
+                    return error(OV_EINVAL);
+                };
+                if r as i32 >= 0 {
+                    s.seekable = true;
+                    s.codec.set_source_position(u64::from(r));
+                }
+                advance(e, vf, Operation::Open)
+            },
+        )
+    })
 }
 
-fn clear(e: &mut Env<'_>, vf: u32) -> Outcome {
-    let Some(s) = e.ext.get::<Provider>().remove(&mut e.sys.objects, vf) else {
-        return Outcome::Return(0);
+/// Clear the fields that programs read.
+fn erase(e: &mut ServiceEnv<'_>, vf: u64) -> Result<(), adv_cpu::MemFault64> {
+    let size = Layout::of(e).prefix();
+    e.mem_mut().fill(vf, 0, size)
+}
+
+fn clear(e: &mut ServiceEnv<'_>, vf: u64) -> ServiceOutcome {
+    let Some(s) = e.ext.get::<Provider>().remove(&mut e.services.objects, vf) else {
+        return ServiceOutcome::Return(0);
     };
     e.ext.get_mut::<Provider>().stats.clears += 1;
-    let _ = e.cpu.write(vf, &[0; VF_PREFIX]);
-    let _ = e.sys.vm.free(e.cpu, s.arena);
+    let _ = erase(e, vf);
+    e.vm.free_storage(s.arena);
     if s.callbacks[2] == 0 {
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     } else {
         callback(
             e,
             Callback::Close,
             s.callbacks[2],
             [s.datasource],
-            |_, _| Outcome::Return(0),
+            |_, _| ServiceOutcome::Return(0),
         )
     }
 }
 
-fn abandon(e: &mut Env<'_>, vf: u32, code: i32, opening: bool) -> Outcome {
-    if opening && let Some(s) = e.ext.get::<Provider>().remove(&mut e.sys.objects, vf) {
+fn abandon(e: &mut ServiceEnv<'_>, vf: u64, code: i32, opening: bool) -> ServiceOutcome {
+    if opening && let Some(s) = e.ext.get::<Provider>().remove(&mut e.services.objects, vf) {
         e.ext.get_mut::<Provider>().stats.failed_opens += 1;
-        let _ = e.sys.vm.free(e.cpu, s.arena);
-        let _ = e.cpu.write(vf, &[0; VF_PREFIX]);
+        e.vm.free_storage(s.arena);
+        let _ = erase(e, vf);
         // Failed open never takes ownership and must not invoke close_func.
     }
-    if !opening && let Some(s) = e.ext.get::<Provider>().get_mut(&mut e.sys.objects, vf) {
+    if !opening && let Some(s) = e.ext.get::<Provider>().get_mut(&mut e.services.objects, vf) {
         s.busy = false;
     }
     error(code)
@@ -918,48 +1082,51 @@ fn codec_error(error: DecodeError) -> i32 {
         DecodeError::UnexpectedSampleFormat => OV_EFAULT,
     }
 }
-fn header(s: &mut Stream, packet: Packet) -> Result<(), i32> {
+fn header(s: &mut Stream, packet: Packet, layout: &Layout) -> Result<(), i32> {
     // Keep guest layout bounds validation before committing the comment header.
     if s.codec.header_count() == 1 {
         s.codec.validate_header(&packet).map_err(codec_error)?;
-        s.comment_memory = parse_comments(&packet.data, s.arena + READ_SIZE + 32)?;
+        s.comment_memory = parse_comments(&packet.data, s.arena + u64::from(READ_SIZE), layout)?;
     }
     s.codec.accept_header(packet).map_err(codec_error)
 }
 
-fn parse_comments(data: &[u8], base: u32) -> Result<Vec<u8>, i32> {
+/// `vorbis_comment` and what it points to, for `layout.comment` past `info`.
+fn parse_comments(data: &[u8], info: u64, layout: &Layout) -> Result<Vec<u8>, i32> {
     let parsed = adv_device::vorbis::parse_comments(data).map_err(codec_error)?;
     let vendor = parsed.vendor;
     let comments = parsed.values;
     let count = comments.len();
+    let base = info + layout.comment as u64;
+    let width = layout.width;
     let pointer_offset = 112usize; // Reserve fixed vi/offset/length public arrays.
-    let length_offset = pointer_offset + (count + 1) * 4;
+    let length_offset = pointer_offset + (count + 1) * width;
     let strings_offset = length_offset + count * 4;
     let required =
         strings_offset + vendor.len() + 1 + comments.iter().map(|c| c.len() + 1).sum::<usize>();
-    if required > READ_SIZE as usize - 32 {
+    if required > READ_SIZE as usize - layout.comment {
         return Err(OV_EFAULT);
     }
     let mut memory = vec![0u8; required];
-    memory[0..4].copy_from_slice(&(base + pointer_offset as u32).to_le_bytes());
-    memory[4..8].copy_from_slice(&(base + length_offset as u32).to_le_bytes());
-    memory[8..12].copy_from_slice(&(count as u32).to_le_bytes());
-    memory[12..16].copy_from_slice(&(base + strings_offset as u32).to_le_bytes());
-    memory[strings_offset..strings_offset + vendor.len()].copy_from_slice(&vendor);
+    let mut put = |at: usize, bytes: &[u8]| memory[at..at + bytes.len()].copy_from_slice(bytes);
+    let pointer = |offset: usize| (base + offset as u64).to_le_bytes();
+    put(0, layout.pointer(&pointer(pointer_offset)));
+    put(width, layout.pointer(&pointer(length_offset)));
+    put(2 * width, &(count as u32).to_le_bytes());
+    put(3 * width, layout.pointer(&pointer(strings_offset)));
+    put(strings_offset, &vendor);
     let mut cursor = strings_offset + vendor.len() + 1;
     for (i, comment) in comments.iter().enumerate() {
-        memory[pointer_offset + i * 4..pointer_offset + (i + 1) * 4]
-            .copy_from_slice(&(base + cursor as u32).to_le_bytes());
-        memory[length_offset + i * 4..length_offset + (i + 1) * 4]
-            .copy_from_slice(&(comment.len() as u32).to_le_bytes());
-        memory[cursor..cursor + comment.len()].copy_from_slice(comment);
+        put(pointer_offset + i * width, layout.pointer(&pointer(cursor)));
+        put(length_offset + i * 4, &(comment.len() as u32).to_le_bytes());
+        put(cursor, comment);
         cursor += comment.len() + 1;
     }
     Ok(memory)
 }
 
-fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
-    let Some((identity, mut s)) = e.ext.get::<Provider>().take(&mut e.sys.objects, vf) else {
+fn advance(e: &mut ServiceEnv<'_>, vf: u64, op: Operation) -> ServiceOutcome {
+    let Some((identity, mut s)) = e.ext.get::<Provider>().take(&mut e.services.objects, vf) else {
         return error(OV_EINVAL);
     };
     let opening = matches!(op, Operation::Open);
@@ -968,22 +1135,22 @@ fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
         && (s.partial || (s.codec.header_count() != 3 && !matches!(op, Operation::Seek { .. })))
     {
         s.busy = false;
-        Provider::put(&mut e.sys.objects, identity, s);
+        Provider::put(&mut e.services.objects, identity, s);
         return error(OV_EINVAL);
     }
     if let Operation::Read { length, word, .. } = &op
         && (*length as usize) < s.codec.format().channels * (*word as usize)
     {
         s.busy = false;
-        Provider::put(&mut e.sys.objects, identity, s);
+        Provider::put(&mut e.services.objects, identity, s);
         return error(OV_EINVAL);
     }
     loop {
         if opening && s.codec.header_count() == 3 {
             s.busy = false;
-            Provider::put(&mut e.sys.objects, identity, s);
+            Provider::put(&mut e.services.objects, identity, s);
             publish(e, vf);
-            return Outcome::Return(0);
+            return ServiceOutcome::Return(0);
         }
         match &op {
             Operation::Read {
@@ -1007,41 +1174,41 @@ fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
                     },
                 );
                 let count = bytes.len();
-                let result = if e.cpu.write(*output, bytes).is_err()
-                    || (*section != 0 && e.cpu.write_u32(*section, 0).is_err())
+                let result = if e.mem_mut().write(*output, bytes).is_err()
+                    || (*section != 0 && e.mem_mut().write_u32(*section, 0).is_err())
                 {
                     error(OV_EFAULT)
                 } else {
                     s.codec.consume_samples(count / *word as usize);
-                    Outcome::Return(count as u32)
+                    ServiceOutcome::Return(count as u32)
                 };
                 s.busy = false;
-                Provider::put(&mut e.sys.objects, identity, s);
+                Provider::put(&mut e.services.objects, identity, s);
                 publish(e, vf);
                 return result;
             }
             Operation::Seek { target } if s.codec.has_pcm() => {
                 if s.codec.skip_to(*target) {
                     s.busy = false;
-                    Provider::put(&mut e.sys.objects, identity, s);
+                    Provider::put(&mut e.services.objects, identity, s);
                     publish(e, vf);
-                    return Outcome::Return(0);
+                    return ServiceOutcome::Return(0);
                 }
             }
             Operation::Seek { target }
                 if s.codec.header_count() == 3 && s.codec.pcm_position() == *target =>
             {
                 s.busy = false;
-                Provider::put(&mut e.sys.objects, identity, s);
+                Provider::put(&mut e.services.objects, identity, s);
                 publish(e, vf);
-                return Outcome::Return(0);
+                return ServiceOutcome::Return(0);
             }
             _ => {}
         }
         match s.codec.next_packet() {
             Next::Packet(p) => {
                 let result = if s.codec.header_count() < 3 {
-                    header(&mut s, p)
+                    header(&mut s, p, Layout::of(e))
                 } else {
                     let before = s.codec.decoded_frames();
                     let result = s.codec.decode_packet(p).map_err(codec_error);
@@ -1051,16 +1218,16 @@ fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
                     result
                 };
                 if let Err(code) = result {
-                    Provider::put(&mut e.sys.objects, identity, s);
+                    Provider::put(&mut e.services.objects, identity, s);
                     return abandon(e, vf, code, opening);
                 }
             }
             Next::More => {
                 s.codec.compact_input();
                 let scratch = s.arena;
-                Provider::put(&mut e.sys.objects, identity, s);
+                Provider::put(&mut e.services.objects, identity, s);
                 return read_callback(e, identity, READ_SIZE, move |e, length| {
-                    if Provider::at(&e.sys.objects, identity).is_none() {
+                    if Provider::at(&e.services.objects, identity).is_none() {
                         return error(OV_EINVAL);
                     }
                     if length > READ_SIZE {
@@ -1068,10 +1235,10 @@ fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
                     }
                     e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
                     let mut bytes = vec![0; length as usize];
-                    if e.cpu.read(scratch, &mut bytes).is_err() {
+                    if e.mem().read(scratch, &mut bytes).is_err() {
                         return abandon(e, vf, OV_EREAD, opening);
                     }
-                    let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
+                    let Some(s) = Provider::at_mut(&mut e.services.objects, identity) else {
                         return error(OV_EINVAL);
                     };
                     s.codec.feed(bytes);
@@ -1079,7 +1246,7 @@ fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
                 });
             }
             Next::Eof => {
-                Provider::put(&mut e.sys.objects, identity, s);
+                Provider::put(&mut e.services.objects, identity, s);
                 return abandon(
                     e,
                     vf,
@@ -1094,58 +1261,67 @@ fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
                 );
             }
             Next::Error(code) => {
-                Provider::put(&mut e.sys.objects, identity, s);
+                Provider::put(&mut e.services.objects, identity, s);
                 return abandon(e, vf, codec_error(code), opening);
             }
         }
     }
 }
 
-fn publish(e: &mut Env<'_>, vf: u32) {
-    let s = e.ext.get::<Provider>().get(&e.sys.objects, vf).unwrap();
-    let info = s.arena + READ_SIZE;
-    let mut prefix = [0u8; VF_PREFIX];
-    let mut word = |offset: usize, value: u32| {
-        prefix[offset..offset + 4].copy_from_slice(&value.to_le_bytes())
-    };
-    word(0, s.datasource);
-    word(4, u32::from(s.seekable));
-    word(0x34, 1);
-    word(0x38, info + 64);
-    word(0x3c, info + 80);
-    word(0x40, info + 88);
-    word(0x44, info + 96);
-    word(0x48, info);
-    word(0x4c, info + 32);
-    word(0x58, if s.partial { 1 } else { 2 });
-    word(0x5c, s.codec.format().serial);
-    let raw_offset = s.codec.raw_position();
-    prefix[8..16].copy_from_slice(&raw_offset.to_le_bytes());
-    prefix[16..24].copy_from_slice(&s.codec.source_length().unwrap_or(0).to_le_bytes());
-    prefix[0x50..0x58].copy_from_slice(&s.codec.pcm_position().to_le_bytes());
-    let mut vi = [0u8; 32];
+fn publish(e: &mut ServiceEnv<'_>, vf: u64) {
+    let layout = Layout::of(e);
+    let s = e
+        .ext
+        .get::<Provider>()
+        .get(&e.services.objects, vf)
+        .unwrap();
+    let info = s.arena + u64::from(READ_SIZE);
+    let comment = info + layout.comment as u64;
+    let arrays = info + layout.arrays as u64;
+    // offsets[2], dataoffsets[1], serialnos[1] and pcmlengths[2].
+    let [offsets, data_offsets, serials, lengths] = [0, 16, 24, 32].map(|at| arrays + at);
+    let mut prefix = vec![0u8; layout.prefix()];
+    let mut put = |at: usize, bytes: &[u8]| prefix[at..at + bytes.len()].copy_from_slice(bytes);
+    let serial = s.codec.format().serial.to_le_bytes();
+    let source_length = s.codec.source_length().unwrap_or(0).to_le_bytes();
+    put(0, layout.pointer(&s.datasource.to_le_bytes()));
+    put(layout.width, &u32::from(s.seekable).to_le_bytes());
+    put(layout.offset, &s.codec.raw_position().to_le_bytes());
+    put(layout.offset + 8, &source_length);
+    put(layout.links, &1u32.to_le_bytes());
+    for (i, at) in [offsets, data_offsets, serials, lengths, info, comment]
+        .into_iter()
+        .enumerate()
+    {
+        let at = at.to_le_bytes();
+        put(layout.pointers + i * layout.width, layout.pointer(&at));
+    }
+    put(layout.pcm(), &s.codec.pcm_position().to_le_bytes());
+    let ready: u32 = if s.partial { 1 } else { 2 };
+    put(layout.pcm() + 8, &ready.to_le_bytes());
+    put(layout.pcm() + 12, &serial);
+    // `codec_setup` follows seven 32-bit fields.
+    let mut vi = [0u8; 28];
     if let Some(header) = s.codec.identification_header() {
         vi[4..8].copy_from_slice(&(s.codec.format().channels as u32).to_le_bytes());
         vi[8..12].copy_from_slice(&s.codec.format().sample_rate.to_le_bytes());
         vi[12..24].copy_from_slice(&header[16..28]);
     }
-    let _ = e.cpu.write(vf, &prefix);
-    let _ = e.cpu.write(info, &vi);
-    let _ = e.cpu.write(info + 32, &s.comment_memory);
-    let _ = e.cpu.write(info + 64, &0u64.to_le_bytes());
-    let _ = e.cpu.write(
-        info + 72,
-        &s.codec.source_length().unwrap_or(0).to_le_bytes(),
-    );
-    let _ = e
-        .cpu
-        .write(info + 80, &s.codec.data_position().to_le_bytes());
-    let _ = e.cpu.write_u32(info + 88, s.codec.format().serial);
-    let _ = e.cpu.write(info + 96, &0u64.to_le_bytes());
-    let _ = e.cpu.write(
-        info + 104,
-        &s.codec.total_frames().unwrap_or(0).to_le_bytes(),
-    );
+    let frames = s.codec.total_frames().unwrap_or(0).to_le_bytes();
+    let memory = e.vm.mem_mut();
+    for (at, bytes) in [
+        (vf, prefix.as_slice()),
+        (info, &vi),
+        (comment, &s.comment_memory),
+        (offsets, &0u64.to_le_bytes()),
+        (offsets + 8, &source_length),
+        (data_offsets, &s.codec.data_position().to_le_bytes()),
+        (serials, &serial),
+        (lengths, &0u64.to_le_bytes()),
+        (lengths + 8, &frames),
+    ] {
+        let _ = memory.write(at, bytes);
+    }
 }
 
 struct BisectBest {
@@ -1155,9 +1331,9 @@ struct BisectBest {
 }
 
 struct Bisect {
-    vf: u32,
+    vf: u64,
     identity: Identity<StreamSlot>,
-    scratch: u32,
+    scratch: u64,
     serial: u32,
     target: u64,
     lo: u64,
@@ -1172,8 +1348,8 @@ const BISECT_MAX_ITERS: u8 = 24;
 const BISECT_CONVERGE_BYTES: u64 = 8 * 1024;
 const BISECT_MAX_PROBE: usize = 2 * 65_307;
 
-fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
-    let Some(s) = e.ext.get::<Provider>().get(&e.sys.objects, vf) else {
+fn seek(e: &mut ServiceEnv<'_>, vf: u64, target: u64) -> ServiceOutcome {
+    let Some(s) = e.ext.get::<Provider>().get(&e.services.objects, vf) else {
         return error(OV_EINVAL);
     };
     if !s.seekable {
@@ -1185,7 +1361,7 @@ fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
     let identity = e
         .ext
         .get::<Provider>()
-        .identity(&e.sys.objects, vf)
+        .identity(&e.services.objects, vf)
         .unwrap();
     let callbacks = s.callbacks;
     let datasource = s.datasource;
@@ -1196,7 +1372,7 @@ fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
     let ready_for_bisect = target > 0 && s.codec.header_count() == 3 && callbacks[3] != 0;
     e.ext
         .get::<Provider>()
-        .get_mut(&mut e.sys.objects, vf)
+        .get_mut(&mut e.services.objects, vf)
         .unwrap()
         .busy = true;
     if !ready_for_bisect {
@@ -1222,45 +1398,40 @@ fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
         return bisect_step(e, bisect);
     }
     // Discover total byte length via SEEK_END + Tell once, then bisect.
-    callback(
-        e,
-        Callback::Seek,
-        callbacks[1],
-        [datasource, 0, 0, 2],
-        move |e, r| {
-            if Provider::at(&e.sys.objects, bisect.identity).is_none() {
-                return error(OV_EINVAL);
-            }
-            if r.value() as i32 != 0 {
-                return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
-            }
-            callback(
-                e,
-                Callback::Tell,
-                callbacks[3],
-                [datasource],
-                move |e, r| {
-                    let mut bisect = bisect;
-                    let Some(s) = Provider::at_mut(&mut e.sys.objects, bisect.identity) else {
-                        return error(OV_EINVAL);
-                    };
-                    if (r.value() as i32) < 0 {
-                        return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
-                    }
-                    let end = u64::from(r.value());
-                    s.codec.set_source_length(end);
-                    bisect.hi = end;
-                    if bisect.lo >= bisect.hi {
-                        return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
-                    }
-                    bisect_step(e, bisect)
-                },
-            )
-        },
-    )
+    let args = seek_args(e, datasource, 0, 2);
+    callback(e, Callback::Seek, callbacks[1], args, move |e, r| {
+        if Provider::at(&e.services.objects, bisect.identity).is_none() {
+            return error(OV_EINVAL);
+        }
+        if r as i32 != 0 {
+            return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
+        }
+        callback(
+            e,
+            Callback::Tell,
+            callbacks[3],
+            [datasource],
+            move |e, r| {
+                let mut bisect = bisect;
+                let Some(s) = Provider::at_mut(&mut e.services.objects, bisect.identity) else {
+                    return error(OV_EINVAL);
+                };
+                if (r as i32) < 0 {
+                    return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
+                }
+                let end = u64::from(r);
+                s.codec.set_source_length(end);
+                bisect.hi = end;
+                if bisect.lo >= bisect.hi {
+                    return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
+                }
+                bisect_step(e, bisect)
+            },
+        )
+    })
 }
 
-fn bisect_step(e: &mut Env<'_>, mut bisect: Bisect) -> Outcome {
+fn bisect_step(e: &mut ServiceEnv<'_>, mut bisect: Bisect) -> ServiceOutcome {
     if bisect.hi.saturating_sub(bisect.lo) <= BISECT_CONVERGE_BYTES
         || bisect.iterations >= BISECT_MAX_ITERS
     {
@@ -1271,7 +1442,7 @@ fn bisect_step(e: &mut Env<'_>, mut bisect: Bisect) -> Outcome {
     bisect.probe_at = mid;
     bisect.probe.clear();
     seek_absolute(e, bisect.identity, mid, move |e, ok| {
-        if Provider::at(&e.sys.objects, bisect.identity).is_none() {
+        if Provider::at(&e.services.objects, bisect.identity).is_none() {
             return error(OV_EINVAL);
         }
         if !ok {
@@ -1281,7 +1452,7 @@ fn bisect_step(e: &mut Env<'_>, mut bisect: Bisect) -> Outcome {
     })
 }
 
-fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
+fn bisect_read(e: &mut ServiceEnv<'_>, bisect: Bisect) -> ServiceOutcome {
     let max_bytes = bisect
         .hi
         .saturating_sub(bisect.probe_at)
@@ -1295,7 +1466,7 @@ fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
     let request = remaining.min(READ_SIZE as usize) as u32;
     read_callback(e, bisect.identity, request, move |e, length| {
         let mut bisect = bisect;
-        if Provider::at(&e.sys.objects, bisect.identity).is_none() {
+        if Provider::at(&e.services.objects, bisect.identity).is_none() {
             return error(OV_EINVAL);
         }
         if length > request {
@@ -1308,7 +1479,7 @@ fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
         e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
         let old_len = bisect.probe.len();
         bisect.probe.resize(old_len + length as usize, 0);
-        if e.cpu
+        if e.mem()
             .read(bisect.scratch, &mut bisect.probe[old_len..])
             .is_err()
         {
@@ -1364,7 +1535,7 @@ fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
     })
 }
 
-fn bisect_finish(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
+fn bisect_finish(e: &mut ServiceEnv<'_>, bisect: Bisect) -> ServiceOutcome {
     let Some(best) = bisect.best else {
         return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
     };
@@ -1373,7 +1544,7 @@ fn bisect_finish(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
     let identity = bisect.identity;
     let target = bisect.target;
     seek_absolute(e, identity, next_pos, move |e, ok| {
-        let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
+        let Some(s) = Provider::at_mut(&mut e.services.objects, identity) else {
             return error(OV_EINVAL);
         };
         if !ok || s.codec.seek_to_page(best.offset, &best.bytes).is_err() {
@@ -1383,9 +1554,14 @@ fn bisect_finish(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
     })
 }
 
-fn seek_linear(e: &mut Env<'_>, vf: u32, identity: Identity<StreamSlot>, target: u64) -> Outcome {
+fn seek_linear(
+    e: &mut ServiceEnv<'_>,
+    vf: u64,
+    identity: Identity<StreamSlot>,
+    target: u64,
+) -> ServiceOutcome {
     seek_absolute(e, identity, 0, move |e, ok| {
-        let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
+        let Some(s) = Provider::at_mut(&mut e.services.objects, identity) else {
             return error(OV_EINVAL);
         };
         if !ok {
@@ -1398,15 +1574,15 @@ fn seek_linear(e: &mut Env<'_>, vf: u32, identity: Identity<StreamSlot>, target:
     })
 }
 
-fn totals(e: &mut Env<'_>, vf: u32, link: i32, name: String) -> Outcome {
-    let Some(s) = e.ext.get::<Provider>().get(&e.sys.objects, vf) else {
-        return total_error(&name, OV_EINVAL);
+fn totals(e: &mut ServiceEnv<'_>, vf: u64, link: i32, name: &'static str) -> ServiceOutcome {
+    let Some(s) = e.ext.get::<Provider>().get(&e.services.objects, vf) else {
+        return total_error(name, OV_EINVAL);
     };
     if link > 0 || !s.seekable || s.partial {
         return if name == "ov_time_total" {
-            Outcome::ReturnF64(f64::from(OV_EINVAL))
+            real(f64::from(OV_EINVAL))
         } else {
-            Outcome::Return64(OV_EINVAL as i64 as u64)
+            ServiceOutcome::Return64(OV_EINVAL as i64 as u64)
         };
     }
     if let Some(total) = s
@@ -1415,11 +1591,11 @@ fn totals(e: &mut Env<'_>, vf: u32, link: i32, name: String) -> Outcome {
         .filter(|_| name != "ov_raw_total" || s.codec.source_length().is_some())
     {
         return if name == "ov_time_total" {
-            Outcome::ReturnF64(total as f64 / f64::from(s.codec.format().sample_rate))
+            real(total as f64 / f64::from(s.codec.format().sample_rate))
         } else if name == "ov_pcm_total" {
-            Outcome::Return64(total)
+            ServiceOutcome::Return64(total)
         } else if let Some(end) = s.codec.source_length() {
-            Outcome::Return64(end)
+            ServiceOutcome::Return64(end)
         } else {
             error(OV_EINVAL)
         };
@@ -1430,29 +1606,33 @@ fn totals(e: &mut Env<'_>, vf: u32, link: i32, name: String) -> Outcome {
 }
 
 struct Scan {
-    vf: u32,
+    vf: u64,
     identity: Identity<StreamSlot>,
-    name: String,
-    datasource: u32,
-    callbacks: [u32; 4],
-    scratch: u32,
+    name: &'static str,
+    datasource: u64,
+    callbacks: [u64; 4],
+    scratch: u64,
     saved: u64,
     end: u64,
     start: u64,
     bytes: Vec<u8>,
 }
 
-fn scan_total(e: &mut Env<'_>, vf: u32, name: String) -> Outcome {
-    let s = e.ext.get::<Provider>().get(&e.sys.objects, vf).unwrap();
+fn scan_total(e: &mut ServiceEnv<'_>, vf: u64, name: &'static str) -> ServiceOutcome {
+    let s = e
+        .ext
+        .get::<Provider>()
+        .get(&e.services.objects, vf)
+        .unwrap();
     if s.busy {
-        return total_error(&name, OV_EINVAL);
+        return total_error(name, OV_EINVAL);
     }
     let mut scan = Scan {
         vf,
         identity: e
             .ext
             .get::<Provider>()
-            .identity(&e.sys.objects, vf)
+            .identity(&e.services.objects, vf)
             .unwrap(),
         name,
         datasource: s.datasource,
@@ -1465,7 +1645,7 @@ fn scan_total(e: &mut Env<'_>, vf: u32, name: String) -> Outcome {
     };
     e.ext
         .get::<Provider>()
-        .get_mut(&mut e.sys.objects, vf)
+        .get_mut(&mut e.services.objects, vf)
         .unwrap()
         .busy = true;
     e.ext.get_mut::<Provider>().stats.metadata_scans += 1;
@@ -1475,69 +1655,64 @@ fn scan_total(e: &mut Env<'_>, vf: u32, name: String) -> Outcome {
         scan.callbacks[3],
         [scan.datasource],
         move |e, r| {
-            let Some(s) = Provider::at_mut(&mut e.sys.objects, scan.identity) else {
-                return total_error(&scan.name, OV_EINVAL);
+            let Some(s) = Provider::at_mut(&mut e.services.objects, scan.identity) else {
+                return total_error(scan.name, OV_EINVAL);
             };
-            if (r.value() as i32) < 0 {
+            if (r as i32) < 0 {
                 s.busy = false;
-                return total_error(&scan.name, OV_EREAD);
+                return total_error(scan.name, OV_EREAD);
             }
-            scan.saved = u64::from(r.value());
-            callback(
-                e,
-                Callback::Seek,
-                scan.callbacks[1],
-                [scan.datasource, 0, 0, 2],
-                move |e, r| {
-                    if Provider::at(&e.sys.objects, scan.identity).is_none() {
-                        return total_error(&scan.name, OV_EINVAL);
-                    }
-                    if r.value() as i32 != 0 {
-                        return restore_scan(e, scan, Err(OV_EREAD));
-                    }
-                    callback(
-                        e,
-                        Callback::Tell,
-                        scan.callbacks[3],
-                        [scan.datasource],
-                        move |e, r| {
-                            if Provider::at(&e.sys.objects, scan.identity).is_none() {
-                                return total_error(&scan.name, OV_EINVAL);
+            scan.saved = u64::from(r);
+            let args = seek_args(e, scan.datasource, 0, 2);
+            callback(e, Callback::Seek, scan.callbacks[1], args, move |e, r| {
+                if Provider::at(&e.services.objects, scan.identity).is_none() {
+                    return total_error(scan.name, OV_EINVAL);
+                }
+                if r as i32 != 0 {
+                    return restore_scan(e, scan, Err(OV_EREAD));
+                }
+                callback(
+                    e,
+                    Callback::Tell,
+                    scan.callbacks[3],
+                    [scan.datasource],
+                    move |e, r| {
+                        if Provider::at(&e.services.objects, scan.identity).is_none() {
+                            return total_error(scan.name, OV_EINVAL);
+                        }
+                        if (r as i32) < 0 {
+                            return restore_scan(e, scan, Err(OV_EREAD));
+                        }
+                        scan.end = u64::from(r);
+                        // Two maximum Ogg pages cover an EOS page starting before the
+                        // final 64KiB. No PCM is decoded while measuring duration.
+                        scan.start = scan.end.saturating_sub(2 * 65_307);
+                        seek_absolute(e, scan.identity, scan.start, move |e, ok| {
+                            if Provider::at(&e.services.objects, scan.identity).is_none() {
+                                return total_error(scan.name, OV_EINVAL);
                             }
-                            if (r.value() as i32) < 0 {
+                            if !ok {
                                 return restore_scan(e, scan, Err(OV_EREAD));
                             }
-                            scan.end = u64::from(r.value());
-                            // Two maximum Ogg pages cover an EOS page starting before the
-                            // final 64KiB. No PCM is decoded while measuring duration.
-                            scan.start = scan.end.saturating_sub(2 * 65_307);
-                            seek_absolute(e, scan.identity, scan.start, move |e, ok| {
-                                if Provider::at(&e.sys.objects, scan.identity).is_none() {
-                                    return total_error(&scan.name, OV_EINVAL);
-                                }
-                                if !ok {
-                                    return restore_scan(e, scan, Err(OV_EREAD));
-                                }
-                                scan_read(e, scan)
-                            })
-                        },
-                    )
-                },
-            )
+                            scan_read(e, scan)
+                        })
+                    },
+                )
+            })
         },
     )
 }
 
-fn scan_read(e: &mut Env<'_>, scan: Scan) -> Outcome {
-    if Provider::at(&e.sys.objects, scan.identity).is_none() {
-        return total_error(&scan.name, OV_EINVAL);
+fn scan_read(e: &mut ServiceEnv<'_>, scan: Scan) -> ServiceOutcome {
+    if Provider::at(&e.services.objects, scan.identity).is_none() {
+        return total_error(scan.name, OV_EINVAL);
     }
     let remaining = scan
         .end
         .saturating_sub(scan.start + scan.bytes.len() as u64);
     if remaining == 0 {
-        let Some(s) = Provider::at(&e.sys.objects, scan.identity) else {
-            return total_error(&scan.name, OV_EINVAL);
+        let Some(s) = Provider::at(&e.services.objects, scan.identity) else {
+            return total_error(scan.name, OV_EINVAL);
         };
         let serial = s.codec.format().serial;
         let total = adv_device::vorbis::tail_total(&scan.bytes, serial);
@@ -1546,15 +1721,15 @@ fn scan_read(e: &mut Env<'_>, scan: Scan) -> Outcome {
     let request = remaining.min(u64::from(READ_SIZE)) as u32;
     read_callback(e, scan.identity, request, move |e, length| {
         let mut scan = scan;
-        if Provider::at(&e.sys.objects, scan.identity).is_none() {
-            return total_error(&scan.name, OV_EINVAL);
+        if Provider::at(&e.services.objects, scan.identity).is_none() {
+            return total_error(scan.name, OV_EINVAL);
         }
         if length == 0 || length > request {
             return restore_scan(e, scan, Err(OV_EREAD));
         }
         e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
         let mut bytes = vec![0; length as usize];
-        if e.cpu.read(scan.scratch, &mut bytes).is_err() {
+        if e.mem().read(scan.scratch, &mut bytes).is_err() {
             return restore_scan(e, scan, Err(OV_EREAD));
         }
         scan.bytes.extend(bytes);
@@ -1562,29 +1737,29 @@ fn scan_read(e: &mut Env<'_>, scan: Scan) -> Outcome {
     })
 }
 
-fn restore_scan(e: &mut Env<'_>, scan: Scan, result: Result<u64, i32>) -> Outcome {
-    if Provider::at(&e.sys.objects, scan.identity).is_none() {
-        return total_error(&scan.name, OV_EINVAL);
+fn restore_scan(e: &mut ServiceEnv<'_>, scan: Scan, result: Result<u64, i32>) -> ServiceOutcome {
+    if Provider::at(&e.services.objects, scan.identity).is_none() {
+        return total_error(scan.name, OV_EINVAL);
     }
     seek_absolute(e, scan.identity, scan.saved, move |e, ok| {
-        let Some(s) = Provider::at_mut(&mut e.sys.objects, scan.identity) else {
-            return total_error(&scan.name, OV_EINVAL);
+        let Some(s) = Provider::at_mut(&mut e.services.objects, scan.identity) else {
+            return total_error(scan.name, OV_EINVAL);
         };
         s.busy = false;
         if !ok {
-            return total_error(&scan.name, OV_EREAD);
+            return total_error(scan.name, OV_EREAD);
         }
         let total = match result {
             Ok(total) => total,
-            Err(code) => return total_error(&scan.name, code),
+            Err(code) => return total_error(scan.name, code),
         };
         s.codec.set_totals(total, scan.end);
         let outcome = if scan.name == "ov_time_total" {
-            Outcome::ReturnF64(total as f64 / f64::from(s.codec.format().sample_rate))
+            real(total as f64 / f64::from(s.codec.format().sample_rate))
         } else if scan.name == "ov_pcm_total" {
-            Outcome::Return64(total)
+            ServiceOutcome::Return64(total)
         } else {
-            Outcome::Return64(scan.end)
+            ServiceOutcome::Return64(scan.end)
         };
         publish(e, scan.vf);
         outcome
@@ -1595,10 +1770,10 @@ fn restore_scan(e: &mut Env<'_>, scan: Scan, result: Result<u64, i32>) -> Outcom
 mod tests {
     use super::*;
     fn compatible_ordinals(bytes: &[u8]) -> bool {
-        ordinal_layout_error(bytes).is_none()
+        image::layout(bytes, false).is_ok()
     }
     fn unsupported_dynamic_names(bytes: &[u8]) -> bool {
-        unsupported_dynamic_symbol(bytes, &lower_symbols(&mut |_| None)).is_some()
+        unsupported_dynamic_symbol(bytes, &lower_symbols(&mut |_| None, false)).is_some()
     }
 
     fn export_fixture() -> Vec<u8> {
@@ -1647,7 +1822,8 @@ mod tests {
             select_policy_with_reason(
                 &mut |path| matches!(path, "app.exe" | "vorbisfile.dll").then(|| bytes.clone()),
                 "app.exe",
-                Mode::Native
+                Mode::Native,
+                false
             )
             .mode,
             Mode::Native
@@ -1660,7 +1836,8 @@ mod tests {
             select_policy_with_reason(
                 &mut |path| matches!(path, "app.exe" | "vorbisfile.dll").then(|| bytes.clone()),
                 "app.exe",
-                Mode::Native
+                Mode::Native,
+                false
             )
             .mode,
             Mode::Guest
@@ -1698,6 +1875,7 @@ mod tests {
                 &mut |path| (path == "packed.exe").then(|| bytes.clone()),
                 "packed.exe",
                 Mode::Native,
+                false,
             );
             assert_eq!(selected.mode, Mode::Guest);
             let reason = selected.reason.unwrap();
@@ -1733,7 +1911,7 @@ mod tests {
 
     // spec: DEV-AUDIO-3
     #[test]
-    fn comments_have_32bit_pointers_lengths_and_terminated_strings() {
+    fn comments_have_guest_pointers_lengths_and_terminated_strings() {
         let mut packet = b"\x03vorbis".to_vec();
         packet.extend_from_slice(&3u32.to_le_bytes());
         packet.extend_from_slice(b"abc");
@@ -1743,25 +1921,34 @@ mod tests {
             packet.extend_from_slice(value);
         }
         packet.push(1);
-        let base = 0x1000u32;
-        let bytes = parse_comments(&packet, base).unwrap();
-        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        assert_eq!(word(8), 2);
-        let pointers = (word(0) - base) as usize;
-        let lengths = (word(4) - base) as usize;
-        let vendor = (word(12) - base) as usize;
-        assert_eq!(&bytes[vendor..vendor + 4], b"abc\0");
-        for (i, value) in [b"TITLE=tone".as_slice(), b"ARTIST=fixture"]
-            .iter()
-            .enumerate()
-        {
-            let string = (word(pointers + i * 4) - base) as usize;
-            assert_eq!(word(lengths + i * 4), value.len() as u32);
-            assert_eq!(&bytes[string..string + value.len()], *value);
-            assert_eq!(bytes[string + value.len()], 0);
+        let info = 0x1000;
+        for layout in [&I386, &AMD64] {
+            let base = info + layout.comment as u64;
+            let bytes = parse_comments(&packet, info, layout).unwrap();
+            let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let pointer = |at: usize| {
+                let mut value = [0; 8];
+                value[..layout.width].copy_from_slice(&bytes[at..at + layout.width]);
+                u64::from_le_bytes(value)
+            };
+            assert_eq!(word(2 * layout.width), 2);
+            let pointers = (pointer(0) - base) as usize;
+            let lengths = (pointer(layout.width) - base) as usize;
+            let vendor = (pointer(3 * layout.width) - base) as usize;
+            assert!(pointers >= layout.arrays - layout.comment + 48);
+            assert_eq!(&bytes[vendor..vendor + 4], b"abc\0");
+            for (i, value) in [b"TITLE=tone".as_slice(), b"ARTIST=fixture"]
+                .iter()
+                .enumerate()
+            {
+                let string = (pointer(pointers + i * layout.width) - base) as usize;
+                assert_eq!(word(lengths + i * 4), value.len() as u32);
+                assert_eq!(&bytes[string..string + value.len()], *value);
+                assert_eq!(bytes[string + value.len()], 0);
+            }
+            assert_eq!(pointer(pointers + 2 * layout.width), 0);
         }
-        assert_eq!(word(pointers + 8), 0);
         packet.pop();
-        assert_eq!(parse_comments(&packet, base), Err(OV_EBADHEADER));
+        assert_eq!(parse_comments(&packet, info, &I386), Err(OV_EBADHEADER));
     }
 }

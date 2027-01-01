@@ -3,9 +3,12 @@
 //! worker completions signal machine objects, never execution-thread waits.
 use std::collections::{HashMap, VecDeque};
 
-use adv_abi::{Conv, Env, Outcome, Registry};
+use crate::guest::{read_pointer, read_u32 as read, write_u32 as write};
+use crate::{ServiceHandler, guest};
+use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt, Prot};
 use adv_device::media::wine::{Command, Event, Info, Output, Sample, Worker};
+use adv_machine::{CallAbi, Ext, ServiceEnv as Env, ServiceOutcome as Outcome, Services};
 use adv_machine::{Machine, Object, sched::Wait};
 use adv_sync::WakeEvent;
 
@@ -94,7 +97,7 @@ struct Source {
     waiting: Option<u32>,
     output_type: Vec<u8>,
     output_major: Vec<u8>,
-    context: u32,
+    context: u64,
     start: u64,
     stop: Option<u64>,
 }
@@ -112,7 +115,7 @@ struct Track {
 impl Source {
     fn new(env: &mut Env<'_>, compressed: bool) -> Self {
         let mut event = || {
-            env.sys.objects.insert(Object::Event {
+            env.services.objects.insert(Object::Event {
                 manual_reset: true,
                 signaled: false,
             })
@@ -150,23 +153,17 @@ fn id(env: &mut Env<'_>) -> u32 {
     s.next += 1;
     s.next
 }
-fn read(env: &Env<'_>, at: u32) -> Result<u32, String> {
-    env.cpu.read_u32(at).map_err(|e| e.to_string())
+fn wide(env: &Env<'_>, at: u64) -> Result<u64, String> {
+    let mut bytes = [0; 8];
+    guest::read(env, at, &mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
 }
-fn wide(env: &Env<'_>, at: u32) -> Result<u64, String> {
-    Ok(u64::from(read(env, at)?) | u64::from(read(env, at + 4)?) << 32)
+fn put_wide(env: &mut Env<'_>, at: u64, value: u64) -> Result<(), String> {
+    guest::write(env, at, &value.to_le_bytes())
 }
-fn write(env: &mut Env<'_>, at: u32, value: u32) -> Result<(), String> {
-    env.cpu.write_u32(at, value).map_err(|e| e.to_string())
-}
-fn put_wide(env: &mut Env<'_>, at: u32, value: u64) -> Result<(), String> {
-    env.cpu
-        .write(at, &value.to_le_bytes())
-        .map_err(|e| e.to_string())
-}
-fn bytes(env: &Env<'_>, at: u32, size: usize) -> Result<Vec<u8>, String> {
+fn bytes(env: &Env<'_>, at: u64, size: usize) -> Result<Vec<u8>, String> {
     let mut b = vec![0; size];
-    env.cpu.read(at, &mut b).map_err(|e| e.to_string())?;
+    guest::read(env, at, &mut b)?;
     Ok(b)
 }
 fn finish(result: Result<u32, String>) -> Outcome {
@@ -175,8 +172,8 @@ fn finish(result: Result<u32, String>) -> Outcome {
         Err(error) => Outcome::Fail(error),
     }
 }
-fn wait(env: &mut Env<'_>, event: u32, code: u32, args: u32) -> Outcome {
-    env.sys.reset_event(event);
+fn wait(env: &mut Env<'_>, event: u32, code: u32, args: u64) -> Outcome {
+    env.services.reset_event(event);
     Outcome::block(
         Wait::Object {
             handle: event,
@@ -186,34 +183,54 @@ fn wait(env: &mut Env<'_>, event: u32, code: u32, args: u32) -> Outcome {
     )
 }
 
+// Both loaders use the ordinals in Wine's two unixlib.h headers.
+macro_rules! entries {
+    ($($index:literal),*) => { [$(|env: &mut Env<'_>| {
+        let args = guest::arg(env, 0);
+        dispatch(env, $index, args)
+    }),*] };
+}
+const WG_ENTRIES: [ServiceHandler; NAMES.len()] = entries!(
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
+);
+const DMO_ENTRIES: [ServiceHandler; DMO_NAMES.len()] = entries!(64, 65, 66, 67, 68, 69, 70, 71, 72);
+
 pub(super) fn register(registry: &mut Registry) {
-    for (index, name) in NAMES.into_iter().enumerate() {
-        registry.add_with_data(
-            WG,
-            name,
-            Conv::Cdecl { argc: 1 },
-            |env| {
-                let code = env.sys.thunks.get(env.thunk).f.data as u32;
-                let args = env.arg(0);
-                dispatch(env, code, args)
-            },
-            index as u64,
-        );
-    }
-    for (index, name) in DMO_NAMES.into_iter().enumerate() {
-        registry.add_with_data(
-            DMO,
-            name,
-            Conv::Cdecl { argc: 1 },
-            |env| {
-                let code = env.sys.thunks.get(env.thunk).f.data as u32;
-                let args = env.arg(0);
-                dispatch(env, code, args)
-            },
-            index as u64 + 64,
-        );
+    for (module, names) in [(WG, NAMES.as_slice()), (DMO, DMO_NAMES.as_slice())] {
+        for (index, name) in names.iter().enumerate() {
+            registry.add_with_data(
+                module,
+                name,
+                Conv::Cdecl { argc: 1 },
+                |env| {
+                    let code = env.sys.thunks.get(env.thunk).f.data as u32;
+                    let args = u64::from(env.arg(0));
+                    crate::run_service_with(env, |env| dispatch(env, code, args))
+                },
+                (index + if module == WG { 0 } else { 64 }) as u64,
+            );
+        }
     }
 }
+
+pub(crate) fn install64(
+    vm: &mut adv_machine::amd64::Vm64,
+    services: &mut Services,
+    ext: &mut Ext,
+) -> Result<[(&'static str, adv_cpu::GuestVa); 2], String> {
+    Ok([
+        (
+            WG,
+            crate::win64::unix_table(vm, services, ext, &WG_ENTRIES)?,
+        ),
+        (
+            DMO,
+            crate::win64::unix_table(vm, services, ext, &DMO_ENTRIES)?,
+        ),
+    ])
+}
+
 pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
     for (module, names) in [(WG, NAMES.as_slice()), (DMO, DMO_NAMES.as_slice())] {
         let table = machine
@@ -245,9 +262,9 @@ pub fn set_wake(ext: &mut adv_machine::Ext, wake: WakeEvent) {
 }
 
 /// Drain worker notifications before the session sleeps. No decoder work runs here.
-pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<bool, String> {
-    let Some(state) = machine.ext.try_get_mut::<State>() else {
-        return Ok(false);
+pub fn pump(ext: &mut Ext, mut signal: impl FnMut(u32) -> bool) -> bool {
+    let Some(state) = ext.try_get_mut::<State>() else {
+        return false;
     };
     let mut signals = Vec::new();
     for source in state.sources.values_mut() {
@@ -294,11 +311,11 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<bool, String> {
         }
     }
     for &event in &signals {
-        machine.sys.set_event(event);
+        signal(event);
     }
-    Ok(!signals.is_empty())
+    !signals.is_empty()
 }
-fn dispatch(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
+fn dispatch(env: &mut Env<'_>, code: u32, args: u64) -> Outcome {
     match code {
         0 => Outcome::Return(0),
         1..=19 => parser::call(env, code, args),

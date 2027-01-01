@@ -2588,6 +2588,7 @@ impl Program {
     }
 
     /// Vertex input registers the position and point size can read.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn placement_inputs(&self) -> u32 {
         self.batch.as_ref().map_or(u32::MAX, |b| b.input_mask())
     }

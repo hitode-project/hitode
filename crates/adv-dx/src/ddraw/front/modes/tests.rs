@@ -1,6 +1,7 @@
 use super::*;
 use crate::ddraw::{
-    CANT_DUPLICATE, EXPIRED, IID_DDRAW7, INVALID_OBJECT, MORE_DATA, NOT_FOUND, api, front,
+    BUSY, CANT_DUPLICATE, DC_ALREADY_CREATED, EXPIRED, IID_DDRAW7, INVALID_OBJECT, MORE_DATA,
+    NOT_FOUND, api, front,
 };
 use adv_abi::Registry;
 use adv_cpu::{
@@ -262,7 +263,11 @@ fn memory(cpu: &mut dyn Guest) -> MemoryView<'_, dyn Guest + '_> {
     )
 }
 
-fn setup(jit: bool, legacy: bool, mut registry: Registry) -> (Machine<JitCpu>, u32) {
+pub(in crate::ddraw) fn setup(
+    jit: bool,
+    legacy: bool,
+    mut registry: Registry,
+) -> (Machine<JitCpu>, u32) {
     front::register(&mut registry);
     assert!(registry.signature_conflicts().is_empty());
     let mut m = Machine::new(
@@ -287,7 +292,6 @@ fn setup(jit: bool, legacy: bool, mut registry: Registry) -> (Machine<JitCpu>, u
                 release: |_, _, _| unreachable!(),
                 discard: |_, _| unreachable!(),
             },
-            memory,
             window: |_, _, _| None,
             submitted: |_, _, _, _| {},
             completed: |_, _| None,
@@ -893,7 +897,8 @@ fn scan_line_guest_vtable_reports_progress_blank_and_invalid_outputs() {
                     Outcome::ExitThread(0)
                 });
                 let (mut m, this) = setup(jit, legacy, registry);
-                m.sys.clock.advance_to(m.sys.clock.now_us() + time);
+                let now = m.sys.clock.now_us();
+                m.sys.clock.advance_to(now + time);
                 let done = m.resolve_import("test", "done").unwrap();
                 let table = m.cpu.read_u32(this).unwrap();
                 let method = m.cpu.read_u32(table + 16 * 4).unwrap();
@@ -944,12 +949,12 @@ fn scan_line_polling_progresses_and_checks_device_state() {
     assert_eq!(query(&mut m, 0), 0x88760082);
     assert_eq!(m.cpu.read_u32(DATA + 32).unwrap(), 0xdeadbeef);
     let com = m.ext.get::<front::State>().draw.com.unwrap();
-    com.get_mut::<ComState>(&mut m.sys.objects, this)
+    com.get_mut::<ComState>(&mut m.sys.objects, this.into())
         .unwrap()
         .initialized = false;
     assert_eq!(query(&mut m, this), 0x800401f0);
     assert_eq!(m.cpu.read_u32(DATA + 32).unwrap(), 0xdeadbeef);
-    com.get_mut::<ComState>(&mut m.sys.objects, this)
+    com.get_mut::<ComState>(&mut m.sys.objects, this.into())
         .unwrap()
         .initialized = true;
     assert_eq!(query(&mut m, this), 0);
@@ -959,7 +964,8 @@ fn scan_line_polling_progresses_and_checks_device_state() {
     }
     assert!(m.cpu.read_u32(DATA + 32).unwrap() > first);
     m.ext.get_mut::<SurfaceStore>().height = 480;
-    m.sys.clock.advance_to(m.sys.clock.epoch_us + 8_333);
+    let epoch = m.sys.clock.epoch_us;
+    m.sys.clock.advance_to(epoch + 8_333);
     assert_eq!(query(&mut m, this), 0);
     assert_eq!(m.cpu.read_u32(DATA + 32).unwrap(), 240);
 }
@@ -1130,10 +1136,12 @@ fn timing_memory_and_caps_match_virtual_display_profile() {
         _ => panic!("synchronous authored call"),
     };
     assert_eq!(vblank(&mut m, 0), 0x80070057);
-    m.sys.clock.advance_to(m.sys.clock.epoch_us + 8_333);
+    let epoch = m.sys.clock.epoch_us;
+    m.sys.clock.advance_to(epoch + 8_333);
     assert_eq!(vblank(&mut m, DATA + 16), 0);
     assert_eq!(m.cpu.read_u32(DATA + 16).unwrap(), 0);
-    m.sys.clock.advance_to(m.sys.clock.epoch_us + 16_650);
+    let epoch = m.sys.clock.epoch_us;
+    m.sys.clock.advance_to(epoch + 16_650);
     assert_eq!(vblank(&mut m, DATA + 16), 0);
     assert_eq!(m.cpu.read_u32(DATA + 16).unwrap(), 1);
     m.ext.get_mut::<front::State>().provider.vsync = |_| {
@@ -1413,6 +1421,17 @@ fn clipper_dc_gdi_and_surface_metadata_queries_work_across_guest_vtables() {
     assert_eq!(m.cpu.read_u32(DATA + 36).unwrap(), 0);
     let hdc = m.cpu.read_u32(DATA + 16).unwrap();
     assert_ne!(hdc, 0);
+    run_guest(&mut m, &|c| {
+        c.push_imm(DATA + 16)
+            .push_imm(primary)
+            .call(get_dc)
+            .mov_mem_eax(DATA + 36);
+    });
+    assert_eq!(m.cpu.read_u32(DATA + 36).unwrap(), DC_ALREADY_CREATED);
+    assert_eq!(
+        call(&mut m, api::LOCK, &[primary, 0, DATA + 64, 0, 0]),
+        BUSY
+    );
     let from_dc = m.resolve_import("ddraw.dll", "GetSurfaceFromDC").unwrap();
     // hdc, surface and driver DC outputs: result, then what the outputs hold.
     for (dc, surface, driver, result, outputs) in [
@@ -1568,13 +1587,13 @@ fn exclusive_mode_completes_pending_frame_before_placing_window() {
     assert_eq!(store.stats.presentations, 0);
     let state = m.ext.get_mut::<front::State>();
     state.provider.completed = |env, serial| {
-        env.sys.frame = serial as u32;
+        env.services.frame = serial as u32;
         None
     };
     state.set_window_rect_provider(|env, hwnd, rect, _| {
         assert_eq!((hwnd, rect), (7, [0, 0, 32, 24]));
-        assert_eq!(env.sys.frame, 1);
-        Outcome::Return(0)
+        assert_eq!(env.services.frame, 1);
+        adv_machine::ServiceOutcome::Return(0)
     });
     assert!(matches!(
         front::call(
@@ -1622,7 +1641,6 @@ fn exclusive_mode_submits_non_shared_and_preserves_flip_chain_geometry() {
                 release: |_, _, _| unreachable!(),
                 discard: |_, _| unreachable!(),
             },
-            memory,
             window: |_, _, hwnd| {
                 (hwnd == 7).then_some(front::WindowGeometry {
                     hwnd: 7,

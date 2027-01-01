@@ -3,7 +3,7 @@ mod storage;
 #[cfg(feature = "gpu")]
 pub(in crate::d3d11) use storage::coherent;
 pub(in crate::d3d11) use storage::has_shadow;
-pub use storage::{Layout, Layouts, Storage};
+pub use storage::{Layout, Layouts, MappedSubresource, Storage};
 
 use super::super::desc::{Resource, Usage};
 

@@ -7,12 +7,12 @@ use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 
-use adv_abi::{Conv, Env, Outcome, Registry};
-use adv_machine::{CtxId, Ext};
+use adv_abi::{Conv, Registry};
+use adv_machine::{CtxId, Ext, ServiceEnv, ServiceOutcome};
 use adv_nt::{protocol::SetQueueFdRequest, server};
 
-use super::{MODULE, win32u, window};
-use crate::{free_slot, slot, write_words};
+use super::{MODULE, window};
+use crate::guest::{self, Field, free_slot, slot, win32u, write_words};
 
 const QS_KEY: u32 = 1;
 const QS_MOUSEMOVE: u32 = 2;
@@ -20,6 +20,24 @@ const QS_MOUSEBUTTON: u32 = 4;
 const QS_ALLINPUT: u32 = 0x1cff;
 /// NtUserCallHwndParam_SendHardwareInput from Wine's ntuser.h.
 const SEND_HARDWARE_INPUT: u32 = 26;
+
+/// Pointer ID and message constants for Windows Mouse-in-Pointer (`PT_MOUSE`).
+const MOUSE_POINTER_ID: u32 = 1;
+const WM_POINTERUPDATE: u32 = 0x0245;
+const WM_POINTERDOWN: u32 = 0x0246;
+const WM_POINTERUP: u32 = 0x0247;
+const WM_POINTERWHEEL: u32 = 0x024e;
+const WM_POINTERHWHEEL: u32 = 0x024f;
+const POINTER_FLAG_INRANGE: u32 = 0x0002;
+const POINTER_FLAG_INCONTACT: u32 = 0x0004;
+const POINTER_FLAG_FIRSTBUTTON: u32 = 0x0010;
+const POINTER_FLAG_SECONDBUTTON: u32 = 0x0020;
+const POINTER_FLAG_THIRDBUTTON: u32 = 0x0040;
+const POINTER_FLAG_PRIMARY: u32 = 0x2000;
+const POINTER_FLAG_CONFIDENCE: u32 = 0x4000;
+
+/// `sizeof(INPUT)`, for i386 and AMD64.
+const INPUT: (u32, u32) = (28, 40);
 
 /// A graphics front (Direct3D 9, DirectDraw, DXGI) presenting a top-level window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +58,7 @@ pub(super) struct FrontSurface {
 /// last completed presentation, and the active graphics fronts by top-level
 /// window. Geometry callbacks take shared extensions.
 #[derive(Default)]
-pub(super) struct Presentation {
+pub(crate) struct Presentation {
     candidate: Cell<Option<Frame>>,
     last: Cell<Option<Frame>>,
     fronts: RefCell<HashMap<u32, FrontSurface>>,
@@ -259,11 +277,104 @@ struct Input {
     mask: u32,
     /// i386 INPUT, including its type and largest union member.
     words: [u32; 7],
+    /// Companion `WM_POINTER*` message (`[msg, wparam, lparam]`) posted when
+    /// Mouse-in-Pointer is enabled for this process.
+    pointer: Option<[u32; 3]>,
+}
+
+/// Process-wide Windows Mouse-in-Pointer state (`EnableMouseInPointer`).
+///
+/// Desktop processes start disabled until the first `EnableMouseInPointer` call
+/// locks the setting for the process lifetime.
+#[derive(Default)]
+struct MouseInPointer {
+    enabled: Option<bool>,
+    last_screen: (i32, i32),
+}
+
+/// Set or confirm the process's Mouse-in-Pointer state, matching Windows'
+/// one-shot `EnableMouseInPointer` contract.
+pub fn enable_mouse_in_pointer(ext: &mut Ext, enable: bool) -> bool {
+    let state = ext.get_or_default::<MouseInPointer>();
+    match state.enabled {
+        None => {
+            state.enabled = Some(enable);
+            true
+        }
+        Some(current) => current == enable,
+    }
+}
+
+/// Whether Mouse-in-Pointer has been enabled for this process.
+pub fn mouse_in_pointer_enabled(ext: &Ext) -> bool {
+    ext.try_get::<MouseInPointer>()
+        .and_then(|state| state.enabled)
+        .unwrap_or(false)
+}
+
+fn pointer_button_flags(held: &BTreeSet<u32>) -> u32 {
+    let mut flags = 0;
+    if held.contains(&1) {
+        flags |= POINTER_FLAG_FIRSTBUTTON;
+    }
+    if held.contains(&2) {
+        flags |= POINTER_FLAG_SECONDBUTTON;
+    }
+    if held.contains(&4) {
+        flags |= POINTER_FLAG_THIRDBUTTON;
+    }
+    flags
+}
+
+fn pack_screen_point(x: i32, y: i32) -> u32 {
+    (u32::from(y as i16 as u16) << 16) | u32::from(x as i16 as u16)
+}
+
+fn mouse_pointer_message(
+    message: u32,
+    wparam: u32,
+    x: i32,
+    y: i32,
+    buttons_before: u32,
+    buttons_after: u32,
+) -> [u32; 3] {
+    let lparam = pack_screen_point(x, y);
+    match message {
+        0x20a | 0x20e => {
+            let msg = if message == 0x20a {
+                WM_POINTERWHEEL
+            } else {
+                WM_POINTERHWHEEL
+            };
+            let delta = (wparam >> 16) & 0xffff;
+            [msg, MOUSE_POINTER_ID | (delta << 16), lparam]
+        }
+        _ => {
+            let msg = match message {
+                0x201 | 0x203 | 0x204 | 0x206 | 0x207 | 0x209 if buttons_before == 0 => {
+                    WM_POINTERDOWN
+                }
+                0x202 | 0x205 | 0x208 if buttons_after == 0 => WM_POINTERUP,
+                _ => WM_POINTERUPDATE,
+            };
+            let contact = if buttons_after != 0 {
+                POINTER_FLAG_INCONTACT
+            } else {
+                0
+            };
+            let flags = POINTER_FLAG_INRANGE
+                | POINTER_FLAG_PRIMARY
+                | POINTER_FLAG_CONFIDENCE
+                | contact
+                | buttons_after;
+            [msg, MOUSE_POINTER_ID | (flags << 16), lparam]
+        }
+    }
 }
 
 /// Driver work on a guest thread, which ends by running `done`.
-pub(super) type Job = Box<dyn FnOnce(&mut Env<'_>, Done) -> Outcome>;
-pub(super) type Done = Box<dyn FnOnce(&mut Env<'_>) -> Outcome>;
+pub(super) type Job = Box<dyn FnOnce(&mut ServiceEnv<'_>, Done) -> ServiceOutcome>;
+pub(super) type Done = Box<dyn FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome>;
 
 enum Event {
     Input(Input),
@@ -316,14 +427,21 @@ impl Queue {
 #[derive(Default)]
 struct Held(BTreeSet<u32>);
 
+/// Whether an input press still awaits its release.
+pub fn held(ext: &Ext) -> bool {
+    ext.try_get::<Held>().is_some_and(|held| !held.0.is_empty())
+}
+
 #[derive(Default)]
 struct Queues(HashMap<CtxId, Queue>);
 
 pub(super) fn register(registry: &mut Registry) {
-    registry.add(MODULE, "ProcessEvents", Conv::Cdecl { argc: 1 }, process);
+    registry.add(MODULE, "ProcessEvents", Conv::Cdecl { argc: 1 }, |env| {
+        crate::run_service(env, 1, process)
+    });
 }
 
-pub(super) fn init(env: &mut Env<'_>) -> Result<(), String> {
+pub(super) fn init(env: &mut ServiceEnv<'_>) -> Result<(), String> {
     if env
         .ext
         .get_or_default::<Queues>()
@@ -335,7 +453,7 @@ pub(super) fn init(env: &mut Env<'_>) -> Result<(), String> {
     let (read, write) = std::io::pipe().map_err(|e| e.to_string())?;
     // set_queue_display_fd: make a server handle, store it in the thread's
     // queue, and close the temporary handle. The server keeps its own fd.
-    let set = |env: &mut Env<'_>| {
+    let set = |env: &mut ServiceEnv<'_>| {
         let handle = server::fd_to_handle(env, read.as_raw_fd(), 0x8010_0000)?;
         let mut request = SetQueueFdRequest {
             handle,
@@ -449,10 +567,19 @@ pub fn release_mouse_buttons(ext: &mut Ext, popup: u32, pressed: u32) -> Result<
         return Ok(false);
     };
     let mut queued = false;
-    for (key, flag) in [(1, 0x0004), (2, 0x0010), (4, 0x0040)] {
+    for (key, flag, release_msg) in [(1, 0x0004, 0x202), (2, 0x0010, 0x205), (4, 0x0040, 0x208)] {
         if pressed & key != 0 || !ext.get_or_default::<Held>().0.contains(&key) {
             continue;
         }
+        let buttons_before = pointer_button_flags(&ext.get::<Held>().0);
+        ext.get_mut::<Held>().0.remove(&key);
+        let buttons_after = pointer_button_flags(&ext.get::<Held>().0);
+        let pointer = mouse_in_pointer_enabled(ext).then(|| {
+            let (x, y) = ext
+                .try_get::<MouseInPointer>()
+                .map_or((0, 0), |state| state.last_screen);
+            mouse_pointer_message(release_msg, 0, x, y, buttons_before, buttons_after)
+        });
         push(
             ext,
             target.context,
@@ -460,9 +587,9 @@ pub fn release_mouse_buttons(ext: &mut Ext, popup: u32, pressed: u32) -> Result<
                 hwnd,
                 mask: QS_MOUSEBUTTON,
                 words: [0, 0, 0, 0, flag, 0, 0],
+                pointer,
             }),
         )?;
-        ext.get_mut::<Held>().0.remove(&key);
         queued = true;
     }
     Ok(queued)
@@ -485,6 +612,7 @@ pub fn text(ext: &mut Ext, text: &str) -> usize {
                     hwnd,
                     mask: QS_KEY,
                     words,
+                    pointer: None,
                 };
                 if push(ext, context, Event::Input(input)).is_err() {
                     return typed;
@@ -497,7 +625,7 @@ pub fn text(ext: &mut Ext, text: &str) -> usize {
 }
 
 /// Queue a screen-coordinate click on this thread for Wine's modal menu loop.
-pub(super) fn click(env: &mut Env<'_>, hwnd: u32, x: i32, y: i32) -> Result<(), String> {
+pub(super) fn click(env: &mut ServiceEnv<'_>, hwnd: u32, x: i32, y: i32) -> Result<(), String> {
     for (mask, flag) in [(QS_MOUSEMOVE, 0), (QS_MOUSEBUTTON, 2), (QS_MOUSEBUTTON, 4)] {
         push(
             env.ext,
@@ -506,6 +634,7 @@ pub(super) fn click(env: &mut Env<'_>, hwnd: u32, x: i32, y: i32) -> Result<(), 
                 hwnd,
                 mask,
                 words: [0, x as u32, y as u32, 0, flag | 0x8001, 0, 0],
+                pointer: None,
             }),
         )?;
     }
@@ -565,6 +694,7 @@ pub fn post_queued(
     };
     let hwnd = frame.hwnd;
     let held = &mut ext.get_or_default::<Held>().0;
+    let buttons_before = pointer_button_flags(held);
     match message {
         0x100 | 0x104 => drop(held.insert(wparam & 0xff)),
         0x101 | 0x105 => drop(held.remove(&(wparam & 0xff))),
@@ -576,10 +706,11 @@ pub fn post_queued(
         0x208 => drop(held.remove(&4)),
         _ => {}
     }
+    let buttons_after = pointer_button_flags(held);
     let Some(window) = window(ext, hwnd) else {
         return Ok(false);
     };
-    let (mask, words, hwnd) = match message {
+    let (mask, words, hwnd, pointer_event) = match message {
         0x100 | 0x101 | 0x104 | 0x105 => {
             let scan = (lparam >> 16) & 0xff;
             let flags = ((lparam >> 24) & 1) | if message & 1 != 0 { 2 } else { 0 };
@@ -587,9 +718,10 @@ pub fn post_queued(
                 QS_KEY,
                 [1, (wparam & 0xffff) | scan << 16, flags, 0, 0, 0, 0],
                 hwnd,
+                None,
             )
         }
-        0x200..=0x20a => {
+        0x200..=0x20a | 0x20e => {
             let (flag, data) = match message {
                 0x200 => (0, 0),
                 0x201 | 0x203 => (0x0002, 0),
@@ -599,6 +731,7 @@ pub fn post_queued(
                 0x207 | 0x209 => (0x0020, 0),
                 0x208 => (0x0040, 0),
                 0x20a => (0x0800, (wparam as i32 >> 16) as u32),
+                0x20e => (0x1000, (wparam as i32 >> 16) as u32),
                 _ => unreachable!(),
             };
             // wineserver gives a mouse message to the window it names while
@@ -623,10 +756,17 @@ pub fn post_queued(
                 Pointer::Screen => super::surface::plane_at(ext, x, y).unwrap_or(hwnd),
                 _ => hwnd,
             };
+            if let Some(state) = ext.try_get_mut::<MouseInPointer>() {
+                state.last_screen = (x, y);
+            }
+            let pointer_event = mouse_in_pointer_enabled(ext).then(|| {
+                mouse_pointer_message(message, wparam, x, y, buttons_before, buttons_after)
+            });
             (
                 mask,
                 [0, x as u32, y as u32, data, flag | 0x8001, 0, 0],
                 hwnd,
+                pointer_event,
             )
         }
         _ => return Ok(false),
@@ -637,69 +777,120 @@ pub fn post_queued(
     push(
         ext,
         target_context,
-        Event::Input(Input { hwnd, mask, words }),
+        Event::Input(Input {
+            hwnd,
+            mask,
+            words,
+            pointer: pointer_event,
+        }),
     )?;
     Ok(true)
 }
 
-fn process(env: &mut Env<'_>) -> Outcome {
-    let mask = env.arg(0);
+pub(super) fn process(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
+    let mask = guest::arg(env, 0) as u32;
     let queue = env.ext.get_or_default::<Queues>().0.get_mut(&env.context);
     let Some(queue) = queue else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     if queue.processing {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     queue.processing = true;
     next(env, mask)
 }
 
-fn next(env: &mut Env<'_>, mask: u32) -> Outcome {
+/// The i386 INPUT `words` at `at` in the process's own layout, then what
+/// NtUserSendHardwareInput's inline wrapper passes with it:
+/// send_hardware_input_params { flags, input, lparam }.
+fn write_input(env: &mut ServiceEnv<'_>, at: u64, words: &[u32; 7]) -> Result<(), String> {
+    if guest::wide(env.ext) {
+        // The union is 8-byte aligned. No event carries dwExtraInfo, which
+        // also ends a mouse event later.
+        write_words(env, at, &[words[0], 0])?;
+        write_words(env, at + 8, &words[1..6])?;
+        write_words(env, at + 28, &[0; 3])?;
+    } else {
+        write_words(env, at, words)?;
+    }
+    let (size, input, lparam) = guest::pick(env.ext, (INPUT.0, 4, 8), (INPUT.1, 8, 16));
+    guest::write_fields(
+        env,
+        at + u64::from(size),
+        &[
+            (0, Field::Word(0)),
+            (input, Field::Pointer(at)),
+            (lparam, Field::Pointer(0)),
+        ],
+    )
+}
+
+fn next(env: &mut ServiceEnv<'_>, mask: u32) -> ServiceOutcome {
     let queue = env.ext.get_mut::<Queues>().0.get_mut(&env.context).unwrap();
     let Some(index) = queue.events.iter().position(|event| event.wanted(mask)) else {
         queue.processing = false;
-        return Outcome::Return(u32::from(mask == QS_ALLINPUT && queue.events.is_empty()));
+        return ServiceOutcome::Return(u32::from(mask == QS_ALLINPUT && queue.events.is_empty()));
     };
-    env.sys.poll_work();
     let event = queue.events.remove(index).unwrap();
     queue.changed(&event, false);
     if queue.events.is_empty()
         && let Err(error) = queue.read.read_exact(&mut [0])
     {
-        return Outcome::Fail(error.to_string());
+        return ServiceOutcome::Fail(error.to_string());
     }
+    guest::poll_work(env);
     let input = match event {
         Event::Input(input) => input,
         Event::Job(job) => return job(env, Box::new(move |env| next(env, mask))),
     };
     let send = match win32u(env, "NtUserCallHwndParam") {
         Ok(send) => send,
-        Err(error) => return Outcome::Fail(error),
+        Err(error) => return ServiceOutcome::Fail(error),
     };
     let scratch = match slot(env) {
         Ok(scratch) => scratch,
-        Err(error) => return Outcome::Fail(error),
+        Err(error) => return ServiceOutcome::Fail(error),
     };
-    // NtUserSendHardwareInput's inline wrapper uses these three words:
-    // send_hardware_input_params { flags, input, lparam }.
-    if let Err(error) = write_words(env, scratch, &input.words)
-        .and_then(|()| write_words(env, scratch + 28, &[0, scratch, 0]))
-    {
-        return Outcome::Fail(error);
+    if let Err(error) = write_input(env, scratch.into(), &input.words) {
+        return ServiceOutcome::Fail(error);
     }
-    Outcome::call_aligned(
+    let params = scratch + guest::pick(env.ext, INPUT.0, INPUT.1);
+    let hwnd = input.hwnd;
+    let pointer = input.pointer;
+    guest::call(
         env,
         send,
-        [input.hwnd, scratch + 28, SEND_HARDWARE_INPUT],
+        [hwnd, params, SEND_HARDWARE_INPUT],
         move |env, _| {
             if let Some(milestones) = env.ext.try_get::<std::sync::Arc<adv_device::Milestones>>() {
                 milestones.input.get_or_init(|| milestones.elapsed_ms());
             }
             free_slot(env, scratch);
+            if let Some([msg, wp, lp]) = pointer
+                && let Some(post) = super::user32(env, "PostMessageW")
+            {
+                return guest::call(env, post, [hwnd, msg, wp, lp], move |env, _| {
+                    next(env, mask)
+                });
+            }
             next(env, mask)
         },
     )
+}
+
+/// Give `context` a queue without a server to tell of it.
+#[cfg(test)]
+pub(crate) fn open_queue(ext: &mut Ext, context: CtxId) {
+    let (read, write) = std::io::pipe().unwrap();
+    let queue = Queue {
+        read,
+        write,
+        events: VecDeque::new(),
+        processing: false,
+        pending: Rc::new(Cell::new(0)),
+        counts: [0; 4],
+    };
+    ext.get_or_default::<Queues>().0.insert(context, queue);
 }
 
 #[cfg(test)]
@@ -713,18 +904,7 @@ mod tests {
 
         let mut ext = Ext::default();
         ext.insert(Presentation::default());
-        let (read, write) = std::io::pipe().unwrap();
-        ext.get_or_default::<Queues>().0.insert(
-            1,
-            Queue {
-                read,
-                write,
-                events: VecDeque::new(),
-                processing: false,
-                pending: Rc::new(Cell::new(0)),
-                counts: [0; 4],
-            },
-        );
+        open_queue(&mut ext, 1);
         // The child last heard its screen origin before its parent moved.
         let windows = &mut ext.get_or_default::<Windows>().0;
         windows.insert(
@@ -786,18 +966,7 @@ mod tests {
         let mut ext = Ext::default();
         ext.insert(Presentation::default());
         assert!(project::close(&mut ext));
-        let (read, write) = std::io::pipe().unwrap();
-        ext.get_or_default::<Queues>().0.insert(
-            1,
-            Queue {
-                read,
-                write,
-                events: VecDeque::new(),
-                processing: false,
-                pending: Rc::new(Cell::new(0)),
-                counts: [0; 4],
-            },
-        );
+        open_queue(&mut ext, 1);
         ext.get_or_default::<Windows>().0.insert(
             2,
             Window {
@@ -832,5 +1001,141 @@ mod tests {
         );
         assert!(!schedule(&mut ext, 2, Box::new(|_, _| unreachable!())));
         assert!(!project::refresh(&mut ext));
+    }
+
+    // spec: WINE-IN-2
+    #[test]
+    fn mouse_in_pointer_locks_once_and_queues_pointer_messages() {
+        use crate::user::{Window, Windows};
+
+        let mut ext = Ext::default();
+        ext.insert(Presentation::default());
+        open_queue(&mut ext, 1);
+        ext.get_or_default::<Windows>().0.insert(
+            2,
+            Window {
+                context: 1,
+                visible: true,
+                origin: (100, 50),
+                client: [100, 50, 900, 650],
+                ..Default::default()
+            },
+        );
+        prepare(&ext, 2, (100, 50));
+        presented(&ext);
+
+        // Disabled by default: mouse events carry no companion WM_POINTER*.
+        assert!(!mouse_in_pointer_enabled(&ext));
+        post(&mut ext, Pointer::Frame, 0x200, 0, 20 << 16 | 10).unwrap();
+        let Some(Event::Input(before)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("missing queued move");
+        };
+        assert_eq!(before.pointer, None);
+
+        // One-shot contract: first call locks true, conflicting call fails, matching call succeeds.
+        assert!(enable_mouse_in_pointer(&mut ext, true));
+        assert!(mouse_in_pointer_enabled(&ext));
+        assert!(!enable_mouse_in_pointer(&mut ext, false));
+        assert!(enable_mouse_in_pointer(&mut ext, true));
+        assert!(mouse_in_pointer_enabled(&ext));
+
+        let screen = pack_screen_point(110, 70);
+        let base = POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY | POINTER_FLAG_CONFIDENCE;
+
+        // Move -> WM_POINTERUPDATE
+        post(&mut ext, Pointer::Frame, 0x200, 0, 20 << 16 | 10).unwrap();
+        let Some(Event::Input(ev)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("missing move");
+        };
+        assert_eq!(
+            ev.pointer,
+            Some([WM_POINTERUPDATE, MOUSE_POINTER_ID | (base << 16), screen])
+        );
+
+        // First button down -> WM_POINTERDOWN with INCONTACT | FIRSTBUTTON
+        post(&mut ext, Pointer::Frame, 0x201, 1, 20 << 16 | 10).unwrap();
+        let Some(Event::Input(ev)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("missing left down");
+        };
+        let left_flags = base | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON;
+        assert_eq!(
+            ev.pointer,
+            Some([
+                WM_POINTERDOWN,
+                MOUSE_POINTER_ID | (left_flags << 16),
+                screen
+            ])
+        );
+
+        // Second button down while first held -> WM_POINTERUPDATE with both buttons
+        post(&mut ext, Pointer::Frame, 0x204, 3, 20 << 16 | 10).unwrap();
+        let Some(Event::Input(ev)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("missing right down");
+        };
+        let both_flags = left_flags | POINTER_FLAG_SECONDBUTTON;
+        assert_eq!(
+            ev.pointer,
+            Some([
+                WM_POINTERUPDATE,
+                MOUSE_POINTER_ID | (both_flags << 16),
+                screen
+            ])
+        );
+
+        // First button up while second held -> WM_POINTERUPDATE with right still down
+        post(&mut ext, Pointer::Frame, 0x202, 2, 20 << 16 | 10).unwrap();
+        let Some(Event::Input(ev)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("missing left up");
+        };
+        let right_flags = base | POINTER_FLAG_INCONTACT | POINTER_FLAG_SECONDBUTTON;
+        assert_eq!(
+            ev.pointer,
+            Some([
+                WM_POINTERUPDATE,
+                MOUSE_POINTER_ID | (right_flags << 16),
+                screen
+            ])
+        );
+
+        // Last button up -> WM_POINTERUP without INCONTACT or buttons
+        post(&mut ext, Pointer::Frame, 0x205, 0, 20 << 16 | 10).unwrap();
+        let Some(Event::Input(ev)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("missing right up");
+        };
+        assert_eq!(
+            ev.pointer,
+            Some([WM_POINTERUP, MOUSE_POINTER_ID | (base << 16), screen])
+        );
+
+        // Vertical & horizontal wheel -> WM_POINTERWHEEL / WM_POINTERHWHEEL
+        post(&mut ext, Pointer::Frame, 0x20a, 120u32 << 16, 20 << 16 | 10).unwrap();
+        let Some(Event::Input(ev)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("missing wheel");
+        };
+        assert_eq!(
+            ev.pointer,
+            Some([WM_POINTERWHEEL, MOUSE_POINTER_ID | (120 << 16), screen])
+        );
+
+        let neg_delta = (-120i16 as u16) as u32;
+        post(
+            &mut ext,
+            Pointer::Frame,
+            0x20e,
+            neg_delta << 16,
+            20 << 16 | 10,
+        )
+        .unwrap();
+        let Some(Event::Input(ev)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("missing hwheel");
+        };
+        assert_eq!(
+            ev.pointer,
+            Some([
+                WM_POINTERHWHEEL,
+                MOUSE_POINTER_ID | (neg_delta << 16),
+                screen
+            ])
+        );
     }
 }

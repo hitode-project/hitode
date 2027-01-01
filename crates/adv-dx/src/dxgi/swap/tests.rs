@@ -2,7 +2,7 @@ use super::*;
 use adv_abi::types::DXGI_SAMPLE_DESC;
 use adv_gpu::{Features, Format, FormatCaps, Limits};
 
-fn caps() -> Caps {
+pub(in crate::dxgi) fn caps() -> Caps {
     let formats = [
         Format::Rgba8Unorm,
         Format::Rgba8Srgb,

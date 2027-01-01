@@ -7,6 +7,24 @@ use crate::d3d11::{
 use adv_device::surface::{Access as SurfaceAccess, Rect, Residency};
 use std::num::NonZeroU32;
 
+/// Architecture-width result of mapping a subresource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappedSubresource {
+    pub data: u64,
+    pub row_pitch: u32,
+    pub depth_pitch: u32,
+}
+
+impl MappedSubresource {
+    pub fn to_win32(self) -> D3D11_MAPPED_SUBRESOURCE {
+        D3D11_MAPPED_SUBRESOURCE {
+            pData: self.data as u32,
+            RowPitch: self.row_pitch,
+            DepthPitch: self.depth_pitch,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Layout {
     offset: u32,
@@ -29,11 +47,20 @@ impl Layout {
         self.depth_pitch
     }
 
-    pub fn slice(self, storage: u32, depth_slice: u32) -> u32 {
-        storage + self.offset + depth_slice * self.depth_pitch
+    /// The bytes of every slice.
+    pub fn size(self) -> u32 {
+        self.depth_pitch * self.depth
     }
 
-    fn full(self) -> Rect {
+    pub fn slice(self, storage: u64, depth_slice: u32) -> u64 {
+        storage + u64::from(self.offset) + u64::from(depth_slice) * u64::from(self.depth_pitch)
+    }
+
+    pub fn depth(self) -> u32 {
+        self.depth
+    }
+
+    pub(in crate::d3d11) fn full(self) -> Rect {
         Rect {
             x: 0,
             y: 0,
@@ -111,13 +138,14 @@ impl Layouts {
         self.size
     }
 
-    pub fn attach(self, allocation: u32) -> Storage {
+    pub fn attach(self, allocation: u64) -> Storage {
         let subresources = self
             .layouts
             .into_iter()
             .map(|layout| Subresource {
                 layout,
                 dynamic: DynamicResidency::Current,
+                needs_zero: false,
                 #[cfg(feature = "gpu")]
                 shadow_revision: 0,
                 #[cfg(feature = "gpu")]
@@ -142,6 +170,7 @@ impl Layouts {
 struct Subresource {
     layout: Layout,
     dynamic: DynamicResidency,
+    needs_zero: bool,
     #[cfg(feature = "gpu")]
     shadow_revision: u64,
     #[cfg(feature = "gpu")]
@@ -158,7 +187,7 @@ enum DynamicResidency {
 
 pub struct Storage {
     resource: Resource,
-    allocation: u32,
+    allocation: u64,
     subresources: Box<[Subresource]>,
     /// Dynamic textures have a single subresource. Only a full capture
     /// establishes the identity of the image at the end of the command stream.
@@ -256,26 +285,45 @@ impl TextureUpload {
 }
 
 impl Storage {
-    pub(in crate::d3d11) fn allocation(&self) -> u32 {
+    pub(in crate::d3d11) fn allocation(&self) -> u64 {
         self.allocation
     }
 
-    pub fn pointer(&self) -> u32 {
+    pub fn pointer(&self) -> u64 {
         self.allocation.next_multiple_of(16)
     }
 
+    pub(in crate::d3d11) fn mark_needs_zero(&mut self) {
+        for sub in &mut self.subresources {
+            sub.needs_zero = true;
+        }
+    }
+
+    pub(in crate::d3d11) fn clear_needs_zero(&mut self, subresource: u32) {
+        self.subresources[subresource as usize].needs_zero = false;
+    }
+
+    pub(in crate::d3d11) fn take_needs_zero(&mut self, subresource: u32) -> bool {
+        std::mem::take(&mut self.subresources[subresource as usize].needs_zero)
+    }
+
     pub(in crate::d3d11) fn initialize<E>(
-        &self,
+        &mut self,
         subresource: u32,
         bytes: &[u8],
-        mut write: impl FnMut(u32, &[u8]) -> Result<(), E>,
+        mut write: impl FnMut(u64, &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        let layout = self.layout(subresource);
+        let entry = &mut self.subresources[subresource as usize];
+        entry.needs_zero = false;
+        let layout = entry.layout;
         let row_bytes = bytes.len() / (layout.rows() * layout.depth) as usize;
         for (i, row) in bytes.chunks_exact(row_bytes).enumerate() {
             let y = i as u32 % layout.rows();
             let z = i as u32 / layout.rows();
-            write(layout.slice(self.pointer(), z) + y * layout.row_pitch, row)?;
+            write(
+                layout.slice(self.pointer(), z) + u64::from(y) * u64::from(layout.row_pitch),
+                row,
+            )?;
         }
         Ok(())
     }
@@ -291,7 +339,7 @@ impl Storage {
         flags: u32,
         busy: bool,
         download: impl FnMut(Layout, u32, &[Rect]) -> Result<(), Error>,
-    ) -> Result<D3D11_MAPPED_SUBRESOURCE, Error> {
+    ) -> Result<MappedSubresource, Error> {
         let request = Map::admit(self.resource, subresource, mode, flags)?;
         request.check_busy(busy)?;
         let mut download = download;
@@ -325,8 +373,8 @@ impl Storage {
     }
 
     #[cfg(feature = "gpu")]
-    pub(in crate::d3d11) fn unmap_buffer(&mut self) {
-        self.subresources[0].mapped = false;
+    pub(in crate::d3d11) fn unmap(&mut self, subresource: u32) {
+        self.subresources[subresource as usize].mapped = false;
     }
 
     #[cfg(feature = "gpu")]
@@ -389,12 +437,12 @@ impl Storage {
         Ok(())
     }
 
-    fn mapped(&self, subresource: u32) -> D3D11_MAPPED_SUBRESOURCE {
+    fn mapped(&self, subresource: u32) -> MappedSubresource {
         let layout = self.layout(subresource);
-        D3D11_MAPPED_SUBRESOURCE {
-            pData: layout.slice(self.pointer(), 0),
-            RowPitch: layout.row_pitch,
-            DepthPitch: layout.depth_pitch,
+        MappedSubresource {
+            data: layout.slice(self.pointer(), 0),
+            row_pitch: layout.row_pitch,
+            depth_pitch: layout.depth_pitch,
         }
     }
 
@@ -403,7 +451,7 @@ impl Storage {
         index: u32,
         access: SurfaceAccess,
         mut download: impl FnMut(Layout, u32, &[Rect]) -> Result<(), E>,
-    ) -> Result<D3D11_MAPPED_SUBRESOURCE, E> {
+    ) -> Result<MappedSubresource, E> {
         let subresource = &mut self.subresources[index as usize];
         let layout = subresource.layout;
         for slice in &mut subresource.staging {
@@ -423,7 +471,9 @@ impl Storage {
 
     #[cfg(feature = "gpu")]
     pub(in crate::d3d11) fn staging_gpu_overwrite(&mut self, subresource: u32) {
-        for slice in &mut self.subresources[subresource as usize].staging {
+        let entry = &mut self.subresources[subresource as usize];
+        entry.needs_zero = false;
+        for slice in &mut entry.staging {
             slice.gpu_overwrite();
         }
     }

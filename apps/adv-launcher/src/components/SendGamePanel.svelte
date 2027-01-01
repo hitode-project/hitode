@@ -6,7 +6,7 @@
   import { networkError } from "../lib/network.svelte";
   import { formatPlatform, lanSync, type TrustedPeer } from "../lib/save-sync.svelte";
   import {
-    assessment, readinessIssue, shareErrorKey, supported, type Permissions, type Readiness,
+    advisory as adviceFor, readinessIssue, shareErrorKey, supported, type Permissions, type Readiness,
   } from "../lib/sharing";
   import CloudPanel from "./CloudPanel.svelte";
 
@@ -28,7 +28,7 @@
   const issue = $derived(readinessIssue(check, checkError));
   const canSend = $derived(!!check && supported(check) && !checkError);
   const advisory = $derived(
-    check && supported(check) && (check.opengl || check.disc || check.registry) ? t(assessment(check)) : "",
+    check && adviceFor(check) ? t(adviceFor(check)) : "",
   );
 
   function localError(cause: unknown): string {

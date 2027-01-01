@@ -51,7 +51,7 @@ fn native_winmm_callbacks_sounds_and_forwarding() {
     };
     let mut session =
         Session::start(&config, adv_sync::WakeEvent::new().unwrap(), |_| Ok(())).unwrap();
-    let system = root.join("prefix/drive_c/windows/system32");
+    let system = root.join("prefix/drive_c/windows/syswow64");
     let exports = |name| {
         adv_pe::Pe::parse(&std::fs::read(system.join(name)).unwrap())
             .unwrap()

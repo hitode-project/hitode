@@ -69,6 +69,15 @@ impl Fixture {
         native: bool,
         dialect: Dialect,
     ) -> Self {
+        Self::build_on(limits, native, dialect, |m| m)
+    }
+    /// A fixture whose objects are made once `prepare` has had the machine.
+    pub(in crate::d3d9) fn build_on(
+        limits: adv_machine::ObjectLimits,
+        native: bool,
+        dialect: Dialect,
+        prepare: impl FnOnce(Machine<JitCpu>) -> Machine<JitCpu>,
+    ) -> Self {
         let mut m = super::super::tests::machine_with_native(native);
         // The ownership-only base deliberately limits references to three.
         // This fixture exercises two live DEFAULT resources and a device wait.
@@ -107,13 +116,10 @@ impl Fixture {
             ext.get_mut::<Surfaces>().targets.remove(&surface).unwrap();
             Ok(())
         };
-        let (factory, _) = object(
-            &mut env(&mut m),
-            "IDirect3D9",
-            IID_FACTORY,
-            Payload::Factory(dialect),
-        )
-        .unwrap();
+        let mut m = prepare(m);
+        let (factory, _) = m
+            .with_service_env(|e| object(e, "IDirect3D9", IID_FACTORY, Payload::Factory(dialect)))
+            .unwrap();
         let mut registry = Registry::default();
         super::super::register(&mut registry);
         let mut f = Self {
@@ -143,9 +149,14 @@ impl Fixture {
         };
         assert_eq!(f.finish(result), 0);
         f.device = f.m.cpu.read_u32(output).unwrap();
-        let e = env(&mut f.m);
-        let id = device(&e, f.device).unwrap().chain.back_buffer.unwrap();
-        let Some(Payload::Resource(r)) = com(&e).get_identity(&e.sys.objects, id) else {
+        let id =
+            f.m.with_service_env(|e| device(e, f.device).unwrap().chain.back_buffer.unwrap());
+        let Some(Payload::Resource(r)) =
+            f.m.ext
+                .get::<State>()
+                .com
+                .get_identity(&f.m.sys.objects, id)
+        else {
             panic!()
         };
         f.back = r.pointer;
@@ -153,7 +164,9 @@ impl Fixture {
     }
     pub(in crate::d3d9) fn packet<T: bytemuck::Pod>(&mut self, value: T) -> u32 {
         let mut e = env(&mut self.m);
-        let address = alloc(&mut e, std::mem::size_of::<T>() as u32).unwrap();
+        let address = e
+            .with_service_env(|e| alloc(e, std::mem::size_of::<T>() as u32))
+            .unwrap();
         GuestPtr::new(address)
             .write(&mut self.m.cpu, value)
             .unwrap();
@@ -242,17 +255,23 @@ impl Fixture {
         self.target(surface).image
     }
     pub(in crate::d3d9) fn target(&mut self, surface: u32) -> Target {
-        let e = env(&mut self.m);
-        let r = resources::resource(&e, surface).unwrap();
-        (e.ext.get::<State>().provider.target)(e.ext, r.surface.unwrap()).unwrap()
+        let surface_id = self
+            .m
+            .with_service_env(|e| resources::resource(e, surface).unwrap().surface.unwrap());
+        (self.m.ext.get::<State>().provider.target)(&self.m.ext, surface_id).unwrap()
     }
     pub(in crate::d3d9) fn pixels(&mut self, image: &Image) -> Vec<u8> {
-        let mut e = env(&mut self.m);
-        let owner = com(&e)
-            .identity::<Payload>(&e.sys.objects, self.device)
+        let owner = self
+            .m
+            .ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&self.m.sys.objects, self.device.into())
             .unwrap();
-        let outcome = recording::barrier(&mut e, owner, recording::Reason::Readback, |_| {
-            Outcome::Return(0)
+        let outcome = crate::run_service_with(&mut env(&mut self.m), |e| {
+            recording::barrier(e, owner, recording::Reason::Readback, |_| {
+                ServiceOutcome::Return(0)
+            })
         });
         assert_eq!(self.finish(outcome), 0);
         let mut transfer = self
@@ -371,7 +390,7 @@ fn default_cpu_staging_blits_rgb_without_blending_and_preserves_outside_pixels()
         "next lock refreshes CPU staging from GPU"
     );
     f.okay("IDirect3DSurface9::UnlockRect", &[source]);
-    assert_eq!(release(&mut env(&mut f.m), source), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, source)), 0);
 }
 
 #[test]
@@ -382,7 +401,7 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
     let iid = f.packet(resources::IID_SURFACE);
     f.okay("IDirect3DSurface9::QueryInterface", &[source, iid, output]);
     assert_eq!(f.m.cpu.read_u32(output).unwrap(), source);
-    assert_eq!(release(&mut env(&mut f.m), source), 1);
+    assert_eq!(f.m.with_service_env(|e| release(e, source)), 1);
     let desc_out = f.packet(D3DSURFACE_DESC::default());
     f.okay("IDirect3DSurface9::GetDesc", &[source, desc_out]);
     let desc: D3DSURFACE_DESC = GuestPtr::new(desc_out).read(&f.m.cpu).unwrap();
@@ -426,15 +445,10 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
         assert_eq!(f.finish(result), error);
         assert_eq!(f.submissions(), submitted);
     }
-    assert_eq!(release(&mut env(&mut f.m), plain), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, plain)), 0);
     let result = f.call("IDirect3DSurface9::LockRect", &[source, readonly, 0, 0]);
     assert_eq!(f.finish(result), INVALID);
-    assert!(
-        resources::resource(&env(&mut f.m), source)
-            .unwrap()
-            .lock
-            .is_none()
-    );
+    assert!(f.m.with_service_env(|e| resources::resource(e, source).unwrap().lock.is_none()));
     let locked = f.lock(source, 0, 0);
     let result = f.call(
         "IDirect3DDevice9::StretchRect",
@@ -446,7 +460,7 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
     let parameters = f.packet(parameters());
     let outcome = f.call("IDirect3DDevice9::Reset", &[f.device, parameters]);
     assert_eq!(f.finish(outcome), INVALID);
-    assert_eq!(release(&mut env(&mut f.m), source), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, source)), 0);
     f.okay("IDirect3DDevice9::Reset", &[f.device, parameters]);
     assert_eq!(f.m.ext.get::<Surfaces>().targets.len(), 1);
     assert!(
@@ -466,8 +480,8 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
                     && reason.contains("destination=2x2 format=21 rect=(0,0,2,2); filter=0")
             })
     );
-    assert_eq!(release(&mut env(&mut f.m), f.device), 0);
-    assert_eq!(release(&mut env(&mut f.m), f.factory), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, f.device)), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, f.factory)), 0);
     assert!(f.m.ext.get::<Surfaces>().targets.is_empty());
 }
 
@@ -507,8 +521,8 @@ fn recorded_blit_retains_image_leases_until_success_or_cancel() {
             &[f.device, src, 0, dst, 0, 2],
         );
         assert!(matches!(outcome, Outcome::Block { .. }));
-        assert_eq!(release(&mut env(&mut f.m), src), 0);
-        assert_eq!(release(&mut env(&mut f.m), dst), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, src)), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, dst)), 0);
         assert_eq!(
             f.m.ext.get::<Surfaces>().targets.len(),
             1,
@@ -524,8 +538,8 @@ fn recorded_blit_retains_image_leases_until_success_or_cancel() {
             assert_eq!(f.pixels(&dst_image), [0x12, 0x34, 0x56, 0x78].repeat(4));
         }
         assert_eq!(f.m.ext.get::<Surfaces>().targets.len(), 1);
-        assert!(resources::resource(&env(&mut f.m), src).is_none());
-        assert!(resources::resource(&env(&mut f.m), dst).is_none());
+        assert!(f.m.with_service_env(|e| resources::resource(e, src).is_none()));
+        assert!(f.m.with_service_env(|e| resources::resource(e, dst).is_none()));
         assert!(f.m.ext.get::<State>().pending.is_empty());
     }
 }
@@ -700,8 +714,8 @@ fn linear_full_source_scaling_matches_native_rgba_and_ignores_guest_draw_state()
     let out = f.packet(0u32);
     f.okay("IDirect3DDevice9::GetRenderState", &[f.device, 168, out]);
     assert_eq!(f.m.cpu.read_u32(out).unwrap(), 0);
-    assert_eq!(release(&mut env(&mut f.m), source), 0);
-    assert_eq!(release(&mut env(&mut f.m), destination), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, source)), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, destination)), 0);
 }
 
 // spec: GFX-COPY-1, GFX-COPY-5
@@ -785,7 +799,7 @@ fn scaling_handles_single_texel_axes_and_filters_cropped_sources() {
                 }
             }
         }
-        assert_eq!(release(&mut env(&mut f.m), source), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, source)), 0);
     }
     let source = f.surface(4, 4, 21, 0);
     let plain = f.surface(3, 3, 21, 0);
@@ -856,9 +870,9 @@ fn scaling_handles_single_texel_axes_and_filters_cropped_sources() {
         "IDirect3DDevice9::StretchRect",
         &[f.device, source, equal, plain, 0, 1],
     );
-    assert_eq!(release(&mut env(&mut f.m), source), 0);
-    assert_eq!(release(&mut env(&mut f.m), plain), 0);
-    assert_eq!(release(&mut env(&mut f.m), destination), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, source)), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, plain)), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, destination)), 0);
 }
 
 // spec: GFX-CAP-1, GFX-COPY-4
@@ -919,7 +933,7 @@ fn each_color_format_probe_matches_default_pool_creation() {
                 if usage & resources::AUTOGEN != 0 {
                     assert_eq!(f.image(resource).mip_levels(), if single { 1 } else { 3 });
                 }
-                assert_eq!(release(&mut env(&mut f.m), resource), 0);
+                assert_eq!(f.m.with_service_env(|e| release(e, resource)), 0);
             }
         }
     }
@@ -1033,7 +1047,7 @@ fn color_fill_writes_default_pool_rectangles_and_rejects_other_pools() {
     );
     assert_ne!(f.finish(outcome), 0);
     for handle in [surface, system] {
-        assert_eq!(release(&mut env(&mut f.m), handle), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, handle)), 0);
     }
 }
 
@@ -1054,7 +1068,7 @@ fn color_fill_packs_the_color_into_each_plain_surface_format() {
             format::readback(format, expected).unwrap(),
             packed.repeat(2)
         );
-        assert_eq!(release(&mut env(&mut f.m), surface), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, surface)), 0);
     }
 }
 

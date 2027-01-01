@@ -66,7 +66,7 @@ impl Fixture {
             .release_internal(&mut m.sys.objects, original)
             .unwrap()
             .unwrap();
-        destroy(&mut env(&mut m), dead);
+        m.with_service_env(|e| destroy(e, dead));
         let mut registry = Registry::default();
         super::super::register(&mut registry);
         Self {
@@ -77,7 +77,9 @@ impl Fixture {
     }
     fn packet<T: bytemuck::Pod>(&mut self, value: T) -> u32 {
         let mut e = env(&mut self.m);
-        let address = alloc(&mut e, std::mem::size_of::<T>() as u32).unwrap();
+        let address = e
+            .with_service_env(|e| alloc(e, std::mem::size_of::<T>() as u32))
+            .unwrap();
         GuestPtr::new(address).write(e.cpu, value).unwrap();
         address
     }
@@ -139,11 +141,11 @@ impl Fixture {
     }
     fn fill(&mut self, texture: u32, level: u32, pixel: &[u8], flags: u32) {
         let locked = self.lock(texture, level, flags);
-        let height = resources::resource(&env(&mut self.m), texture)
-            .unwrap()
-            .levels[level as usize]
-            .desc
-            .Height;
+        let height = self.m.with_service_env(|e| {
+            resources::resource(e, texture).unwrap().levels[level as usize]
+                .desc
+                .Height
+        });
         self.m
             .cpu
             .write(
@@ -157,11 +159,12 @@ impl Fixture {
         );
     }
     fn image(&mut self, texture: u32, level: usize) -> Image {
-        let e = env(&mut self.m);
-        let surface = resources::resource(&e, texture).unwrap().levels[level]
-            .surface
-            .unwrap();
-        e.ext.get::<Surfaces>().targets[&surface].image.clone()
+        let surface = self.m.with_service_env(|e| {
+            resources::resource(e, texture).unwrap().levels[level]
+                .surface
+                .unwrap()
+        });
+        self.m.ext.get::<Surfaces>().targets[&surface].image.clone()
     }
     fn pixels(&mut self, image: &Image) -> Vec<u8> {
         super::super::tests::flush_recordings(&mut env(&mut self.m));
@@ -178,12 +181,14 @@ impl Fixture {
         readback.poll().unwrap().unwrap()
     }
     fn dirty(&mut self, texture: u32) -> Vec<bool> {
-        resources::resource(&env(&mut self.m), texture)
-            .unwrap()
-            .levels
-            .iter()
-            .map(|l| l.dirty.is_some())
-            .collect()
+        self.m.with_service_env(|e| {
+            resources::resource(e, texture)
+                .unwrap()
+                .levels
+                .iter()
+                .map(|l| l.dirty.is_some())
+                .collect()
+        })
     }
     fn submissions(&self) -> u64 {
         self.m
@@ -262,10 +267,8 @@ fn columns(f: &mut Fixture, texture: u32, colors: [u32; 2]) {
     let row: Vec<u8> = (0..locked.Pitch as usize / 4)
         .flat_map(|x| colors[x % 2].to_le_bytes())
         .collect();
-    let height = resources::resource(&env(&mut f.m), texture)
-        .unwrap()
-        .desc
-        .Height;
+    let height =
+        f.m.with_service_env(|e| resources::resource(e, texture).unwrap().desc.Height);
     f.m.cpu
         .write(locked.pBits, &row.repeat(height as usize))
         .unwrap();
@@ -480,11 +483,11 @@ fn inaccessible_staging_and_late_shadow_failure_restore_marks_for_retry() {
     let source = f.texture(4, 4, 3, 2, 21);
     let destination = f.texture(4, 4, 3, 0, 21);
     f.fill(source, 0, &[1, 2, 3, 4], 0);
-    let source_page = resources::resource(&env(&mut f.m), source).unwrap().storage & !4095;
-    let destination_page = resources::resource(&env(&mut f.m), destination)
-        .unwrap()
-        .storage
-        & !4095;
+    let source_page =
+        f.m.with_service_env(|e| resources::resource(e, source).unwrap().storage) as u32 & !4095;
+    let destination_page =
+        f.m.with_service_env(|e| resources::resource(e, destination).unwrap().storage) as u32
+            & !4095;
     let before = f.submissions();
     for (page, protection) in [(source_page, Prot::WRITE), (destination_page, Prot::READ)] {
         f.m.cpu.protect(page, 4096, protection).unwrap();
@@ -508,13 +511,13 @@ fn inaccessible_staging_and_late_shadow_failure_restore_marks_for_retry() {
     assert_eq!(f.finish(outcome), INVALID);
     assert_eq!(f.dirty(source), [true; 3]);
     assert!(f.m.ext.get::<Transfers>().active.is_empty());
-    assert!(
-        resources::resource(&env(&mut f.m), destination)
+    assert!(f.m.with_service_env(|e| {
+        resources::resource(e, destination)
             .unwrap()
             .levels
             .iter()
             .all(|l| l.lock.is_none())
-    );
+    }));
     f.m.cpu.protect(destination_page, 4096, Prot::RW).unwrap();
     assert_eq!(f.update(source, destination), 0);
     let image = f.image(destination, 0);
@@ -530,10 +533,10 @@ fn busy_updates_keep_snapshot_new_dirty_marks_and_com_owners_until_cancel() {
     let destination = f.texture(4, 4, 3, 0, 22);
     f.fill(source, 0, &[1, 2, 3, 4], 0);
     let image = f.image(destination, 0);
-    let source_storage = resources::resource(&env(&mut f.m), source).unwrap().storage;
-    let destination_storage = resources::resource(&env(&mut f.m), destination)
-        .unwrap()
-        .storage;
+    let source_storage =
+        f.m.with_service_env(|e| resources::resource(e, source).unwrap().storage) as u32;
+    let destination_storage =
+        f.m.with_service_env(|e| resources::resource(e, destination).unwrap().storage) as u32;
     let output = f.packet(D3DLOCKED_RECT::default());
     super::super::tests::force_recording_limit(&mut env(&mut f.m), f.device);
     let pause = adv_device::gpu::test_support::pause_submissions(
@@ -555,13 +558,11 @@ fn busy_updates_keep_snapshot_new_dirty_marks_and_com_owners_until_cancel() {
     assert_eq!(f.invoke("IDirect3DTexture9::AddDirtyRect", &[source, 0]), 0);
     drop(pause);
     assert!(super::super::pump(&mut f.m).unwrap());
-    assert!(
-        resources::resource(&env(&mut f.m), destination)
-            .unwrap()
-            .levels[0]
+    assert!(f.m.with_service_env(|e| {
+        resources::resource(e, destination).unwrap().levels[0]
             .lock
             .is_none()
-    );
+    }));
     assert_eq!(
         f.invoke("IDirect3DTexture9::UnlockRect", &[destination, 0]),
         INVALID,
@@ -588,10 +589,19 @@ fn busy_updates_keep_snapshot_new_dirty_marks_and_com_owners_until_cancel() {
     );
     assert!(matches!(outcome, Outcome::Block { .. }));
     // Drop public references internally while the Busy transfer owns them.
-    assert_eq!(super::super::release(&mut env(&mut f.m), source), 0);
-    assert_eq!(super::super::release(&mut env(&mut f.m), destination), 0);
+    assert_eq!(
+        f.m.with_service_env(|e| super::super::release(e, source)),
+        0
+    );
+    assert_eq!(
+        f.m.with_service_env(|e| super::super::release(e, destination)),
+        0
+    );
     let pointer = f.device;
-    assert_eq!(super::super::release(&mut env(&mut f.m), pointer), 0);
+    assert_eq!(
+        f.m.with_service_env(|e| super::super::release(e, pointer)),
+        0
+    );
     assert!(
         f.m.ext
             .get::<Heaps>()
@@ -632,7 +642,8 @@ fn bgra_snapshot_survives_busy_upload_and_later_dirty_rects() {
     let destination = f.texture(8, 4, 1, 0, 21);
     f.fill(source, 0, &[1, 2, 3, 4], 0);
     let image = f.image(destination, 0);
-    let storage = resources::resource(&env(&mut f.m), source).unwrap().storage;
+    let storage =
+        f.m.with_service_env(|e| resources::resource(e, source).unwrap().storage) as u32;
     let rectangle = f.packet(RECT {
         left: 1,
         top: 1,
@@ -844,8 +855,14 @@ fn successive_sizes_formats_and_mip_chains_keep_original_shadow_and_gpu_pixels()
             );
         }
         // Drop public references internally while the Busy transfer owns them.
-        assert_eq!(super::super::release(&mut env(&mut f.m), source), 0);
-        assert_eq!(super::super::release(&mut env(&mut f.m), destination), 0);
+        assert_eq!(
+            f.m.with_service_env(|e| super::super::release(e, source)),
+            0
+        );
+        assert_eq!(
+            f.m.with_service_env(|e| super::super::release(e, destination)),
+            0
+        );
     }
 }
 
@@ -882,8 +899,8 @@ fn create_texture_allows_dynamic_usage_in_systemmem_and_scratch_pools() {
             assert_eq!(f.update(tex, dst), 0);
             let image = f.image(dst, 0);
             assert_eq!(f.pixels(&image), [10, 20, 30, 255].repeat(16));
-            assert_eq!(super::super::release(&mut env(&mut f.m), dst), 0);
+            assert_eq!(f.m.with_service_env(|e| super::super::release(e, dst)), 0);
         }
-        assert_eq!(super::super::release(&mut env(&mut f.m), tex), 0);
+        assert_eq!(f.m.with_service_env(|e| super::super::release(e, tex)), 0);
     }
 }

@@ -7,6 +7,12 @@
 #define WIN32_NO_STATUS
 #include "object.h"
 #include "file.h"
+#include "handle.h"
+#include "request.h"
+#include "process.h"
+#include "unicode.h"
+#include "security.h"
+#include "winternl.h"
 
 typedef int (*hitode_registry_format_fn)( const unsigned char *snap, size_t snap_size,
                                           char **out_data, size_t *out_size,
@@ -23,11 +29,26 @@ static void hitode_periodic_save( void *arg );
 static struct timeout_user *hitode_registry_add_timeout_user(
     timeout_t when, timeout_callback func, void *private );
 
+/* With the host headers already included, select Wine's x86 guest list in
+ * init_supported_machines() on arm64 hosts too. Wine runs it again after
+ * loading system.reg, before it creates the shared keys and directories. */
+#pragma push_macro("__x86_64__")
+#ifndef __x86_64__
+#define __x86_64__ 1
+#endif
 #define add_timeout_user hitode_registry_add_timeout_user
 #define flush_registry wine_flush_registry
 #include "../../../vendor/wine/server/registry.c"
 #undef flush_registry
 #undef add_timeout_user
+#pragma pop_macro("__x86_64__")
+
+void hitode_init_machines(void)
+{
+    prefix_type = !strcmp( getenv( "WINEARCH" ), "win64" ) ? PREFIX_64BIT : PREFIX_32BIT;
+    init_supported_machines();
+    prefix_type = PREFIX_UNKNOWN;  /* allow an existing hive to select its architecture */
+}
 
 /* Phase 1 (adv-execution): capture a flat binary snapshot of the dirty hive's
  * raw UTF-16 names, value bytes, and timestamps in one pre-sized memcpy pass

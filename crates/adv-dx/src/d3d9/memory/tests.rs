@@ -39,14 +39,22 @@ fn unknown_budget_uses_typed_uint_adapter_without_changing_device_or_last_error(
     };
     let (pointer, owner, _, _) = super::super::tests::setup(&mut env);
     let count = env.sys.objects.object_count();
-    let aliases = env.sys.objects.alias_count(com(&env).namespace());
+    let aliases = env
+        .sys
+        .objects
+        .alias_count(env.ext.get::<State>().com.namespace());
     let refs = env.sys.objects.strong_count(owner);
     env.cpu.write_u32(STACK + 4, pointer).unwrap();
     for _ in 0..2 {
         assert!(matches!((method.handler)(&mut env), Outcome::Return(0)));
     }
     assert_eq!(env.sys.objects.object_count(), count);
-    assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), aliases);
+    assert_eq!(
+        env.sys
+            .objects
+            .alias_count(env.ext.get::<State>().com.namespace()),
+        aliases
+    );
     assert_eq!(env.sys.objects.strong_count(owner), refs);
     assert_eq!(env.cpu.read_u32(teb_addr(0) + 0x34).unwrap(), 0x76543210);
     let diagnostics = env.ext.get::<ApiDiagnostics>();
@@ -73,9 +81,13 @@ fn wrong_interface_and_absent_front_return_zero_with_an_explicit_diagnostic() {
         thunk: 0,
     };
     let (pointer, owner, resource, _) = super::super::tests::setup(&mut env);
-    let factory = com(&env)
-        .canonical(&env.sys.objects, device(&env, pointer).unwrap().factory)
-        .unwrap();
+    let factory_id = env.with_service_env(|e| device(e, pointer).unwrap().factory);
+    let factory = env
+        .ext
+        .get::<State>()
+        .com
+        .canonical(&env.sys.objects, factory_id)
+        .unwrap() as u32;
     let count = env.sys.objects.object_count();
     let refs = env.sys.objects.strong_count(owner);
     for invalid in [0, 0xdead0000, factory, resource] {

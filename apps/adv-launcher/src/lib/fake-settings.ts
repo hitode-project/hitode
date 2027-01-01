@@ -12,7 +12,7 @@ import type { SubtitleOptions } from "./subtitles";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
-export const APP_VERSION = "0.3.6";
+export const APP_VERSION = "0.3.7";
 export const DATA_DIR = "~/Library/Application Support/org.hitode.launcher";
 
 export interface LibraryRoot {
@@ -97,7 +97,7 @@ export interface GameSetup {
 }
 
 const exes: Record<string, string[]> = {
-  g1: ["Natsukage.exe", "config.exe"],
+  g1: ["Natsukage.exe", "Natsukage64.exe", "config.exe"],
   g2: ["Hoshikuzu.exe", "nsconfig.exe"],
   g3: ["Garasu.exe", "Setup.exe"],
   g4: ["Sennen.exe", "config.exe"],
@@ -110,6 +110,11 @@ const exes: Record<string, string[]> = {
   g11: ["Yoake.exe", "config.exe"],
   g12: ["Momiji.exe", "Setup.exe"],
 };
+
+/** Browser-preview width of a sample program. */
+export function fakeArch(exe: string): "x86" | "x64" {
+  return /64\.exe$/i.test(exe) ? "x64" : "x86";
+}
 
 /** Browser-preview registry files for sample library entries. */
 export const fakeRegistryFiles: Record<string, string[]> = {

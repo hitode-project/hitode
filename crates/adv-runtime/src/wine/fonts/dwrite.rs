@@ -6,6 +6,33 @@ fn word(env: &Env<'_>, p: u32, at: u32) -> u32 {
 fn put(env: &mut Env<'_>, p: u32, v: u32) {
     env.cpu.write_u32(p, v).unwrap();
 }
+
+/// DirectWrite owns one face per object. A system collection can exceed
+/// the guest resource budget even when each of its faces fits.
+fn collection_face(data: &[u8], index: u32) -> Option<Vec<u8>> {
+    let read = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    if index >= read(8)? {
+        return None;
+    }
+    let start = read(12 + index as usize * 4)? as usize;
+    let count = u16::from_be_bytes(data.get(start + 4..start + 6)?.try_into().ok()?) as usize;
+    let mut face = data.get(start..start + 12 + 16 * count)?.to_vec();
+    for i in 0..count {
+        let offset = 12 + i * 16 + 8;
+        let source = read(start + offset)? as usize;
+        let length = read(start + offset + 4)? as usize;
+        let end = (face.len() + length).next_multiple_of(4);
+        if end > text::MAX_FONT_RESOURCE_BYTES {
+            return None;
+        }
+        let target = face.len() as u32;
+        face[offset..offset + 4].copy_from_slice(&target.to_be_bytes());
+        face.extend_from_slice(data.get(source..source + length)?);
+        face.resize(end, 0);
+    }
+    Some(face)
+}
+
 pub(super) fn run(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
     if matches!(name, "process_attach" | "process_detach") {
         return Outcome::Return(0);
@@ -18,6 +45,14 @@ pub(super) fn run(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
         let output = word(env, p, 20);
         let Ok(bytes) = placement::read(env, data, size, false) else {
             return Outcome::Return(0xc000000d);
+        };
+        let (bytes, index) = if bytes.starts_with(b"ttcf") {
+            let Some(face) = collection_face(&bytes, index) else {
+                return Outcome::Return(0xc000000d);
+            };
+            (face, 0)
+        } else {
+            (bytes, index)
         };
         let fonts = env.ext.get_mut::<Fonts>();
         let Ok((id, _)) = fonts.text.add_direct_resource(&bytes) else {
@@ -239,4 +274,36 @@ pub(super) fn run(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
 fn append(bytes: &mut Vec<u8>, point: text::Point) {
     bytes.extend((point.x as f32 / 65536.0).to_le_bytes());
     bytes.extend((-point.y as f32 / 65536.0).to_le_bytes());
+}
+
+// spec: DEV-FONT-1 WINE-UNIX-6
+#[test]
+fn standalone_collection_faces_keep_their_glyphs() {
+    let collection = include_bytes!("../../../../adv-device/tests/fixtures/font-resource.ttc");
+    let count = u32::from_be_bytes(collection[8..12].try_into().unwrap());
+    let mut text = Text::with_font_directories(&[]);
+    let (all, _) = text.add_direct_resource(collection).unwrap();
+    for index in 0..count {
+        let bytes = collection_face(collection, index).unwrap();
+        let (single, n) = text.add_direct_resource(&bytes).unwrap();
+        assert_eq!(n, 1);
+        let glyph = |text: &mut Text, id, index| {
+            let font = text.resource_font(id, index, -24, 0).unwrap();
+            text.glyph(
+                &font,
+                GlyphRequest {
+                    character: Character::Unicode(b'A' as u32),
+                    format: GlyphFormat::Gray8,
+                    hinted: true,
+                    transform: Transform::IDENTITY,
+                },
+            )
+            .unwrap()
+        };
+        let expected = glyph(&mut text, all, index);
+        assert!(expected.required_bytes > 0);
+        assert_eq!(glyph(&mut text, single, 0), expected);
+        text.remove_direct_resource(single).unwrap();
+    }
+    assert!(collection_face(collection, count).is_none());
 }

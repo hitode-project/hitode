@@ -237,6 +237,45 @@ pub struct VertexFetch {
     pub stride: u32,
 }
 
+impl VertexFetch {
+    /// Fetch element `index` from `stream` into `value` as the shader does.
+    /// `None` for a format that only the GPU unpacks.
+    pub fn read(&self, stream: &[u8], index: u32, value: &mut [u32; 4]) -> Option<()> {
+        use VertexComponent::*;
+        let FetchLayout { mask, format, .. } = self.layout;
+        let start = self.offset.wrapping_add(index.wrapping_mul(self.stride)) as usize;
+        let Some(bytes) = (stream.get(start..)).and_then(|s| s.get(..format.bytes as usize)) else {
+            return Some(());
+        };
+        let lanes = (0..4).filter(|lane| mask & (1 << lane) != 0);
+        for (component, lane) in lanes.enumerate() {
+            let bits = u32::from(format.bits[component]);
+            let offset = u32::from(format.offsets[component]);
+            let raw = (0..(bits + offset % 8).div_ceil(8)).fold(0u64, |raw, byte| {
+                raw | u64::from(bytes[(offset / 8 + byte) as usize]) << (byte * 8)
+            });
+            let maximum = (1u64 << bits) - 1;
+            let raw = (raw >> (offset % 8) & maximum) as u32;
+            let signed = || ((raw << (32 - bits)) as i32) >> (32 - bits);
+            value[lane] = match format.kinds[component] {
+                _ if bits == 0 => match format.kinds[0] {
+                    _ if component != 3 => 0,
+                    Sint | Uint => 1,
+                    _ => 1f32.to_bits(),
+                },
+                Uint => raw,
+                Sint => signed() as u32,
+                Float if bits == 32 => raw,
+                Float if bits == 16 => crate::shader::ir::interpreter::alu::from_half(raw),
+                Float => return None,
+                Unorm => (raw as f32 / maximum as f32).to_bits(),
+                Snorm => (signed() as f32 / (maximum / 2) as f32).max(-1.).to_bits(),
+            };
+        }
+        Some(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FetchLayout {
     pub register: u32,

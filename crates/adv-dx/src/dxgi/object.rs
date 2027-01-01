@@ -16,6 +16,7 @@ pub(super) enum Kind {
 pub(super) enum PrivateData {
     Bytes(Vec<u8>),
     Interface(u32),
+    Interface64(u64),
 }
 
 pub(super) struct Object {

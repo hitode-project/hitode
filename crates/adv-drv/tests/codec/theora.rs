@@ -840,7 +840,7 @@ fn unmapping_retires_decoder_state_outside_the_image() {
 // Packed decoder tables and packets from the libtheora 1.2.0 encoder.
 // The source is twelve generated 320x224 YUV frames with a moving rectangle,
 // 8 fps, quality 30 and a four-frame keyframe interval.
-fn generated_stream() -> (Setup, Vec<Packet>) {
+pub(in super::super) fn generated_stream() -> (Setup, Vec<Packet>) {
     fn take<'a>(bytes: &mut &'a [u8], count: usize) -> &'a [u8] {
         let (head, tail) = bytes.split_at(count);
         *bytes = tail;
@@ -1058,12 +1058,23 @@ fn releasing_a_decoder_discards_pending_packets() {
 const SERIAL: u32 = 123456;
 
 fn ogg_page(sequence: u32, flags: u8, granulepos: i64, laces: &[u8], body: &[u8]) -> Vec<u8> {
+    page_of(SERIAL, sequence, flags, granulepos, laces, body)
+}
+
+fn page_of(
+    serial: u32,
+    sequence: u32,
+    flags: u8,
+    granulepos: i64,
+    laces: &[u8],
+    body: &[u8],
+) -> Vec<u8> {
     use super::super::readahead::crc;
 
     let mut page = b"OggS\0".to_vec();
     page.push(flags);
     page.extend(granulepos.to_le_bytes());
-    page.extend(SERIAL.to_le_bytes());
+    page.extend(serial.to_le_bytes());
     page.extend(sequence.to_le_bytes());
     page.extend([0; 4]);
     page.push(laces.len().try_into().unwrap());
@@ -1074,6 +1085,20 @@ fn ogg_page(sequence: u32, flags: u8, granulepos: i64, laces: &[u8], body: &[u8]
     page
 }
 
+/// One page of the stream `serial` that holds one packet.
+pub(in super::super) fn packet_page_of(serial: u32, sequence: u32, packet: &Packet) -> Vec<u8> {
+    let mut laces = vec![255; packet.bytes.len() / 255];
+    laces.push((packet.bytes.len() % 255) as u8);
+    page_of(
+        serial,
+        sequence,
+        0,
+        packet.granulepos,
+        &laces,
+        &packet.bytes,
+    )
+}
+
 fn packet_page(sequence: u32, flags: u8, packet: &Packet, skip: usize) -> Vec<u8> {
     let bytes = &packet.bytes[skip..];
     let mut laces = vec![255; bytes.len() / 255];
@@ -1081,7 +1106,7 @@ fn packet_page(sequence: u32, flags: u8, packet: &Packet, skip: usize) -> Vec<u8
     ogg_page(sequence, flags, packet.granulepos, &laces, bytes)
 }
 
-fn packet_file(name: &str, bytes: &[u8]) -> std::fs::File {
+pub(in super::super) fn packet_file(name: &str, bytes: &[u8]) -> std::fs::File {
     use std::io::Write;
     let path = std::env::temp_dir().join(format!("adv-ogg-{name}-{}", std::process::id()));
     let mut file = std::fs::OpenOptions::new()

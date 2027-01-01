@@ -141,7 +141,7 @@ fn empty_fx_chain_uses_real_pcm_guest_vtable_and_keeps_failed_dsp_unpublished() 
         .get::<Sound>()
         .buffer(&m.sys.objects, buffer)
         .unwrap()
-        .storage_addr();
+        .storage_addr() as u32;
     assert_ne!(storage, 0);
     m.cpu.write_u32(DATA + 132, 0x12345678).unwrap();
     assert_eq!(

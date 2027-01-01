@@ -4,6 +4,7 @@ use adv_cpu::{PROCESSOR_IDENTITY, PROCESSOR_MASK, PROCESSORS};
 use adv_machine::layout::{GRANULE, PAGE};
 use adv_machine::{Env, Outcome};
 
+use crate::host::{Caller, Host, Reply};
 use crate::memory::USER_END;
 use crate::object::{write_bytes, write_u32};
 use crate::status::{self, Error};
@@ -24,12 +25,13 @@ const WINE_VERSION: &str = "11.0";
 const WINE_BUILD: &str = "wine-11.0";
 
 /// NtQuerySystemInformation(class, *info, size, *result_size)
-pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[class, info, size, result_size] = args else {
         unreachable!()
     };
+    let [class, size] = [class, size].map(|arg| arg as u32);
     status::finish((|| {
-        let write = |bytes: &[u8], exact, env: &mut Env<'_>| -> Result<(), Error> {
+        let write = |bytes: &[u8], exact, env: &mut H| -> Result<(), Error> {
             if result_size != 0 {
                 write_u32(env, result_size, bytes.len() as u32)?;
             }
@@ -48,17 +50,15 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 let mut bytes = [0u8; 48];
                 // InterruptTime, SystemTime and TimeZoneBias are adjacent KSYSTEM_TIME values.
                 let mut clocks = [0u8; 32];
-                env.cpu
-                    .read(crate::kuser::ADDRESS + 8, &mut clocks)
-                    .map_err(|_| status::ACCESS_VIOLATION)?;
+                env.load(u64::from(crate::kuser::ADDRESS) + 8, &mut clocks)?;
                 let interrupt = u64::from_le_bytes(clocks[..8].try_into().unwrap());
                 let system = u64::from_le_bytes(clocks[12..20].try_into().unwrap());
                 let bias = &clocks[24..32];
-                let boot = match env.ext.try_get::<BootTime>() {
+                let boot = match env.ext().try_get::<BootTime>() {
                     Some(boot) => boot.0,
                     None => {
                         let boot = system - interrupt;
-                        env.ext.insert(BootTime(boot));
+                        env.ext_mut().insert(BootTime(boot));
                         boot
                     }
                 };
@@ -91,7 +91,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 write(bytes, false, env)
             }
             88 => process_image_name(env, info, size, result_size),
-            73 => write(&logical_processors(false, u32::MAX), false, env),
+            73 => write(&logical_processors(false, false, u32::MAX), false, env),
             175 => Err(status::INVALID_PARAMETER.into()),
             103 => {
                 if size < 8 {
@@ -358,8 +358,8 @@ pub fn query_performance_counter(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 
 pub(crate) const TICKS_PER_SECOND: u64 = 10_000_000;
 
-pub(crate) fn performance_counter(env: &Env<'_>) -> u64 {
-    env.sys.clock.now_us() * 10
+pub(crate) fn performance_counter(env: &impl Caller) -> u64 {
+    env.services().clock.now_us() * 10
 }
 
 /// NtQuerySystemTime(*time)
@@ -370,8 +370,8 @@ pub fn query_time(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// SYSTEM_CPU_INFORMATION, using the same guest identity and feature bits as KUSER.
-fn processor_information(env: &Env<'_>) -> [u8; 12] {
-    let cpuid = env.cpu.cpuid_features();
+fn processor_information(env: &impl Host) -> [u8; 12] {
+    let cpuid = env.cpuid_features();
     let mut features: u32 = 0x0080_0275;
     for (bit, mask) in [(4, 2), (23, 0x100), (26, 0x10000)] {
         if cpuid & (1 << bit) != 0 {
@@ -412,7 +412,7 @@ pub fn set_time(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtQueryTimerResolution(*minimum, *maximum, *current)
-pub fn query_timer_resolution(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query_timer_resolution<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
         for (address, value) in [(args[0], 156250), (args[1], 10000), (args[2], 10000)] {
             write_u32(env, address, value)?;
@@ -424,24 +424,24 @@ pub fn query_timer_resolution(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 struct TimerResolution(bool);
 
 /// NtSetTimerResolution(resolution, set, *current)
-pub fn set_timer_resolution(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn set_timer_resolution<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
         write_u32(env, args[2], 10000)?;
         let requested = env
-            .ext
+            .ext()
             .try_get::<TimerResolution>()
             .is_some_and(|value| value.0);
         if !requested && args[1] as u8 == 0 {
             return Err(0xc000_0245.into());
         }
-        env.ext.insert(TimerResolution(args[1] as u8 != 0));
+        env.ext_mut().insert(TimerResolution(args[1] as u8 != 0));
         Ok(())
     })())
 }
 
 /// NtWow64GetNativeSystemInformation: this i386 machine is native.
 pub fn query_native(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    let mut args = args.to_vec();
+    let mut args: Vec<u64> = args.iter().map(|&arg| arg.into()).collect();
     if args[0] == 114 {
         args[0] = 0;
     }
@@ -598,7 +598,7 @@ pub fn query_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 return Err(status::INVALID_PARAMETER.into());
             }
             let relation = crate::object::read_u32(env, args[1])?;
-            let bytes = logical_processors(true, relation);
+            let bytes = logical_processors(true, false, relation);
             if args[5] != 0 {
                 write_u32(env, args[5], bytes.len() as u32)?;
             }
@@ -671,7 +671,12 @@ const FIRMWARE_HEADER: u32 = 16;
 
 /// SystemFirmwareTableInformation, as Wine's `enum_firmware_info` and
 /// `get_firmware_info`.
-fn firmware_table(env: &mut Env<'_>, info: u32, size: u32, result_size: u32) -> Result<(), Error> {
+fn firmware_table(
+    env: &mut impl Host,
+    info: u64,
+    size: u32,
+    result_size: u64,
+) -> Result<(), Error> {
     if size < FIRMWARE_HEADER {
         if result_size != 0 {
             write_u32(env, result_size, 0)?;
@@ -698,14 +703,14 @@ fn firmware_table(env: &mut Env<'_>, info: u32, size: u32, result_size: u32) -> 
     if size < required {
         return Err(status::BUFFER_TOO_SMALL.into());
     }
-    write_bytes(env, info + FIRMWARE_HEADER, &table)?;
+    write_bytes(env, info + u64::from(FIRMWARE_HEADER), &table)?;
     Ok(())
 }
 
 /// The SMBIOS tables of the virtual machine, as Wine's `create_smbios_data`
 /// builds them, from fixed strings rather than the host's: no serial
 /// numbers, no UUID, and the emulated processor.
-fn smbios(env: &Env<'_>) -> Vec<u8> {
+fn smbios(env: &impl Host) -> Vec<u8> {
     let mut tables = Smbios::default();
     // BIOS: vendor, version, start segment, date, ROM size, characteristics
     // "not supported", no extensions, releases "not supported".
@@ -754,13 +759,13 @@ const PRODUCT: &str = "Hitode Virtual Machine";
 
 /// `append_smbios_processor` for one package of every processor, one thread
 /// a core.
-fn processor(env: &Env<'_>) -> Vec<u8> {
+fn processor(env: &impl Host) -> Vec<u8> {
     let cores = PROCESSORS as u8;
     // Socket, a central processor of unknown family, vendor.
     let mut processor = vec![1, 3, 2, 2];
     // The CPUID signature and feature bits.
     processor.extend_from_slice(&PROCESSOR_IDENTITY.signature.to_le_bytes());
-    processor.extend_from_slice(&env.cpu.cpuid_features().to_le_bytes());
+    processor.extend_from_slice(&env.cpuid_features().to_le_bytes());
     // Version, no voltage or clocks, enabled, unknown socket and caches.
     processor.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 0x41, 2]);
     processor.extend_from_slice(&[0xff; 6]);
@@ -803,29 +808,51 @@ impl Smbios {
 
 /// Wine's list_processes reply converted to i386 SYSTEM_PROCESS_INFORMATION.
 fn process_information(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     class: u32,
-    info: u32,
+    info: u64,
     size: u32,
-    returned: u32,
+    returned: u64,
 ) -> Result<(), Error> {
+    let (bytes, length, code) = process_list(env, class, info, size, false)?;
+    if !bytes.is_empty() {
+        write_bytes(env, info, &bytes)?;
+    }
+    if returned != 0 {
+        write_u32(env, returned, length)?;
+    }
+    status::check(code)
+}
+
+/// Convert Wine's packed process list to the caller's SYSTEM_PROCESS_INFORMATION
+/// layout. The name buffer follows the array of thread records in each entry.
+pub(crate) fn process_list(
+    env: &mut impl Caller,
+    class: u32,
+    info: u64,
+    size: u32,
+    native: bool,
+) -> Result<(Vec<u8>, u32, u32), Error> {
     let mut request = crate::protocol::ListProcessesRequest::default();
     let mut buffer = vec![0; size as usize];
     let (reply, _) = crate::server::request(env, &mut request, &[], &mut buffer)?;
-    let thread_size = if class == 57 { 96 } else { 64 };
+    let (header, thread_size, base_size) = match (native, class == 57) {
+        (false, false) => (184, 64, 248),
+        (false, true) => (184, 96, 248),
+        (true, false) => (256, 80, 336),
+        (true, true) => (256, 136, 336),
+    };
     if reply.header.error != 0 {
-        if returned != 0 {
-            let length = if reply.header.error == status::INFO_LENGTH_MISMATCH {
-                248 * reply.process_count as u32
-                    + (reply.total_name_len + reply.process_count as u32) * 2
-                    + reply.total_thread_count as u32 * thread_size
-            } else {
-                0
-            };
-            write_u32(env, returned, length)?;
-        }
-        return Err(reply.header.error.into());
+        let length = if reply.header.error == status::INFO_LENGTH_MISMATCH {
+            base_size * reply.process_count as u32
+                + (reply.total_name_len + reply.process_count as u32) * 2
+                + reply.total_thread_count as u32 * thread_size
+        } else {
+            0
+        };
+        return Ok((Vec::new(), length, reply.header.error));
     }
+    let mut output = Vec::new();
     let word = |at: usize| u32::from_le_bytes(buffer[at..at + 4].try_into().unwrap());
     let mut pos = 0usize;
     let mut length = 0u32;
@@ -842,7 +869,8 @@ fn process_information(
             .rposition(|pair| *pair == [b'\\', 0])
             .map_or(0, |index| index + 1);
         let name: Vec<u8> = name[last..].iter().flatten().copied().collect();
-        let proc_length = (248 + threads * thread_size + name.len() as u32 + 2).next_multiple_of(8);
+        let proc_length =
+            (base_size + threads * thread_size + name.len() as u32 + 2).next_multiple_of(8);
         let mut bytes = vec![0; proc_length as usize];
         let put = |bytes: &mut [u8], offset: usize, value: u32| {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes())
@@ -852,62 +880,74 @@ fn process_information(
         }
         put(&mut bytes, 4, threads);
         bytes[32..40].copy_from_slice(&buffer[start..start + 8]);
-        for (offset, value) in [
-            (64, word(start + 16)),
-            (68, pid),
-            (72, word(start + 24)),
-            (76, word(start + 32)),
-            (80, word(start + 28)),
-        ] {
-            put(&mut bytes, offset, value);
+        let fields = if native {
+            [72, 80, 88, 96, 100]
+        } else {
+            [64, 68, 72, 76, 80]
+        };
+        for (offset, src) in fields.into_iter().zip([16, 20, 24, 32, 28]) {
+            put(&mut bytes, offset, word(start + src));
         }
         pos = (start + 40 + name_length).next_multiple_of(8);
         for j in 0..threads {
-            let output = 184 + j as usize * thread_size as usize;
+            let output = (header + j * thread_size) as usize;
             bytes[output + 16..output + 24].copy_from_slice(&buffer[pos..pos + 8]);
-            for (offset, value) in [
-                (32, pid),
-                (36, word(pos + 8)),
-                (40, word(pos + 16)),
-                (44, word(pos + 12)),
-            ] {
+            let fields = if native {
+                [40, 48, 56, 60]
+            } else {
+                [32, 36, 40, 44]
+            };
+            for (offset, value) in
+                fields
+                    .into_iter()
+                    .zip([pid, word(pos + 8), word(pos + 16), word(pos + 12)])
+            {
                 put(&mut bytes, output + offset, value);
             }
             if class == 57 {
-                put(&mut bytes, output + 72, word(pos + 32));
-                put(&mut bytes, output + 76, word(pos + 24));
+                if native {
+                    bytes[output + 96..output + 104].copy_from_slice(&buffer[pos + 32..pos + 40]);
+                    bytes[output + 104..output + 112].copy_from_slice(&buffer[pos + 24..pos + 32]);
+                } else {
+                    put(&mut bytes, output + 72, word(pos + 32));
+                    put(&mut bytes, output + 76, word(pos + 24));
+                }
             }
             pos += 40;
         }
-        let name_at = 184 + threads * thread_size;
+        let name_at = header + threads * thread_size;
         put(
             &mut bytes,
             56,
             name.len() as u32 | ((name.len() as u32 + 2) << 16),
         );
-        put(&mut bytes, 60, info + length + name_at);
+        let address = info.wrapping_add(u64::from(length + name_at));
+        if native {
+            bytes[64..72].copy_from_slice(&address.to_le_bytes());
+        } else {
+            put(&mut bytes, 60, address as u32);
+        }
         bytes[name_at as usize..name_at as usize + name.len()].copy_from_slice(&name);
         if length + proc_length <= size {
-            write_bytes(env, info + length, &bytes)?;
+            output.extend_from_slice(&bytes);
         }
         length += proc_length;
     }
-    if returned != 0 {
-        write_u32(env, returned, length)?;
-    }
-    if length > size {
-        return Err(status::INFO_LENGTH_MISMATCH.into());
-    }
-    Ok(())
+    let code = if length > size {
+        status::INFO_LENGTH_MISMATCH
+    } else {
+        0
+    };
+    Ok((output, length, code))
 }
 
 /// The server's handle list, translated to either NT handle-information layout.
 fn handle_information(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     class: u32,
-    info: u32,
+    info: u64,
     size: u32,
-    returned: u32,
+    returned: u64,
 ) -> Result<(), Error> {
     let (header, entry_size) = if class == 16 { (4, 16) } else { (8, 28) };
     if size < header + entry_size {
@@ -955,11 +995,18 @@ fn handle_information(
 }
 
 /// The guest has one processor group; each processor is a separate core.
-fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
+pub(crate) fn logical_processors(extended: bool, wide: bool, relation: u32) -> Vec<u8> {
     let relation = if relation == 0xffff {
         u32::MAX
     } else {
         relation
+    };
+    let write_mask = |dst: &mut [u8], mask: u32| {
+        if wide {
+            dst[..8].copy_from_slice(&u64::from(mask).to_le_bytes());
+        } else {
+            dst[..4].copy_from_slice(&mask.to_le_bytes());
+        }
     };
     let mut bytes = Vec::new();
     for kind in [0u32, 1, 3, 4] {
@@ -972,16 +1019,19 @@ fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
         for core in 0..if kind == 0 { PROCESSORS } else { 1 } {
             let mask = if kind == 0 { 1 << core } else { PROCESSOR_MASK };
             let length = if !extended {
-                24
+                if wide { 32 } else { 24 }
             } else if kind == 4 {
-                76
+                if wide { 80 } else { 76 }
+            } else if wide {
+                48
             } else {
                 44
             };
-            let mut entry = [0u8; 76];
+            let mut entry = [0u8; 80];
             if !extended {
-                entry[..4].copy_from_slice(&mask.to_le_bytes());
-                entry[4..8].copy_from_slice(&kind.to_le_bytes());
+                write_mask(&mut entry[..], mask);
+                let rel_off = if wide { 8 } else { 4 };
+                entry[rel_off..rel_off + 4].copy_from_slice(&kind.to_le_bytes());
             } else {
                 entry[..4].copy_from_slice(&kind.to_le_bytes());
                 entry[4..8].copy_from_slice(&(length as u32).to_le_bytes());
@@ -990,10 +1040,10 @@ fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
                     entry[10..12].copy_from_slice(&1u16.to_le_bytes());
                     entry[32] = PROCESSORS as u8;
                     entry[33] = PROCESSORS as u8;
-                    entry[72..76].copy_from_slice(&mask.to_le_bytes());
+                    write_mask(&mut entry[72..], mask);
                 } else {
                     entry[30..32].copy_from_slice(&1u16.to_le_bytes());
-                    entry[32..36].copy_from_slice(&mask.to_le_bytes());
+                    write_mask(&mut entry[32..], mask);
                 }
             }
             bytes.extend_from_slice(&entry[..length]);
@@ -1023,28 +1073,43 @@ fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
             {
                 continue;
             }
-            let mut entry = vec![0; if extended { 52 } else { 24 }];
-            if extended {
-                entry[..4].copy_from_slice(&2u32.to_le_bytes());
-                entry[4..8].copy_from_slice(&52u32.to_le_bytes());
-                entry[38..40].copy_from_slice(&1u16.to_le_bytes());
-                entry[40..44].copy_from_slice(&PROCESSOR_MASK.to_le_bytes());
+            let entry_len = if extended {
+                if wide { 56 } else { 52 }
+            } else if wide {
+                32
             } else {
-                entry[..4].copy_from_slice(&PROCESSOR_MASK.to_le_bytes());
-                entry[4..8].copy_from_slice(&2u32.to_le_bytes());
-            }
-            entry[8] = level;
-            entry[9] = if level == 3 { 12 } else { 8 };
-            entry[10..12].copy_from_slice(&64u16.to_le_bytes());
-            entry[12..16].copy_from_slice(&(size as u32).to_le_bytes());
-            entry[16..20].copy_from_slice(&kind.to_le_bytes());
+                24
+            };
+            let mut entry = vec![0; entry_len];
+            let cache_off = if extended {
+                entry[..4].copy_from_slice(&2u32.to_le_bytes());
+                entry[4..8].copy_from_slice(&(entry_len as u32).to_le_bytes());
+                entry[38..40].copy_from_slice(&1u16.to_le_bytes());
+                write_mask(&mut entry[40..], PROCESSOR_MASK);
+                8
+            } else {
+                write_mask(&mut entry[..], PROCESSOR_MASK);
+                let rel_off = if wide { 8 } else { 4 };
+                entry[rel_off..rel_off + 4].copy_from_slice(&2u32.to_le_bytes());
+                if wide { 16 } else { 8 }
+            };
+            entry[cache_off] = level;
+            entry[cache_off + 1] = if level == 3 { 12 } else { 8 };
+            entry[cache_off + 2..cache_off + 4].copy_from_slice(&64u16.to_le_bytes());
+            entry[cache_off + 4..cache_off + 8].copy_from_slice(&(size as u32).to_le_bytes());
+            entry[cache_off + 8..cache_off + 12].copy_from_slice(&kind.to_le_bytes());
             bytes.extend(entry);
         }
     }
     bytes
 }
 
-fn process_image_name(env: &mut Env<'_>, info: u32, size: u32, returned: u32) -> Result<(), Error> {
+fn process_image_name(
+    env: &mut impl Host,
+    info: u64,
+    size: u32,
+    returned: u64,
+) -> Result<(), Error> {
     if returned != 0 {
         write_u32(env, returned, 12)?;
     }
@@ -1076,7 +1141,7 @@ fn process_image_name(env: &mut Env<'_>, info: u32, size: u32, returned: u32) ->
     status::check(result)?;
     let output = crate::object::read_u32(env, info + 8)?;
     write_bytes(env, output, &bytes[..size])?;
-    write_bytes(env, output + size as u32, &[0; 2])?;
+    write_bytes(env, u64::from(output) + size as u64, &[0; 2])?;
     write_u32(env, info + 4, reply.len | ((reply.len + 2) << 16))?;
     Ok(())
 }
@@ -1171,10 +1236,11 @@ const USER_PRESENT: u32 = 4;
 const POWER_SIZE: u32 = 24;
 
 /// NtPowerInformation(level, *input, input_size, *output, output_size)
-pub fn power_information(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn power_information<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[level, input, _, output, size] = args else {
         unreachable!()
     };
+    let [level, size] = [level, size].map(|arg| arg as u32);
     status::finish((|| match level {
         PROCESSOR_INFORMATION => {
             if output == 0 || size == 0 {
@@ -1190,7 +1256,7 @@ pub fn power_information(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 for (index, field) in [number, mhz, mhz, mhz].into_iter().enumerate() {
                     bytes[4 * index..4 * index + 4].copy_from_slice(&field.to_le_bytes());
                 }
-                write_bytes(env, output + number * POWER_SIZE, &bytes)?;
+                write_bytes(env, output + u64::from(number * POWER_SIZE), &bytes)?;
             }
             Ok(())
         }
@@ -1219,10 +1285,10 @@ pub fn power_information(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtDisplayString writes the Unicode string to Wine's error channel.
-pub fn display_string(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn display_string<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     if args[0] == 0 {
         log::error!(target: "wine", "(null)");
-        return Outcome::Return(status::SUCCESS);
+        return status::done(status::SUCCESS);
     }
     status::finish((|| {
         let string = crate::object::read_unicode_string(env, args[0])?;
@@ -1257,8 +1323,8 @@ pub fn query_environment_ex(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
 }
 
 /// Wine 11.0's NtRaiseHardError stub.
-pub fn raise_hard_error(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
-    Outcome::Return(status::NOT_IMPLEMENTED)
+pub fn raise_hard_error<H: Host>(_env: &mut H, _args: &[u64]) -> Reply<H> {
+    status::done(status::NOT_IMPLEMENTED)
 }
 
 /// Wine 11.0's NtShutdownSystem stub.
@@ -1274,15 +1340,16 @@ pub fn debug_control(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
 struct ExecutionState(u32);
 
 /// NtSetThreadExecutionState retains Wine's process-wide, harmless state.
-pub fn set_execution_state(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn set_execution_state<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let requested = args[0] as u32;
     let current = env
-        .ext
+        .ext()
         .try_get::<ExecutionState>()
         .map_or(7, |state| state.0);
     status::finish((|| {
         write_u32(env, args[1], current)?;
-        if current & 0x8000_0000 == 0 || args[0] & 0x8000_0000 != 0 {
-            env.ext.insert(ExecutionState(args[0]));
+        if current & 0x8000_0000 == 0 || requested & 0x8000_0000 != 0 {
+            env.ext_mut().insert(ExecutionState(requested));
         }
         Ok(())
     })())
@@ -1325,7 +1392,10 @@ mod tests {
                 }
 
                 let run = |env: &mut Env<'_>, size| {
-                    query(env, &[SYSTEM_TIME_OF_DAY_INFORMATION, info, size, length])
+                    query(
+                        env,
+                        &[SYSTEM_TIME_OF_DAY_INFORMATION, info, size, length].map(u64::from),
+                    )
                 };
                 assert!(matches!(run(env, 48), Outcome::Return(status::SUCCESS)));
                 let boot = (system - interrupt).to_le_bytes();

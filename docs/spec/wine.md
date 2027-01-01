@@ -103,15 +103,19 @@ A patch carries a test that fails without it, and adds no private interface betw
 Writable shared PE sections MUST retain shared backing across image views and report read-write protection with their original execute permission.
 A view of an image without dynamic relocation MUST preserve the file's preferred base and unrelocated contents for the loader.
 A further view of an image at its server-assigned dynamic base MUST retain that base in its headers and fixups.
+The native loader MUST receive IL-only PE32 assembly views with their original headers and the machine-type warning it uses to widen them.
 An image that other memory displaces from that base MUST be relocated to its view's address before its code is bound.
 **Verification**: Test
 
 ### WINE-SYS-4 One process per machine
 
-**Rule**: `NtCreateUserProcess` MUST fail with `STATUS_NOT_SUPPORTED`. Calls on the current process MUST accept its server handles as well as its pseudo-handle.
+**Rule**: `NtCreateUserProcess` MUST start supported children in separate machines on the family's Wine server and return `STATUS_NOT_SUPPORTED` for unsupported architectures.
+Server startup MUST preserve command lines, working directories, environments and inherited handles, and process waits MUST expose the exact exit code.
+The server MUST know the main image of each process so both NT and Win32 image name queries can retrieve it.
+Calls on the current process MUST accept its server handles as well as its pseudo-handle.
 **Verification**: Test
 
-win32u creates the process's own desktop window, as Wine does when explorer cannot start.
+A unified distribution supports i386 and AMD64 children from either kind of parent. The executable selects the child's machine type. The driver starts the desktop thread in the requesting process when win32u asks to start explorer for the desktop.
 
 ### WINE-SYS-6 Display driver
 
@@ -211,11 +215,19 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 
 > Note: Translation patches replace a line in the game's buffer with a longer one. Windows places small blocks at random, so such a game crashes there in some runs. Wine's packed blocks made it crash in every run.
 
+### WINE-SYS-20 AMD64 system calls
+
+**Rule**: AMD64 system calls MUST read arguments from and write results to the caller's own memory, at full pointer width and without an i386 machine. A store into a file view MUST reach the file's other views.
+A file call whose status block cannot be written MUST fail with `STATUS_ACCESS_VIOLATION` before it has any effect. A request still pending when its thread ends MUST NOT write to that thread's buffers.
+**Verification**: Test
+
+Most calls have one body for both architectures. It takes the caller's memory and pointer width from `adv_nt::host::Host`.
+
 ## Unix libraries
 
 ### WINE-UNIX-1 Guest ELF libraries
 
-**Rule**: A builtin module's Unix library MUST load as guest code when the module first asks for its function table. It MUST be relocated and initialized before the table is returned, and load at most once.
+**Rule**: Except for host libraries, a builtin module's Unix library MUST load as guest code when the module first asks for its function table. It MUST be relocated and initialized before the table is returned, and load at most once.
 **Verification**: Test
 
 ### WINE-UNIX-2 Binding
@@ -223,7 +235,7 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 **Rule**: An undefined symbol MUST bind to another loaded library first, then to `ntdll.dll`'s export, then to a host function. System call imports from `ntdll.so` MUST bind directly to the host dispatcher instead of `ntdll.dll`. Unix libraries call every function as cdecl, so a stdcall export MUST bind through a trampoline.
 **Verification**: Test
 
-An ntdll.dll export with no known convention stops the load. A weak symbol nothing provides binds to zero. Direct binding keeps user-mode PE hooks on `ntdll.dll` from intercepting Unix libraries, matching Wine's `ntdll.so` and Windows's kernel calls.
+An AMD64 import of `NtCurrentTeb` binds to guest code if no loaded library exports the function. One body serves every thread. It reads the TEB address saved in the thread's ELF TLS. An ntdll.dll export with no known convention stops the load. A weak symbol nothing provides binds to zero. Direct binding keeps user-mode PE hooks on `ntdll.dll` from intercepting Unix libraries, matching Wine's `ntdll.so` and Windows's kernel calls.
 
 ### WINE-UNIX-3 win32k calls and callbacks
 
@@ -245,7 +257,11 @@ The host owns text services under WINE-UNIX-6.
 ### WINE-UNIX-6 Host font frontend
 
 **Rule**: Host font services MUST own font data, text layout, text composition, and DirectWrite glyphs. Wine's font module and FreeType paths MUST remain dormant. Every face MUST appear as TrueType to the guest.
+DirectWrite MUST render a face that fits the font resource budget even when its collection exceeds the budget.
 Native text drawing MUST accumulate clipped damage into the DIB driver's tracked bounds.
+Win64 `NtGdiEnumFonts` MUST enumerate the session's fonts by face and charset, report the required byte count and let Wine's GDI invoke the caller's callbacks.
+Win64 `NtGdiGetGlyphOutline` MUST use the selected font and the same glyph metrics, bitmap formats and transforms as Win32.
+Win64 `NtGdiExtTextOutW` MUST draw Unicode runs with default spacing into the memory DC's selected DIB. It MUST respect row order, palette, opaque fill and text clipping (WIN32-GDI-16).
 **Verification**: Test
 
 Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows. The host raises caption and menu heights to what their fonts need, from the metrics it keeps. Wine creates and measures three fonts for each query of one.
@@ -271,7 +287,26 @@ The pinned Wine source carries both through `tools/wine/patches`.
 
 A DIB is identified by its bits, stride, depth and rectangle origin, so every record locates its pixels in guest memory; a source holds text when its bytes overlap bytes that do. A device resource is identified by its frontend's content key and a window by its handle. Each record's font is a session key, and `glyph_characters` maps a glyph index in that font back to its characters. Measurement keeps no record, and neither does a copy between DIBs that never held text. Text extraction reads these where characters lose their identity; the session takes them through `take_text_records` and maps window surfaces through `window_planes`. The queue keeps at most 4,096 records and 2 MiB of probe payloads in total. Longer strings share that budget.
 
-`set_text_probes` matches the image name, RVA and expected bytes on executable pages within the image. It skips replaced code and host trampolines. An explicit entry observer can bind at a redirect's start. Wine instructions remain observable in sections that also carry thunks. The session rebinds after image changes before the next slice and removes probes when recording stops. The guest loader loads the bundled x86 text provider, which returns its registration table on attach. Attach and revision-changing reader callbacks return control to the execution owner before the guest resumes. Calls preserve the interrupted thread's last error. Only direct memory sources request periodic samples, which run in normal guest slices without a new thread.
+`set_text_probes` matches the image name, RVA and expected bytes on executable pages within the image. It skips replaced code and host trampolines. An explicit entry observer can bind at a redirect's start. Wine instructions remain observable in sections that also carry thunks. The session rebinds after image changes before the next slice and removes probes when recording stops. The guest loader loads the provider of the foreground process’s width. The i386 provider ships with Wine and the AMD64 provider with the Win64 component. Attach returns a registration table. The owner uses guest-width addresses for registrations, pointer chains, return contexts and split values. A Win64 reader receives all sixteen general registers in encoding order followed by RFLAGS. Attach and revision-changing reader callbacks return control to the execution owner before the guest resumes. Calls preserve the interrupted thread's last error. Only direct memory sources request periodic samples, which run in normal guest slices without a new thread.
+
+### WINE-UNIX-9 Host cryptography
+
+**Rule**: The host MUST answer the Unix calls of `bcrypt.dll` in i386 and AMD64 processes, without loading `bcrypt.so`. `BCryptSignHash` and `BCryptVerifySignature` MUST take the caller's digest as it is, and exchange ECDSA signatures as big-endian `r || s`. Destroying a key MUST free its host state and leave its duplicates usable.
+**Verification**: Test
+
+A signature that does not match returns `STATUS_INVALID_SIGNATURE`.
+
+The Wine distribution has no GnuTLS, so its `bcrypt.so` exports no call table and `bcrypt.dll` alone offers only hashes. Host Rust covers the following on every platform.
+
+| Algorithm | Operations |
+|---|---|
+| ECDSA P-256, P-384 and P-521 | Generate, import, export, sign and verify |
+| ECDH P-256, P-384 and P-521 | Generate, import, export and derive |
+| RSA | Generate, import, export, PKCS #1 and PSS signatures, PKCS #1 and OAEP encryption |
+| AES | ECB, CBC, CFB with 8 bits of feedback, and GCM |
+| RC4 | Encrypt and decrypt |
+
+Triple DES, AES-CCM, DSA and finite-field Diffie-Hellman return `STATUS_NOT_SUPPORTED`. ECDSA nonces follow RFC 6979.
 
 ## Threads
 
@@ -324,7 +359,7 @@ Data breakpoints stay enabled until the thread changes `DR7`. Accesses by the ho
 
 ### WINE-DLL-1 Loader-owned entries
 
-**Rule**: Installed host DLL exports MUST point inside an i386 PE32 image that Wine's loader maps. Entries MUST use their registered calling conventions and machine bindings without storing host addresses, at any load base.
+**Rule**: Installed host DLL exports MUST point inside an image that Wine's loader maps: i386 PE32, or AMD64 PE32+ in a 64-bit process. Entries MUST use their registered calling conventions and machine bindings without storing host addresses, at any load base.
 **Verification**: Test
 
 ### WINE-DLL-4 Replaced module resources
@@ -350,10 +385,12 @@ Data breakpoints stay enabled until the thread changes `DR7`. Accesses by the ho
 
 ## Graphics
 
-### WINE-GFX-1 DirectDraw memory DCs
+### WINE-GFX-1 Surface memory DCs
 
-**Rule**: On the Wine userland, a DirectDraw surface's DC MUST come from `D3DKMTCreateDCFromMemory` over the surface's own pixels, size, pitch and format. The call MUST go through the DirectDraw image's IAT. ReleaseDC MUST call `GdiFlush` and then `D3DKMTDestroyDCFromMemory` the same way.
+**Rule**: On the Wine userland, a DirectDraw surface's DC MUST come from `D3DKMTCreateDCFromMemory` over the surface's own pixels, size, pitch and format. Win32 MUST call through the DirectDraw image's IAT. ReleaseDC MUST call `GdiFlush` and then `D3DKMTDestroyDCFromMemory`.
 **Verification**: Test
+
+Win64 DirectDraw, Direct3D 9 and DXGI surface DCs MUST use the guest process's GDI exports, including their forwarders. GDI MUST see the surface pixels until release, and the surface MUST retain GDI writes after release. A thread exiting during `GetDC` MUST leave the surface available to another caller.
 
 ### WINE-GFX-2 Presented GDI drawing
 
@@ -381,7 +418,7 @@ Explorer's desktop thread enters the driver directly, outside the game's `RtlUse
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 
-**Rule**: Our Direct3D 9 MUST load as a PE image in place of Wine's and export `DebugSetMute` as a no-op with no arguments. Its surface DCs MUST be memory DCs that call GDI through its own IAT. A presented back buffer MUST reach the presenter.
+**Rule**: Our Direct3D 9 MUST load as a PE image in place of Wine's and export `DebugSetMute` as a no-op with no arguments. Its surface DCs MUST use memory DCs as in WINE-GFX-1, with Win32 GDI calls through Direct3D 9's own IAT. A presented back buffer MUST reach the presenter.
 Child processes MUST defer native GPU presentation to the session's consumer before drawing.
 **Verification**: Test
 
@@ -435,6 +472,7 @@ Every presenter's frames carry only that content, while the host shows caption, 
 ### WINE-IN-2 Hardware input
 
 **Rule**: The user driver's `ProcessEvents` MUST deliver queued mouse and keyboard events through win32u as hardware input on the guest thread. Keyboard input MUST carry its virtual key, scan code, extended flag and release flag.
+`EnableMouseInPointer` MUST lock the process's Mouse-in-Pointer state on its first call, fail conflicting later calls with `ERROR_ACCESS_DENIED`, and report the active state through `IsMouseInPointerEnabled`. While enabled, `ProcessEvents` MUST also post the corresponding `WM_POINTERUPDATE`, `WM_POINTERDOWN`, `WM_POINTERUP`, `WM_POINTERWHEEL` and `WM_POINTERHWHEEL` messages in screen coordinates with mouse button and contact flags.
 **Verification**: Test
 
 ### WINE-IN-3 Input wakes message waits
@@ -602,16 +640,21 @@ The recipe installs patched `mciwave.dll` and XAudio2 modules for the MCI positi
 ### WINE-SES-10 Sequential sessions
 
 **Rule**: Sequential sessions on one host MUST share their prefix server while owning separate guest machines and mount sources. Ending a session MUST release every guest process and save registry changes before another session starts. Failed startup and forced stops MUST leave the host reusable.
+The next session MAY run on another installation. Its modules and registry keys MUST be in place before that session starts, without a restart of the server or changes to what programs wrote. Links to modules that the installation lacks MUST go.
 **Verification**: Test
+
+An installation comes in two kinds: the i386 half of Wine alone, or both halves. The server keeps using the NLS files of the first one, so that folder stays in place.
 
 ### WINE-SES-1 Shared prefix
 
-**Rule**: Every game MUST run on the player's one prefix, kept between runs, with drive C: inside it or where the embedder places it. A host MUST provision system32, the template's module links and its own host modules on the drive C: a session uses. The program directory MUST keep its path on drive C: and support writes in place.
+**Rule**: Every game MUST run on the player's one prefix, kept between runs, with drive C: inside it or where the embedder places it. A host MUST provision system32 and syswow64, the template's module links and its own host modules on the drive C: a session uses. The program directory MUST keep its path on drive C: and support writes in place.
 External game directories MUST appear under `Games` on the first free drive from D: onward. File handles MUST report that same path. The temporary drive root MUST reject writes.
 Process startup MUST register the prefix's drive letters in the server namespace.
 **Verification**: Test
 
-Wine modules whose graphics backend Hitode does not serve (such as `dxgi.dll`) stay omitted from system32; refreshing an older prefix removes stale symlinks while leaving regular files intact.
+The prefix is a Win64 one on either kind of installation (WINE-SES-3, WINE-SES-10).
+Wine modules whose graphics backend Hitode does not serve (such as `dxgi.dll`) stay omitted from both system folders; refreshing an older prefix removes stale symlinks while leaving regular files intact.
+Each launch refreshes the links to Wine's original i386 Media Foundation and XAudio2 modules, even after host DLLs take their public names.
 
 ### WINE-SES-2 Host wakes
 
@@ -623,11 +666,14 @@ A front end input wake MUST return control to the front end at the next session 
 
 ### WINE-SES-3 Provisioned prefix
 
-**Rule**: A host MUST provision a new prefix from the installation's template, `share/hitode/prefix`, before starting its server. On drive C, prefix preparation MUST create missing `users/Player/AppData/Local/Temp` and `users/Player/Documents` directories without replacing files or following profile symlinks.
+**Rule**: A host MUST provision a new prefix, always a Win64 one, from the installation's template, `share/hitode/prefix`, before starting its server. On drive C, prefix preparation MUST create missing `users/Player/AppData/Local/Temp` and `users/Player/Documents` directories without replacing files or following profile symlinks.
+A win32 prefix from an earlier version MUST become a Win64 one before its server starts, on either kind of installation. It MUST keep its files, registry values and a backup of the registry, and an interrupted conversion MUST finish at the next start.
 A host MUST run `wineboot.exe --restart` successfully once on its server before discovering game fonts and starting games. A process MUST start with its own variables, then those Wine's `add_registry_environment` adds.
 **Verification**: Test
 
 `tools/wine/prefix-template.sh` makes the template with standard Wine's `wineboot --init`. The restart creates the volatile keys and known DLLs for the server's lifetime. RunOnce and pending rename operations run at that boot boundary. The template is a distribution artifact, made where standard Wine runs, and not part of the repository.
+
+What a win32 prefix holds becomes the 32-bit view of the Win64 one: `system32` moves to `syswow64`, and `HKLM\Software` keys to `Wow6432Node`. Files that programs own, `C:\Program Files` included, stay where they are. The backup is the folder `<prefix>.win32`. It holds the whole prefix where files can be cloned.
 
 The Documents directory lets `CSIDL_PERSONAL` resolve without a create request.
 The transient boot machine uses Tier-1 translation. Its policy is independent of the application's resident optimization and computation policy.
@@ -666,17 +712,19 @@ Installed font files come in this priority order:
 ### WINE-SES-8 Host font choices
 
 **Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering, follow child processes, and leave later sessions unaffected. DirectWrite MUST replace a chosen family it lacks with the target GDI uses.
+Host font files exposed to DirectWrite outside the guest drives MUST have stable, read-only DOS names across the family.
 A choice MUST apply once, so its target is never replaced again. A choice MUST NOT apply when an installed file holding its target also holds the requested family.
 **Verification**: Test
 
 ### WINE-SES-9 Mounted file ownership
 
 **Rule**: Wine sessions MUST apply disc image mounts and installation-directory mappings before process startup. Files, directories, sections, children, and volume queries MUST retain the same mounted backing. Reused prefixes MUST NOT retain removed host mappings.
+Both loaders MUST see the same read-only Wine Mono runtime at `C:\windows\mono\mono-2.0`. It is the one the host chose, else the one installed there, else the newest under `share/wine/mono` in the distribution. The session MUST NOT copy the runtime into the prefix or require it for native programs.
 **Verification**: Test
 
 ### WINE-SES-11 Registry restoration
 
-**Rule**: Registry restoration MUST persist `.reg` imports and `.bat` scripts on the shared prefix with the game's drive layout and code page. Imports and scripts MUST map `WOW6432Node` keys to 32-bit `SOFTWARE`. A script MUST run as a guest program (WINE-SES-12), as the list below requires.
+**Rule**: Registry restoration MUST persist `.reg` imports and `.bat` scripts on the shared prefix with the game's drive layout and code page. For a 32-bit game, plain machine keys and `WOW6432Node` ones MUST both reach what 32-bit programs read. A script MUST run as a guest program (WINE-SES-12), as the list below requires.
 **Verification**: Test
 
 - `cmd.exe` runs it from its own path, reading a copy without its elevation and pauses.
@@ -686,10 +734,12 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 ### WINE-SES-12 Guest programs
 
 **Rule**: A session MUST be able to start a guest program in place of its game, as the list below requires. What the program installs on drive C:, and the registry and shell links it writes, MUST hold in the next session. Children it stages and waits for MUST run to their end.
+IL-only PE32+ executables without a native entry point MUST start through Wine's loader and mscoree, including when launched as children. An absent native entry point on an unmanaged executable MUST still fail startup.
 **Verification**: Test
 
 - It runs on the game's prefix, discs and program folder, or with no program folder, as a disc's setup does.
 - It starts in its image's directory unless another is given.
+- With both halves of Wine its image can be a 64-bit one on any drive, a disc included.
 - A host image in the program folder or on drive C: keeps that path; any other takes the next free drive letter.
 - Asked for output, it receives standard output and error, with empty input.
 
@@ -706,7 +756,7 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 
 ### WINE-SES-14 Installed programs
 
-**Rule**: A host MUST list the programs whose uninstall entries on the prefix name a folder on drive C:, with that folder on the host. The folder MUST come from `InstallLocation`, else `DisplayIcon`, else `UninstallString`. Drive C: itself, its Windows folder and `C:\Program Files` MUST NOT be listed as a program's folder.
+**Rule**: A host MUST list the programs whose uninstall entries on the prefix name a folder on drive C:, with that folder on the host. The folder MUST come from `InstallLocation`, else `DisplayIcon`, else `UninstallString`. Drive C: itself, its Windows folder and its `Program Files` folders MUST NOT be listed as a program's folder.
 **Verification**: Test
 
 > Note: A setup told to install outside the chosen folder leaves its game elsewhere on drive C:, and its uninstall entry says where.
@@ -715,6 +765,8 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 
 **Rule**: With a chosen install folder, a new folder at the root of drive C: MUST lie in that folder. It MUST keep its `C:\` path in later sessions, for opens and for the names handles report. Wine's folders and names the prefix already holds at that root MUST stay in the prefix.
 **Verification**: Test
+
+The chosen folder itself is `C:\Program Files`. 32-bit setups install to `C:\Program Files (x86)`, which is the folder of that name inside the chosen one.
 
 > Note: Some setups install to a fixed folder at the root of the Windows drive instead of Program Files.
 
@@ -774,6 +826,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 After the queue ran dry, the position MUST count from when the next header was written, as Windows counts frames its engine took. A header MUST complete once the position passes its end, and a pause MUST hold the position it reported.
 An in-place rewrite of a queued header MUST sound from 30 ms past where the mixer reads, as winmm reads headers while playing.
 MCI waveaudio MUST report the position its wave output has played, and a stopped play MUST resume there.
+AMD64 processes MUST use the same queues with the 64-bit `WAVEHDR`. There a guest worker, started with the first device, completes and refreshes headers.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/waveform.c`.
 
@@ -793,6 +846,7 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 
 **Rule**: The WinMM images MUST retain Wine 11 export names and ordinals. The time, mme and misc API-set contracts MUST resolve to `winmmbase.dll` for application-local WinMM imports. A contract's last version number MUST NOT affect that resolution.
 Native forwarding MUST bind imports through the entering image, and callbacks MUST retain that image across guest-thread dispatch. `winmmbase.dll!OpenDriver` MUST delegate to the original Wine module.
+The AMD64 `winmm.dll` MUST answer wave output, `timeGetTime`, `OpenDriver` and mixer calls about native wave handles. Its other exports MUST be forwarders to the original module.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/winmm.spec`.
 
@@ -826,12 +880,14 @@ The Wine build patches `dmime.dll`. A wave segment whose RIFF size ends inside i
 ### WINE-XAUDIO-1 Native XAudio2 graph
 
 **Rule**: XAudio2 2.7, 2.8 and 2.9 voices MUST mix through the session's `AudioControl` on device time. Source sends through submix voices MUST apply voice volumes, channel volumes and output matrices. Send filters MUST process samples before accumulation into destination voices.
+This applies to i386 and AMD64 processes, which share the graph.
 **Verification**: Test
 **Basis**: Wine 11.0 `xaudio2_7` and FAudio.
 
 ### WINE-XAUDIO-2 Versioned activation
 
 **Rule**: XAudio2 2.7 MUST activate through its normal and debug COM classes. XAudio2 2.8 and 2.9 MUST activate through `XAudio2Create`. Earlier XAudio2 modules MUST remain Wine's.
+The debug class MUST be registered in the view of the process, which for AMD64 is the one without `Wow6432Node`. Exports of the AMD64 modules that the host does not serve MUST forward to Wine's module.
 **Verification**: Test
 
 ### WINE-XAUDIO-3 Callback delivery
@@ -855,7 +911,8 @@ Wine's engine MUST run its host stream only while it runs, so an engine left in 
 
 **Rule**: Native sources MUST honor play ranges, loops, frequency ratios, start, stop, flush, discontinuity and loop exit. Operation sets MUST apply together when committed.
 Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances. The mixer MUST ask for a refresh when half the refreshed lead is left, instead of the session refreshing on a fixed period.
-A real-time source state query MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
+In an AMD64 process, the callback worker reads the refills.
+A real-time source state query of an i386 process MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
 **Verification**: Test
 
 ### WINE-XAUDIO-7 Native reverb

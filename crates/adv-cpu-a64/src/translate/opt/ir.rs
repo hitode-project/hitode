@@ -2,8 +2,9 @@
 //! block 0 is the loop head the job enters. A value is defined once, by a
 //! block parameter or an instruction, and is used only where its definition
 //! dominates. Frame bytes are values; memory outside the frame is reached
-//! only through `Load` and `Store`. Guest addresses are 32-bit values that
-//! emission offsets by the private alias base.
+//! only through `Load` and `Store`. Guest addresses are 32-bit values in an
+//! i386 form and 64-bit values in an AMD64 form. Emission offsets them by the
+//! base of the guest view.
 
 use crate::translate::front::tags::ConditionCode;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +15,87 @@ use super::recovery::IrRecord;
 pub(crate) struct Value(pub u32);
 
 pub(crate) use crate::policy::resident::{MAX_DOMAIN_GUARDS, MAX_PLAIN_FACTS};
+
+/// The guest architecture whose state a form reads and recovers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Arch {
+    #[default]
+    I386,
+    // The AMD64 front end builds these forms.
+    Amd64,
+}
+
+impl Arch {
+    /// The type of a general register, a segment base and a linear address.
+    pub(crate) fn word(self) -> Type {
+        match self {
+            Arch::I386 => Type::I32,
+            Arch::Amd64 => Type::I64,
+        }
+    }
+}
+
+/// The width of address arithmetic before a segment base is added. An AMD64
+/// instruction with an address-size prefix wraps at 32 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddrWidth {
+    Bits32,
+    Bits64,
+}
+
+impl AddrWidth {
+    fn ty(self) -> Type {
+        match self {
+            AddrWidth::Bits32 => Type::I32,
+            AddrWidth::Bits64 => Type::I64,
+        }
+    }
+
+    pub(crate) fn wrap(self, n: u64) -> u64 {
+        match self {
+            AddrWidth::Bits32 => u64::from(n as u32),
+            AddrWidth::Bits64 => n,
+        }
+    }
+
+    /// The value and the constant whose sum in this width is `v`. An
+    /// operation of the other width ends the search: it wraps elsewhere.
+    pub(crate) fn affine(self, func: &Func, defs: &[Option<Op>], mut v: Value) -> (Value, u64) {
+        let constant = |v: Value| match defs[v.0 as usize] {
+            Some(Op::Constant(_, bits)) => Some(bits as u64),
+            _ => None,
+        };
+        let mut offset = 0u64;
+        while func.ty(v) == self.ty() {
+            let (base, n) = match defs[v.0 as usize] {
+                Some(Op::Int(IntOp::Add, a, b)) => match (constant(a), constant(b)) {
+                    (_, Some(n)) => (a, n),
+                    (Some(n), None) => (b, n),
+                    _ => break,
+                },
+                Some(Op::Int(IntOp::Sub, a, b)) => match constant(b) {
+                    Some(n) => (a, n.wrapping_neg()),
+                    None => break,
+                },
+                _ => break,
+            };
+            offset = self.wrap(offset.wrapping_add(n));
+            v = base;
+        }
+        (v, offset)
+    }
+
+    /// Whether the byte ranges are disjoint in this width's modular
+    /// arithmetic.
+    pub(crate) fn disjoint(self, a: u64, aw: u64, b: u64, bw: u64) -> bool {
+        self.wrap(b.wrapping_sub(a)) >= aw && self.wrap(a.wrapping_sub(b)) >= bw
+    }
+}
+
+/// Narrows a guest PC where only i386 forms arrive.
+pub(crate) fn pc32(pc: u64) -> u32 {
+    u32::try_from(pc).expect("an i386 form has 32-bit guest addresses")
+}
 
 /// The value and the constant whose sum modulo 2^32 is `v`.
 pub(super) fn affine(op: impl Fn(Value) -> Option<Op>, mut v: Value) -> (Value, u32) {
@@ -84,6 +166,8 @@ pub(crate) enum IntUnary {
     Neg,
     ZeroExtend8,
     ZeroExtend16,
+    /// Sign extensions to 32 bits, as `ByteSwap`, `ReverseBits` and
+    /// `LeadingZeros` below: an AMD64 form takes them of an I32 only.
     SignExtend8,
     SignExtend16,
     /// The low half of an I64.
@@ -417,13 +501,13 @@ pub(crate) enum Op {
         channels: u8,
         channel: u8,
         double: bool,
-        pc: u32,
+        pc: u64,
     },
     /// Proved-safe broadcast-from-memory load (`LD1R`) into `.4s` or `.2d`.
     VecLoadBcast {
         addr: Value,
         double: bool,
-        pc: u32,
+        pc: u64,
     },
     /// Proved-safe lane-wise `.2d` or `.4s` fused multiply-add/sub: `c + a * b` or `c - a * b`.
     VecFma {
@@ -446,7 +530,7 @@ pub(crate) enum Op {
         addr: Value,
         /// Tests page classes first, as Tier-1 checked accesses do.
         checked: bool,
-        pc: u32,
+        pc: u64,
         scope: Option<u8>,
         /// A shared clock observation stays at its original instruction.
         clock: bool,
@@ -460,7 +544,7 @@ pub(crate) enum Op {
         after: RecordId,
         /// Tests page classes first, as Tier-1 checked accesses do.
         checked: bool,
-        pc: u32,
+        pc: u64,
         scope: Option<u8>,
     },
     /// An entry fact of a resident form: the pages `addr..addr + bytes`
@@ -500,21 +584,20 @@ pub(crate) enum Op {
     Private {
         addr: Value,
         width: u8,
-        pc: u32,
+        pc: u64,
     },
-    /// Fails unless `value` is `bits`, as the target of the indirect call or
-    /// jump at `pc` was when the form was built.
+    /// Fails unless the control target at `pc` matches the predicted guest address.
     Expect {
         value: Value,
-        bits: u32,
-        pc: u32,
+        bits: u64,
+        pc: u64,
     },
     /// Recovers to the region start unless the guest address is a
     /// multiple of 16; an aligned SSE access off it faults on the ordinary
     /// path. `pc` is the access's instruction.
     Aligned {
         addr: Value,
-        pc: u32,
+        pc: u64,
     },
     /// The host address of a guest address: the base frame accesses add
     /// their offsets to.
@@ -550,7 +633,7 @@ pub(crate) enum Op {
         b: Option<Value>,
         packed: bool,
         single: bool,
-        pc: u32,
+        pc: u64,
     },
     /// Accumulate actual writes for the owner's scoped GPR join.
     ScopeWritten(u32),
@@ -855,6 +938,16 @@ impl Op {
             )
     }
 
+    /// Whether a form with masked floating-point exceptions can still
+    /// return to its region start under this partial memory lease.
+    pub(super) fn can_fail_under(&self, leased: &[(Value, u8, bool)]) -> bool {
+        match *self {
+            Op::Load { addr, width, .. } => !leased.contains(&(addr, width, false)),
+            Op::Store { addr, width, .. } => !leased.contains(&(addr, width, true)),
+            _ => self.can_fail() && !self.floating(),
+        }
+    }
+
     pub(crate) fn region_guard(&self) -> Option<RecordId> {
         match *self {
             Op::PageCross { record, .. } | Op::FrameDisjoint { record, .. } => Some(record),
@@ -933,14 +1026,14 @@ pub(crate) struct BlockData {
     pub end: End,
     pub head: Option<Head>,
     /// Guest instructions translated by this block, in execution order.
-    pub pcs: Vec<u32>,
+    pub pcs: Vec<u64>,
 }
 
 /// Where a parameter of block 0 comes from when the job enters. Admission
 /// stores each one in the entry parameter area the form loads from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
-    /// A general register, I32.
+    /// A general register, I32 or I64.
     Reg(u8),
     /// EFLAGS, as a `Flags` value.
     Eflags,
@@ -958,6 +1051,8 @@ pub(crate) enum Source {
     /// The x87 status word's C1, I32 0 or 1.
     X87C1,
     FsBase,
+    /// The AMD64 GS base. The i386 front end has no such source.
+    GsBase,
     /// Dynamic guest MXCSR (used to pass runtime sticky bits without specialization), I32.
     Mxcsr,
     /// Frame bytes at entry ESP plus `offset`: I32 for 4 bytes, I64 for 8.
@@ -969,14 +1064,18 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    /// The type in an i386 form.
     pub(crate) fn ty(self) -> Type {
+        self.ty_for(Arch::I386)
+    }
+
+    pub(crate) fn ty_for(self, arch: Arch) -> Type {
         match self {
-            Source::Reg(_)
-            | Source::X87Ip
+            Source::Reg(_) | Source::FsBase | Source::GsBase => arch.word(),
+            Source::X87Ip
             | Source::X87Opcode
             | Source::X87Status
             | Source::X87C1
-            | Source::FsBase
             | Source::Mxcsr => Type::I32,
             Source::Frame { width, .. } if width <= 4 => Type::I32,
             Source::Frame { .. } => Type::I64,
@@ -1015,6 +1114,8 @@ pub(crate) struct SliceCheck {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Func {
+    /// The guest whose registers, PCs and addresses the form names.
+    pub arch: Arch,
     pub blocks: Vec<BlockData>,
     pub types: Vec<Type>,
     pub records: Vec<IrRecord>,
@@ -1026,16 +1127,17 @@ pub(crate) struct Func {
     pub head_exit: Option<Block>,
     /// Registers (bits 0–7), XMM registers (bits 8–15) and MMX registers
     /// (bits 16–23) the form never writes: records leave them at their entry
-    /// values.
+    /// values. An AMD64 form has registers at bits 0–15 and XMM registers at
+    /// bits 16–31.
     pub kept: u32,
     /// Charged heads in resident forms leave through complete records.
     pub resident: bool,
     /// Block parameters introduced solely to carry lazy EFLAGS recipes.
     pub flag_params: BTreeSet<Value>,
     /// Guest calls and returns translated into the SSA form.
-    pub calls: Vec<u32>,
-    /// Guest EIPs of resident checks whose operations produce a value.
-    pub cold_pcs: BTreeMap<Value, u32>,
+    pub calls: Vec<u64>,
+    /// Guest PCs of resident checks whose operations produce a value.
+    pub cold_pcs: BTreeMap<Value, u64>,
     /// Distinct `Block(0)` numerical domain guard IDs (separate from `plain_sites`).
     pub domain_guards: Vec<u32>,
     /// Marginal host instruction words saved per loop iteration, parallel to `domain_guards`.
@@ -1050,6 +1152,35 @@ pub(crate) struct Func {
 }
 
 impl Func {
+    /// The recovery record active at the start of each block, including
+    /// blocks that continue the region of a predecessor.
+    pub(super) fn regions(&self) -> Vec<RecordId> {
+        let mut regions = vec![None; self.blocks.len()];
+        regions[0] = Some(self.blocks[0].head.unwrap().record);
+        let mut work = vec![0];
+        while let Some(b) = work.pop() {
+            let data = &self.blocks[b];
+            let mut region = data.head.map_or(regions[b].unwrap(), |h| h.record);
+            regions[b] = Some(region);
+            for (_, op) in &data.insts {
+                if let Op::Store { after, .. } = op {
+                    region = *after;
+                }
+            }
+            for target in data.end.targets() {
+                let t = target.block.0 as usize;
+                if regions[t].is_none() {
+                    regions[t] = Some(self.blocks[t].head.map_or(region, |h| h.record));
+                    work.push(t);
+                }
+            }
+        }
+        regions
+            .into_iter()
+            .map(|r| r.unwrap_or(RecordId(0)))
+            .collect()
+    }
+
     pub(crate) fn block(&mut self, head: Option<Head>) -> Block {
         self.blocks.push(BlockData {
             params: Vec::new(),
@@ -1170,5 +1301,71 @@ impl Func {
                 return None;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_words_follow_the_architecture() {
+        for (arch, word) in [(Arch::I386, Type::I32), (Arch::Amd64, Type::I64)] {
+            for source in [Source::Reg(0), Source::FsBase] {
+                assert_eq!(source.ty_for(arch), word);
+            }
+            assert_eq!(Source::Mxcsr.ty_for(arch), Type::I32);
+            assert_eq!(Source::Xmm(0).ty_for(arch), Type::V128);
+        }
+        assert_eq!(Source::GsBase.ty_for(Arch::Amd64), Type::I64);
+        assert_eq!(Func::default().arch, Arch::I386);
+    }
+
+    #[test]
+    fn address_arithmetic_wraps_at_its_own_width() {
+        let mut f = Func::default();
+        let block = f.block(None);
+        let mut chain = |ty, steps: [(IntOp, u64); 2]| {
+            let base = f.param(block, ty);
+            let mut v = base;
+            for (op, n) in steps {
+                let n = f.push(block, Op::Constant(ty, n.into())).unwrap();
+                v = f.push(block, Op::Int(op, v, n)).unwrap();
+            }
+            (base, v)
+        };
+        let steps = [(IntOp::Add, 0xffff_fff0), (IntOp::Sub, 0xffff_ffe0)];
+        let (wide, wide_end) = chain(Type::I64, steps);
+        let (narrow, narrow_end) = chain(Type::I32, steps);
+        let up = [(IntOp::Add, 0xffff_fff0), (IntOp::Add, 0x20)];
+        let (_, wide_up) = chain(Type::I64, up);
+        let (_, narrow_up) = chain(Type::I32, up);
+        let mut defs = vec![None; f.types.len()];
+        for &(v, op) in &f.blocks[0].insts {
+            defs[v.unwrap().0 as usize] = Some(op);
+        }
+        let (long, short) = (AddrWidth::Bits64, AddrWidth::Bits32);
+        assert_eq!(long.affine(&f, &defs, wide_end), (wide, 0x10));
+        assert_eq!(short.affine(&f, &defs, narrow_end), (narrow, 0x10));
+        assert_eq!(long.affine(&f, &defs, wide_up).1, 0x1_0000_0010);
+        assert_eq!(short.affine(&f, &defs, narrow_up).1, 0x10);
+        // An operation of the other width is opaque.
+        assert_eq!(long.affine(&f, &defs, narrow_end), (narrow_end, 0));
+    }
+
+    #[test]
+    fn ranges_overlap_modulo_the_address_width() {
+        let (long, short) = (AddrWidth::Bits64, AddrWidth::Bits32);
+        assert!(long.disjoint(0xffff_fffc, 8, 0, 4));
+        assert!(!short.disjoint(0xffff_fffc, 8, 0, 4));
+        assert!(!long.disjoint(u64::MAX - 3, 8, 0, 4));
+        assert!(long.disjoint(0, 8, 8, 8) && short.disjoint(0, 8, 8, 8));
+        assert!(!long.disjoint(0, 8, 7, 1) && !short.disjoint(0, 8, 7, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "32-bit guest addresses")]
+    fn an_i386_sink_refuses_a_wide_pc() {
+        pc32(1 << 32);
     }
 }

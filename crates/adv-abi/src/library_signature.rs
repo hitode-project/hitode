@@ -7,6 +7,9 @@
 //! `root NAME PROLOGUE_LEN [ENTRY_HEX]` starts the scan at the public entry idiom
 //! ENTRY_HEX, by default PUSH EBP; MOV EBP,ESP.
 //! Layout fields use `field NAME VALUE` or `field NAME ROLE OFFSET OPERAND`.
+pub mod ogg64;
+pub mod theora64;
+
 use crate::code_signature::{ExecutableRange, Field};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

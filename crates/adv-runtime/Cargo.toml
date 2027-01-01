@@ -24,6 +24,12 @@ adv-device = { path = "../adv-device" }
 adv-dx = { path = "../adv-dx" }
 adv-pe = { path = "../adv-pe" }
 adv-saves.workspace = true
+aes = "0.9"
+ghash = "0.6"
+hmac = "0.12"
+rsa = { version = "0.9", default-features = false, features = ["getrandom", "hazmat", "u64_digit"] }
+sha1 = "0.10"
+sha2 = "0.10"
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -34,8 +40,10 @@ adv-unix = { path = "../adv-unix" }
 [target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
 adv-wineserver = { path = "../adv-wineserver" }
 log.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
+naga = { version = "=30.0.1", features = ["wgsl-in", "spv-out"] }
 adv-device = { path = "../adv-device", features = ["test-support"] }
 encoding_rs.workspace = true
 unicorn-engine.workspace = true
@@ -43,9 +51,6 @@ adv-unicorn = { path = "../adv-unicorn" }
 adv-samples = { path = "../adv-samples" }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm"] }
 png = "0.17"
-
-[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dev-dependencies]
-libc = "0.2"
 
 [lints]
 workspace = true

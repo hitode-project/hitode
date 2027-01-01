@@ -1,5 +1,7 @@
 //! Shader admission against a device's feature level and executing stages.
 use super::Error;
+#[cfg(feature = "gpu")]
+use crate::shader::placement;
 use crate::{
     d3d11::caps::{FeatureLevel, Report, Requirement},
     shader::{
@@ -20,6 +22,11 @@ pub struct Shader {
     pub stage: Stage,
     pub linkage: Option<Arc<dxbc::linkage::Linkage>>,
     pub stream_output: Option<StreamOutput>,
+    /// What the CPU can tell about its draws, once something asks.
+    #[cfg(feature = "gpu")]
+    placement: [std::sync::OnceLock<Option<Arc<placement::Program>>>; 2],
+    #[cfg(feature = "gpu")]
+    samples: std::sync::OnceLock<Arc<[placement::Sample]>>,
 }
 
 #[derive(Clone)]
@@ -124,6 +131,10 @@ impl Shader {
             stage,
             linkage,
             stream_output: None,
+            #[cfg(feature = "gpu")]
+            placement: Default::default(),
+            #[cfg(feature = "gpu")]
+            samples: Default::default(),
         })
     }
 
@@ -235,12 +246,30 @@ impl Shader {
             reflection: Arc::new(reflection),
             #[cfg(feature = "gpu")]
             specialization: Some(bindings.into()),
+            #[cfg(feature = "gpu")]
+            placement: Default::default(),
+            #[cfg(feature = "gpu")]
+            samples: Default::default(),
             ..self.clone()
         })
     }
 
     pub fn module(&self) -> &Module {
         &self.module
+    }
+
+    /// Computes its positions, or every output. `None` if only the GPU can.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn placement(&self, whole: bool) -> Option<&Arc<placement::Program>> {
+        self.placement[usize::from(whole)]
+            .get_or_init(|| placement::Program::new(&self.module, whole).map(Arc::new))
+            .as_ref()
+    }
+
+    /// Where a pixel shader samples the textures it reads at inputs alone.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn samples(&self) -> &Arc<[placement::Sample]> {
+        (self.samples).get_or_init(|| placement::samples(&self.module, &self.reflection).into())
     }
 
     #[cfg(feature = "gpu")]

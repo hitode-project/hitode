@@ -37,6 +37,7 @@ fn fixture(cc: Cc) -> Fixture {
         xmm: [None; 8],
         mmx: [None; 8],
         mmx_meta: None,
+        upper: None,
         frame: Vec::new(),
     });
     func.blocks[split.0 as usize].head = Some(Head { record });
@@ -297,6 +298,7 @@ fn wave2c_ir_exact_int_reassoc_and_bounded_exhaustive_proof() {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         });
         f.blocks[0].head = Some(Head { record: rec });
@@ -413,6 +415,7 @@ fn wave2c_ir_exact_int_reassoc_and_bounded_exhaustive_proof() {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         });
         f.blocks[0].head = Some(Head { record: rec });
@@ -613,6 +616,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         };
         let rec = f.record(base_rec.clone());
@@ -656,7 +660,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
                         width: 4,
                         addr: a0,
                         checked: false,
-                        pc: 0x10004 + k * 8,
+                        pc: u64::from(0x10004 + k * 8),
                         scope: None,
                         clock: false,
                     },
@@ -688,7 +692,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
                         width: 4,
                         addr: a1,
                         checked: false,
-                        pc: 0x10008 + k * 8,
+                        pc: u64::from(0x10008 + k * 8),
                         scope: None,
                         clock: false,
                     },
@@ -758,7 +762,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
                     addr: dst,
                     value: st,
                     checked: false,
-                    pc: 0x10040 + k as u32 * 4,
+                    pc: 0x10040 + k as u64 * 4,
                     scope: None,
                     after,
                 },
@@ -868,6 +872,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
         xmm: [None; 8],
         mmx: [None; 8],
         mmx_meta: None,
+        upper: None,
         frame: Vec::new(),
     };
     let hrec = f_pc.record(rec0.clone());
@@ -956,6 +961,7 @@ fn exact_int_reassoc_rejects_boundary_rounding_overflow_and_accepts_exact_fit() 
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         });
         f.blocks[0].head = Some(Head { record: rec });

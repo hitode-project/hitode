@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import ExeSelect from "../components/ExeSelect.svelte";
   import Icon from "../components/Icon.svelte";
   import PhoneImportEncoding from "../components/PhoneImportEncoding.svelte";
   import PhoneImportFooter from "../components/PhoneImportFooter.svelte";
@@ -80,16 +81,9 @@
       </div>
       {#if flow.exes.length}
         <section class="list" aria-label={t("游戏信息")}>
-          <div class="rw">
-            <span class="k" id="p-i-exe">{t("主程序")}</span>
-            <span class="selw">
-              <select class="mono-sel" aria-labelledby="p-i-exe" value={flow.exe} onchange={(e) => flow.pickExe(e.currentTarget.value)}>
-                {#each flow.exes as item (item.value)}
-                  <option value={item.value} selected={item.value === flow.exe}>{item.label}</option>
-                {/each}
-              </select>
-              <Icon name="chevron-down" size={12} stroke={1.6} />
-            </span>
+          <div class="rw exe">
+            <span class="k">{t("主程序")}</span>
+            <ExeSelect size="form" label={t("主程序")} options={flow.exes} value={flow.exe} onpick={(v) => flow.pickExe(v)} />
           </div>
         </section>
         <PhoneImportEncoding choices={flow.encs} value={flow.enc} compact onpick={(v) => flow.pickEnc(v)} />
@@ -173,6 +167,8 @@
     box-sizing: border-box;
     border-bottom: 1px solid var(--line);
   }
+  /* An installed path that does not fit takes its own line. */
+  .rw.exe { flex-wrap: wrap; gap: 6px 12px; }
   .rw .k {
     flex: 0 0 auto;
     font-size: 15px;

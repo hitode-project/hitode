@@ -37,7 +37,7 @@ import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
 import { isCancelled, network, networkError, SAVES_CONFLICT, type SaveSides } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
-import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist";
+import { missingRuntimeComponent } from "./redist";
 import { checkLaunchSaves } from "./saves.svelte";
 import {
   cloudSync,
@@ -145,6 +145,8 @@ class Runs {
   stopping = $state<Record<string, boolean>>({});
   /** start_game calls that have not answered yet, by game id. */
   #starting: Record<string, Promise<void>> = {};
+  /** What the latest start of a game ran instead of its main program. */
+  #programs: Record<string, string | undefined> = {};
   /** The last script started from the run page. */
   script = $state<ScriptRun | null>(null);
 
@@ -186,6 +188,7 @@ class Runs {
 
   /** Starts `gameId` through the host. */
   start(gameId: string, exe?: string): Promise<void> {
+    this.#programs[gameId] = exe;
     const request = device.nativeLaunch
       ? startNativeGame(gameId, library.get(gameId)?.exe ?? "", exe)
       : startGame(gameId, exe);
@@ -260,8 +263,15 @@ class Runs {
     const script = this.script?.gameId === id && !this.script.result ? this.script : null;
     if (script) {
       script.result = "error" in event
-        ? { error: stopped ? t("已停止") : event.error }
+        ? { error: stopped ? t("已停止") : launchError(event.error) }
         : { exitCode: event.exitCode, entries: event.registry?.entries ?? 0 };
+      const recovery = "error" in event && !stopped ? missingRuntimeComponent(event.error) : null;
+      if ("error" in event && recovery && "gameId" in nav.route && nav.route.gameId === id) {
+        const problem = { ...startProblem(launchError(event.error), recovery, script.file), summary: event.summary };
+        if (showing) nav.replace(problemRoute(id, problem));
+        else if (nav.route.name === "game-run") nav.go(problemRoute(id, problem));
+        return;
+      }
       // A script that never showed anything ends on the run page.
       if (!script.shown) return;
     }
@@ -277,10 +287,11 @@ class Runs {
           situation: issue.situation,
           summary,
           reason: exitReason(event, issue.situation),
+          ...(this.#programs[id] ? { exe: this.#programs[id] } : {}),
           ...(archive ? { archive } : {}),
         };
-        const component = "error" in event ? missingRuntimeComponent(event.error) : null;
-        if (component) problem.recovery = component;
+        const recovery = "error" in event ? missingRuntimeComponent(event.error) : null;
+        if (recovery) problem.recovery = recovery;
         else if (!archive && issue.situation === "no_start") problem.recovery = "registry";
         nav.replace(problemRoute(id, problem));
         return;
@@ -313,13 +324,12 @@ function exitReason(event: GameFinished, situation: LaunchProblem["situation"]):
 
 /** Words a host launch error that names its cause for the player. */
 function launchError(message: string): string {
+  const component = missingRuntimeComponent(message);
+  if (component?.id === "wine-mono") return t("这个程序需要 .NET 运行时（Wine Mono）");
+  if (component?.id === "wine-x64") return t("这个程序需要 64 位运行环境");
+  if (component) return t("需要 {0} 运行库（缺少 {1}）", component.name, component.dll ?? "");
   const missing = /^missing_dll:(.+)$/.exec(message);
-  if (missing?.[1]) {
-    const component = componentForDll(missing[1]);
-    if (component) return t("需要 {0} 运行库（缺少 {1}）", component.name, component.dll);
-    if (isDotnetRuntimeDll(missing[1])) return t(MISSING_DOTNET);
-    return t(MISSING_DLL, missing[1]);
-  }
+  if (missing?.[1]) return t(MISSING_DLL, missing[1]);
   if (message.includes("no 4 GiB-aligned guest window")) {
     return explainJit(jit.status?.increasedMemoryLimit ? "noGuestWindowExtended" : "noGuestWindow");
   }
@@ -327,7 +337,6 @@ function launchError(message: string): string {
 }
 
 const MISSING_DLL = "缺少 {0}：这是 Hitode 不提供的 Windows 组件。如果这个程序是启动器或正版验证程序，请改为启动游戏本体。";
-const MISSING_DOTNET = "需要 .NET 运行时（Wine Mono）：Hitode 不内置 .NET 组件。如果这个程序是启动器，请改为直接启动游戏本体。";
 
 /**
  * Returns true for cloud sync errors caused by broken credentials, wrong
@@ -593,7 +602,7 @@ export class LaunchFlow {
   }
 
   #blocked(reason: string, recovery: LaunchRecovery): void {
-    nav.replace(problemRoute(this.#gameId(), startProblem(reason, recovery)));
+    nav.replace(problemRoute(this.#gameId(), startProblem(reason, recovery, this.#exe())));
   }
 
   #unsupported(): void {

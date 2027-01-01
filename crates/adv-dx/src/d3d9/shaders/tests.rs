@@ -23,14 +23,16 @@ fn env(m: &mut Machine<adv_cpu::JitCpu>) -> Env<'_> {
     }
 }
 fn words(env: &mut Env<'_>, tokens: &[u32]) -> GuestPtr<u32> {
-    let at = alloc(env, tokens.len() as u32 * 4).unwrap();
+    let at = env
+        .with_service_env(|e| alloc(e, tokens.len() as u32 * 4))
+        .unwrap();
     let data: Vec<_> = tokens.iter().flat_map(|v| v.to_le_bytes()).collect();
     env.cpu.write(at, &data).unwrap();
     GuestPtr::new(at)
 }
 fn shader_object(env: &mut Env<'_>, device: u32, tokens: &[u32], stage: Stage) -> u32 {
     let input = words(env, tokens);
-    let output = GuestPtr::new(alloc(env, 4).unwrap());
+    let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(
         create_shader(env, GuestPtr::new(device), input, output, stage),
         0
@@ -56,22 +58,31 @@ fn bound_shader_can_retain_zero_public_object_and_get_function_is_bounded() {
     let mut env = env(&mut m);
     let (device, id, _, _) = super::super::tests::setup(&mut env);
     let pointer = shader_object(&mut env, device, VS, Stage::Vertex);
-    let shader_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+    let shader_id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, pointer.into())
         .unwrap();
     assert_eq!(env.ext.get::<State>().shader_stats.vertex[4], 1);
     assert_eq!(
         set_vertex(&mut env, GuestPtr::new(device), GuestPtr::new(pointer)),
         0
     );
-    assert_eq!(release(&mut env, pointer), 0);
-    assert!(bound(&env, shader_id).is_some());
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 64).unwrap());
+    assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
+    assert!(env.with_service_env(|e| bound(e, shader_id).is_some()));
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(1)
+    );
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 64)).unwrap());
     assert_eq!(get_vertex(&mut env, GuestPtr::new(device), output), 0);
     assert_eq!(output.read(env.cpu).unwrap(), pointer);
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(2));
-    let size = GuestPtr::new(alloc(&mut env, 4).unwrap());
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(2)
+    );
+    let size = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(
         vertex_function(&mut env, GuestPtr::new(pointer), GuestPtr::new(0), size),
         0
@@ -99,12 +110,12 @@ fn bound_shader_can_retain_zero_public_object_and_get_function_is_bounded() {
         copied,
         VS.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()[..]
     );
-    assert_eq!(release(&mut env, pointer), 0);
+    assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
     assert_eq!(
         set_vertex(&mut env, GuestPtr::new(device), GuestPtr::new(0)),
         0
     );
-    assert!(bound(&env, shader_id).is_none());
+    assert!(env.with_service_env(|e| bound(e, shader_id).is_none()));
 }
 #[test]
 fn token_reader_skips_end_valued_comments_and_immediates_and_rejects_invalid_memory() {
@@ -117,9 +128,12 @@ fn token_reader_skips_end_valued_comments_and_immediates_and_rejects_invalid_mem
         0xc00f0000, 0xa0e40000, 0xffff,
     ];
     let pointer = shader_object(&mut env, device, &tokens, Stage::Vertex);
-    assert_eq!(shader(&env, pointer).unwrap().parsed.bytecode(), tokens);
-    assert_eq!(release(&mut env, pointer), 0);
-    let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+    assert_eq!(
+        env.with_service_env(|e| shader(e, pointer).unwrap().parsed.bytecode().to_vec()),
+        tokens
+    );
+    assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
+    let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     let initial = env.sys.objects.object_count();
     for at in [0, 0xffff_fffc, 0x570ffc] {
         if at == 0x570ffc {
@@ -167,12 +181,15 @@ fn shader_binding_rejects_wrong_stage_foreign_device_and_faulted_outputs() {
         INVALID
     );
     assert_eq!(set_vertex(&mut env, GuestPtr::new(a), GuestPtr::new(vs)), 0);
-    let refs = com(&env).references(&env.sys.objects, id);
+    let refs = env.ext.get::<State>().com.references(&env.sys.objects, id);
     assert_eq!(
         get_vertex(&mut env, GuestPtr::new(a), GuestPtr::new(0x580000)),
         INVALID
     );
-    assert_eq!(com(&env).references(&env.sys.objects, id), refs);
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        refs
+    );
     assert_eq!(
         pixel_function(
             &mut env,
@@ -183,8 +200,8 @@ fn shader_binding_rejects_wrong_stage_foreign_device_and_faulted_outputs() {
         INVALID
     );
     assert_eq!(set_vertex(&mut env, GuestPtr::new(a), GuestPtr::new(0)), 0);
-    assert_eq!(release(&mut env, vs), 0);
-    assert_eq!(release(&mut env, ps), 0);
+    assert_eq!(env.with_service_env(|e| release(e, vs)), 0);
+    assert_eq!(env.with_service_env(|e| release(e, ps)), 0);
 }
 #[test]
 // spec: GFX-SHADER-3
@@ -195,8 +212,8 @@ fn constants_preserve_bits_check_complete_ranges_and_preserve_bool_words() {
     let mut env = env(&mut m);
     let (device, _, _, _) = super::super::tests::setup(&mut env);
     let this = GuestPtr::new(device);
-    let input = GuestPtr::<u8>::new(alloc(&mut env, 64).unwrap());
-    let output = GuestPtr::<u8>::new(alloc(&mut env, 64).unwrap());
+    let input = GuestPtr::<u8>::new(env.with_service_env(|e| alloc(e, 64)).unwrap());
+    let output = GuestPtr::<u8>::new(env.with_service_env(|e| alloc(e, 64)).unwrap());
     let values = [f32::from_bits(0x7fc00123), -0.0, f32::INFINITY, -12.5];
     GuestPtr::<[f32; 4]>::new(input.addr())
         .write(env.cpu, values)
@@ -264,11 +281,14 @@ fn custom_stateblock_records_without_mutating_device_and_capture_keeps_subset() 
     let (device, id, _, _) = super::super::tests::setup(&mut env);
     let this = GuestPtr::new(device);
     let pointer = shader_object(&mut env, device, VS, Stage::Vertex);
-    let shader_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+    let shader_id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, pointer.into())
         .unwrap();
-    let input = GuestPtr::<u8>::new(alloc(&mut env, 32).unwrap());
-    let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+    let input = GuestPtr::<u8>::new(env.with_service_env(|e| alloc(e, 32)).unwrap());
+    let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     GuestPtr::<[f32; 4]>::new(input.addr())
         .write(env.cpu, [1., 2., 3., 4.])
         .unwrap();
@@ -278,44 +298,45 @@ fn custom_stateblock_records_without_mutating_device_and_capture_keeps_subset() 
     assert_eq!(set_vertex_f(&mut env, this, 7, input.cast(), 1), 0);
     assert_eq!(fixed::set_fvf(&mut env, this, 0x42), 0);
     assert_eq!(
-        current_device(&env, device)
+        env.with_service_env(|e| current_device(e, device)
             .unwrap()
             .hot
             .borrow()
             .shaders
-            .vertex,
+            .vertex),
         None
     );
     assert_eq!(
-        current_device(&env, device)
+        env.with_service_env(|e| current_device(e, device)
             .unwrap()
             .hot
             .borrow()
             .shaders
             .vertex_constants
-            .floats[7],
+            .floats[7]),
         [0.; 4]
     );
     assert_eq!(
-        current_device(&env, device).unwrap().hot.borrow().fixed.fvf,
+        env.with_service_env(|e| current_device(e, device).unwrap().hot.borrow().fixed.fvf),
         0
     );
     assert_eq!(stateblocks::end(&mut env, this, output), 0);
     let block = output.read(env.cpu).unwrap();
-    assert_eq!(release(&mut env, pointer), 0);
-    assert!(bound(&env, shader_id).is_some());
+    assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
+    assert!(env.with_service_env(|e| bound(e, shader_id).is_some()));
     GuestPtr::<[f32; 4]>::new(input.addr())
         .write(env.cpu, [9.; 4])
         .unwrap();
     assert_eq!(set_vertex_f(&mut env, this, 8, input.cast(), 1), 0);
     assert_eq!(stateblocks::apply(&mut env, GuestPtr::new(block)), 0);
-    let d = current_device(&env, device).unwrap();
-    let hot = d.hot.borrow();
-    assert_eq!(hot.shaders.vertex, Some(shader_id));
-    assert_eq!(hot.shaders.vertex_constants.floats[7], [1., 2., 3., 4.]);
-    assert_eq!(hot.shaders.vertex_constants.floats[8], [9.; 4]);
-    assert_eq!(hot.fixed.fvf, 0x42);
-    drop(hot);
+    env.with_service_env(|e| {
+        let d = current_device(e, device).unwrap();
+        let hot = d.hot.borrow();
+        assert_eq!(hot.shaders.vertex, Some(shader_id));
+        assert_eq!(hot.shaders.vertex_constants.floats[7], [1., 2., 3., 4.]);
+        assert_eq!(hot.shaders.vertex_constants.floats[8], [9.; 4]);
+        assert_eq!(hot.fixed.fvf, 0x42);
+    });
     assert_eq!(set_vertex_f(&mut env, this, 7, input.cast(), 1), 0);
     assert_eq!(stateblocks::capture(&mut env, GuestPtr::new(block)), 0);
     GuestPtr::<[f32; 4]>::new(input.addr())
@@ -325,29 +346,32 @@ fn custom_stateblock_records_without_mutating_device_and_capture_keeps_subset() 
     assert_eq!(set_vertex_f(&mut env, this, 8, input.cast(), 1), 0);
     assert_eq!(stateblocks::apply(&mut env, GuestPtr::new(block)), 0);
     assert_eq!(
-        current_device(&env, device)
+        env.with_service_env(|e| current_device(e, device)
             .unwrap()
             .hot
             .borrow()
             .shaders
             .vertex_constants
-            .floats[7],
+            .floats[7]),
         [9.; 4]
     );
     assert_eq!(
-        current_device(&env, device)
+        env.with_service_env(|e| current_device(e, device)
             .unwrap()
             .hot
             .borrow()
             .shaders
             .vertex_constants
-            .floats[8],
+            .floats[8]),
         [5.; 4]
     );
-    assert_eq!(release(&mut env, block), 0);
+    assert_eq!(env.with_service_env(|e| release(e, block)), 0);
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(0)), 0);
-    assert!(bound(&env, shader_id).is_none());
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
+    assert!(env.with_service_env(|e| bound(e, shader_id).is_none()));
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(1)
+    );
 }
 #[test]
 // spec: GFX-SHADER-4
@@ -357,29 +381,33 @@ fn reset_clears_shader_bindings_constants_and_recording_but_keeps_public_program
     let (device, id, _, _) = super::super::tests::setup(&mut env);
     let this = GuestPtr::new(device);
     let pointer = shader_object(&mut env, device, VS, Stage::Vertex);
-    let shader_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+    let shader_id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, pointer.into())
         .unwrap();
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(pointer)), 0);
-    let input = GuestPtr::<u8>::new(alloc(&mut env, 16).unwrap());
+    let input = GuestPtr::<u8>::new(env.with_service_env(|e| alloc(e, 16)).unwrap());
     GuestPtr::<[f32; 4]>::new(input.addr())
         .write(env.cpu, [3.; 4])
         .unwrap();
     assert_eq!(set_vertex_f(&mut env, this, 1, input.cast(), 1), 0);
     assert_eq!(stateblocks::begin(&mut env, this), 0);
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(pointer)), 0);
-    reset_bindings(&mut env, id);
-    assert!(bound(&env, shader_id).is_some());
-    let d = current_device(&env, device).unwrap();
-    assert!(d.recording.is_none());
-    let hot = d.hot.borrow();
-    assert!(hot.shaders.vertex.is_none());
-    assert_eq!(hot.shaders.vertex_constants.floats[1], [0.; 4]);
-    drop(hot);
+    env.with_service_env(|e| reset_bindings(e, id));
+    assert!(env.with_service_env(|e| bound(e, shader_id).is_some()));
+    env.with_service_env(|e| {
+        let d = current_device(e, device).unwrap();
+        assert!(d.recording.is_none());
+        let hot = d.hot.borrow();
+        assert!(hot.shaders.vertex.is_none());
+        assert_eq!(hot.shaders.vertex_constants.floats[1], [0.; 4]);
+    });
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(pointer)), 0);
-    assert_eq!(release(&mut env, pointer), 0);
+    assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(0)), 0);
-    assert!(bound(&env, shader_id).is_none());
+    assert!(env.with_service_env(|e| bound(e, shader_id).is_none()));
 }
 #[test]
 // spec: GFX-SHADER-4
@@ -388,15 +416,20 @@ fn native_vertex_and_pixel_block_membership_restores_only_each_stage() {
     let mut env = env(&mut m);
     let (device, id, _, _) = super::super::tests::setup(&mut env);
     let this = GuestPtr::new(device);
-    let input = GuestPtr::<[f32; 4]>::new(alloc(&mut env, 16).unwrap());
-    let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+    let input = GuestPtr::<[f32; 4]>::new(env.with_service_env(|e| alloc(e, 16)).unwrap());
+    let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     // Independent native probe: SHADEMODE is captured by both block types;
     // SPECULARENABLE, LIGHTING, CULLMODE and material sources are vertex state.
     for (kind, expected) in [(2, [2, 1, 0, 1, 0, 2]), (3, [2, 0, 1, 3, 1, 1])] {
         let states = [9, 29, 137, 22, 27, 145];
         let before = [2, 0, 1, 3, 0, 1];
         let after = [1, 1, 0, 1, 1, 2];
-        if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
+        if let Some(Payload::Device(d)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, id)
+        {
             let mut hot = d.hot.borrow_mut();
             for (&state, &value) in states.iter().zip(&before) {
                 hot.fixed.render.insert(state, value);
@@ -409,7 +442,12 @@ fn native_vertex_and_pixel_block_membership_restores_only_each_stage() {
         assert_eq!(set_pixel_f(&mut env, this, 7, input.cast(), 1), 0);
         assert_eq!(stateblocks::create(&mut env, this, kind, output), 0);
         let block = output.read(env.cpu).unwrap();
-        if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
+        if let Some(Payload::Device(d)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, id)
+        {
             let mut hot = d.hot.borrow_mut();
             for (&state, &value) in states.iter().zip(&after) {
                 hot.fixed.render.insert(state, value);
@@ -421,19 +459,20 @@ fn native_vertex_and_pixel_block_membership_restores_only_each_stage() {
         input.write(env.cpu, [4.; 4]).unwrap();
         assert_eq!(set_pixel_f(&mut env, this, 7, input.cast(), 1), 0);
         assert_eq!(stateblocks::apply(&mut env, GuestPtr::new(block)), 0);
-        let d = current_device(&env, device).unwrap();
-        let hot = d.hot.borrow();
-        assert_eq!(states.map(|state| hot.fixed.render[&state]), expected);
-        assert_eq!(
-            hot.shaders.vertex_constants.floats[7],
-            if kind == 3 { [1.; 4] } else { [3.; 4] }
-        );
-        assert_eq!(
-            hot.shaders.pixel_constants.floats[7],
-            if kind == 2 { [2.; 4] } else { [4.; 4] }
-        );
-        drop(hot);
-        assert_eq!(release(&mut env, block), 0);
+        env.with_service_env(|e| {
+            let d = current_device(e, device).unwrap();
+            let hot = d.hot.borrow();
+            assert_eq!(states.map(|state| hot.fixed.render[&state]), expected);
+            assert_eq!(
+                hot.shaders.vertex_constants.floats[7],
+                if kind == 3 { [1.; 4] } else { [3.; 4] }
+            );
+            assert_eq!(
+                hot.shaders.pixel_constants.floats[7],
+                if kind == 2 { [2.; 4] } else { [4.; 4] }
+            );
+        });
+        assert_eq!(env.with_service_env(|e| release(e, block)), 0);
     }
 }
 #[test]
@@ -446,7 +485,7 @@ fn typed_recording_keeps_buffers_alive_and_restores_fixed_sampler_and_bump_state
     let mut registry = Registry::default();
     super::super::register(&mut registry);
     assert!(registry.signature_conflicts().is_empty());
-    let output = GuestPtr::new(alloc(&mut env, 16).unwrap());
+    let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 16)).unwrap());
     for sampler in (0..=15).chain(257..=260) {
         assert_eq!(
             typed_call(
@@ -468,9 +507,12 @@ fn typed_recording_keeps_buffers_alive_and_restores_fixed_sampler_and_bump_state
         ),
         0
     );
-    let buffer = output.read(env.cpu).unwrap();
-    let buffer_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, buffer)
+    let buffer: u32 = output.read(env.cpu).unwrap();
+    let buffer_id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, buffer.into())
         .unwrap();
     assert_eq!(stateblocks::begin(&mut env, GuestPtr::new(device)), 0);
     for (name, args) in [
@@ -502,8 +544,8 @@ fn typed_recording_keeps_buffers_alive_and_restores_fixed_sampler_and_bump_state
     ] {
         assert_eq!(typed_call(&mut env, &registry, name, &args), 0);
     }
-    {
-        let d = current_device(&env, device).unwrap();
+    env.with_service_env(|e| {
+        let d = current_device(e, device).unwrap();
         let hot = d.hot.borrow();
         assert_eq!(hot.fixed.render[&137], 1);
         assert_eq!(hot.fixed.sampler[&1], 1);
@@ -512,40 +554,46 @@ fn typed_recording_keeps_buffers_alive_and_restores_fixed_sampler_and_bump_state
         assert_eq!(hot.fixed.sampler_slots[2][&9], 0);
         assert_eq!(hot.fixed.stage_slots[0][&7], 0);
         assert!(hot.buffers.streams[1].buffer.is_none());
-    }
+    });
     assert_eq!(stateblocks::end(&mut env, GuestPtr::new(device), output), 0);
     let block = output.read(env.cpu).unwrap();
-    assert_eq!(release(&mut env, buffer), 0);
+    assert_eq!(env.with_service_env(|e| release(e, buffer)), 0);
     assert_eq!(stateblocks::apply(&mut env, GuestPtr::new(block)), 0);
-    let d = current_device(&env, device).unwrap();
-    let hot = d.hot.borrow();
-    assert_eq!(hot.fixed.render[&137], 0);
-    assert_eq!(hot.fixed.sampler_slots[2][&9], 5);
-    assert_eq!(hot.fixed.sampler[&1], 4);
-    assert_eq!(hot.fixed.sampler[&4], 0x8010_2040);
-    assert_eq!(hot.fixed.sampler[&3], 3);
-    assert_eq!(hot.fixed.sampler_slots[2][&3], 2);
-    assert_eq!(hot.fixed.sampler_slots[2][&4], 0xffab_cdef);
-    assert_eq!(hot.fixed.sampler_slots[16][&4], 0xff12_3456);
-    assert_eq!(
-        hot.fixed.program_sampler(0).unwrap().border_color,
-        0x8040_2010
-    );
-    assert_eq!(hot.fixed.stage_slots[0][&7], 1f32.to_bits());
-    assert_eq!(hot.buffers.streams[1].buffer, Some(buffer_id));
-    assert_eq!(
-        (hot.buffers.streams[1].offset, hot.buffers.streams[1].stride),
-        (4, 12)
-    );
-    drop(hot);
-    assert_eq!(release(&mut env, block), 0);
-    buffers::reset_bindings(&mut env, id);
+    env.with_service_env(|e| {
+        let d = current_device(e, device).unwrap();
+        let hot = d.hot.borrow();
+        assert_eq!(hot.fixed.render[&137], 0);
+        assert_eq!(hot.fixed.sampler_slots[2][&9], 5);
+        assert_eq!(hot.fixed.sampler[&1], 4);
+        assert_eq!(hot.fixed.sampler[&4], 0x8010_2040);
+        assert_eq!(hot.fixed.sampler[&3], 3);
+        assert_eq!(hot.fixed.sampler_slots[2][&3], 2);
+        assert_eq!(hot.fixed.sampler_slots[2][&4], 0xffab_cdef);
+        assert_eq!(hot.fixed.sampler_slots[16][&4], 0xff12_3456);
+        assert_eq!(
+            hot.fixed.program_sampler(0).unwrap().border_color,
+            0x8040_2010
+        );
+        assert_eq!(hot.fixed.stage_slots[0][&7], 1f32.to_bits());
+        assert_eq!(hot.buffers.streams[1].buffer, Some(buffer_id));
+        assert_eq!(
+            (hot.buffers.streams[1].offset, hot.buffers.streams[1].stride),
+            (4, 12)
+        );
+    });
+    assert_eq!(env.with_service_env(|e| release(e, block)), 0);
+    env.with_service_env(|e| buffers::reset_bindings(e, id));
     assert!(
-        com(&env)
+        env.ext
+            .get::<State>()
+            .com
             .get_identity(&env.sys.objects, buffer_id)
             .is_none()
     );
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(1)
+    );
 }
 #[test]
 // spec: GFX-SAMPLER-2
@@ -556,7 +604,7 @@ fn neutral_sampler_defaults_pair_queries_changes_and_state_blocks_for_every_slot
     let (device, _, _, _) = super::super::tests::setup(&mut env);
     let mut registry = Registry::default();
     super::super::register(&mut registry);
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 16).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 16)).unwrap());
     for sampler in (0..=15).chain(257..=260) {
         for (kind, value) in [(8, 0), (10, 1), (11, 0), (12, 0), (13, 0)] {
             assert_eq!(
@@ -648,7 +696,7 @@ fn neutral_sampler_defaults_pair_queries_changes_and_state_blocks_for_every_slot
             );
             assert_eq!(output.read(env.cpu).unwrap(), previous);
         }
-        assert_eq!(release(&mut env, block), 0);
+        assert_eq!(env.with_service_env(|e| release(e, block)), 0);
     }
 }
 
@@ -659,17 +707,23 @@ fn failed_block_retain_rolls_back_partial_ownership_and_unchanged_capture_reuses
     let (device, id, _, _) = super::super::tests::setup(&mut env);
     let this = GuestPtr::new(device);
     let vertex = shader_object(&mut env, device, VS, Stage::Vertex);
-    let vertex_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, vertex)
+    let vertex_id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, vertex.into())
         .unwrap();
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(vertex)), 0);
-    assert_eq!(release(&mut env, vertex), 0);
+    assert_eq!(env.with_service_env(|e| release(e, vertex)), 0);
     let pixel = shader_object(&mut env, device, PS, Stage::Pixel);
-    let pixel_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, pixel)
+    let pixel_id = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, pixel.into())
         .unwrap();
     assert_eq!(set_pixel(&mut env, this, GuestPtr::new(pixel)), 0);
-    let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+    let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     let objects = env.sys.objects.object_count();
     let vertex_refs = env.sys.objects.strong_count(vertex_id);
     let pixel_refs = env.sys.objects.strong_count(pixel_id);
@@ -681,20 +735,26 @@ fn failed_block_retain_rolls_back_partial_ownership_and_unchanged_capture_reuses
     assert_eq!(env.sys.objects.object_count(), objects);
     assert_eq!(env.sys.objects.strong_count(vertex_id), vertex_refs);
     assert_eq!(env.sys.objects.strong_count(pixel_id), pixel_refs);
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(2));
-    assert_eq!(release(&mut env, pixel), 0);
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(2)
+    );
+    assert_eq!(env.with_service_env(|e| release(e, pixel)), 0);
     assert_eq!(stateblocks::create(&mut env, this, 1, output), 0);
     let block = output.read(env.cpu).unwrap();
     // The identity's artificial reference limit is now reached. Capture/Apply
     // of an unchanged binding must transfer existing ownership without a retain.
     assert_eq!(stateblocks::capture(&mut env, GuestPtr::new(block)), 0);
     assert_eq!(stateblocks::apply(&mut env, GuestPtr::new(block)), 0);
-    assert_eq!(release(&mut env, block), 0);
+    assert_eq!(env.with_service_env(|e| release(e, block)), 0);
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(0)), 0);
     assert_eq!(set_pixel(&mut env, this, GuestPtr::new(0)), 0);
-    assert!(bound(&env, vertex_id).is_none());
-    assert!(bound(&env, pixel_id).is_none());
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
+    assert!(env.with_service_env(|e| bound(e, vertex_id).is_none()));
+    assert!(env.with_service_env(|e| bound(e, pixel_id).is_none()));
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(1)
+    );
 }
 
 // spec: GFX-SHADER-3, GFX-CACHE-5
@@ -707,17 +767,19 @@ fn repeated_programs_share_translation_but_keep_distinct_objects() {
         let first = shader_object(&mut env, device, tokens, stage);
         let second = shader_object(&mut env, device, tokens, stage);
         assert_ne!(first, second);
-        let a = shader(&env, first).unwrap();
-        let b = shader(&env, second).unwrap();
-        assert_eq!(a.parsed.bytecode(), tokens);
-        assert_eq!(b.parsed.bytecode(), tokens);
-        assert!(Arc::ptr_eq(
-            a.translation.as_ref().unwrap(),
-            b.translation.as_ref().unwrap()
-        ));
-        assert_eq!(release(&mut env, first), 0);
-        assert!(shader(&env, second).is_some());
-        assert_eq!(release(&mut env, second), 0);
+        env.with_service_env(|e| {
+            let a = shader(e, first).unwrap();
+            let b = shader(e, second).unwrap();
+            assert_eq!(a.parsed.bytecode(), tokens);
+            assert_eq!(b.parsed.bytecode(), tokens);
+            assert!(Arc::ptr_eq(
+                a.translation.as_ref().unwrap(),
+                b.translation.as_ref().unwrap()
+            ));
+        });
+        assert_eq!(env.with_service_env(|e| release(e, first)), 0);
+        assert!(env.with_service_env(|e| shader(e, second).is_some()));
+        assert_eq!(env.with_service_env(|e| release(e, second)), 0);
     }
     assert_eq!(env.ext.get::<State>().shader_translations.entries.len(), 2);
 }
@@ -818,7 +880,7 @@ fn repeated_capture_preserves_signed_zero_nan_and_uncaptured_constants() {
     let (device, _, _, _) = super::super::tests::setup(&mut env);
     let this = GuestPtr::new(device);
     let input = words(&mut env, &[0, 0x7fc0_0123, 0, 0]).cast();
-    let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+    let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(stateblocks::begin(&mut env, this), 0);
     assert_eq!(set_vertex_f(&mut env, this, 7, input, 1), 0);
     assert_eq!(stateblocks::end(&mut env, this, output), 0);
@@ -833,8 +895,8 @@ fn repeated_capture_preserves_signed_zero_nan_and_uncaptured_constants() {
     assert_eq!(set_vertex_f(&mut env, this, 7, input, 1), 0);
     assert_eq!(set_vertex_f(&mut env, this, 8, input, 1), 0);
     assert_eq!(stateblocks::apply(&mut env, block), 0);
-    {
-        let d = current_device(&env, device).unwrap();
+    env.with_service_env(|e| {
+        let d = current_device(e, device).unwrap();
         let hot = d.hot.borrow();
         let c = &hot.shaders.vertex_constants;
         assert_eq!(
@@ -842,7 +904,7 @@ fn repeated_capture_preserves_signed_zero_nan_and_uncaptured_constants() {
             [0x8000_0000, 0x7fc0_0123, 0, 0]
         );
         assert_eq!(c.floats[8][0], 1.);
-    }
+    });
 }
 
 // spec: GFX-REC-7
@@ -853,16 +915,16 @@ fn unused_constant_uploads_retain_the_used_register_capture() {
     let (device, _, _, _) = super::super::tests::setup(&mut env);
     let mut usage = adv_device::constants::ConstantUsage::default();
     usage.set(0);
-    let (address, key, before) = {
-        let d = super::device(&env, device).unwrap();
+    let (address, key, before) = env.with_service_env(|e| {
+        let d = super::device(e, device).unwrap();
         let hot = d.hot.borrow();
         let constants = &hot.shaders.vertex_constants;
         let (before, key) = constants.snapshot(usage, &[]);
         let address = before.ranges(usage).next().unwrap().1.as_ptr();
         (address, key, before)
-    };
+    });
     let data = bytemuck::bytes_of(&[0x8000_0000u32, 0x7fc0_1234, 7, 9]);
-    let input = alloc(&mut env, 16).unwrap();
+    let input = env.with_service_env(|e| alloc(e, 16)).unwrap();
     env.cpu.write(input, data).unwrap();
     let upload = |env: &mut Env<'_>, start| {
         let (stage, kind) = (Stage::Vertex, ConstantKind::Float);
@@ -877,8 +939,8 @@ fn unused_constant_uploads_retain_the_used_register_capture() {
         )
     };
     assert_eq!(upload(&mut env, 255), 0);
-    {
-        let d = super::device(&env, device).unwrap();
+    env.with_service_env(|e| {
+        let d = super::device(e, device).unwrap();
         let hot = d.hot.borrow();
         let constants = &hot.shaders.vertex_constants;
         let (unchanged, unchanged_key) = constants.snapshot(usage, &[]);
@@ -889,17 +951,19 @@ fn unused_constant_uploads_retain_the_used_register_capture() {
             constants.floats[255].map(f32::to_bits),
             [0x8000_0000, 0x7fc0_1234, 7, 9]
         );
-    }
+    });
     assert_eq!(upload(&mut env, 0), 0);
-    let d = super::device(&env, device).unwrap();
-    let hot = d.hot.borrow();
-    let constants = &hot.shaders.vertex_constants;
-    assert_ne!(constants.key(usage, &[]), key);
-    assert_eq!(
-        constants.snapshot(usage, &[]).0.register(0),
-        [0x8000_0000, 0x7fc0_1234, 7, 9]
-    );
-    assert_eq!(before.register(0), [0; 4]);
+    env.with_service_env(|e| {
+        let d = super::device(e, device).unwrap();
+        let hot = d.hot.borrow();
+        let constants = &hot.shaders.vertex_constants;
+        assert_ne!(constants.key(usage, &[]), key);
+        assert_eq!(
+            constants.snapshot(usage, &[]).0.register(0),
+            [0x8000_0000, 0x7fc0_1234, 7, 9]
+        );
+        assert_eq!(before.register(0), [0; 4]);
+    });
 }
 
 #[test]

@@ -5,9 +5,187 @@ use super::object::{Kind, Notification, Object, PrivateData};
 use super::state::{DeviceCall, DeviceOperation, Factory, Owner, State};
 use super::{Error, abi::*};
 use adv_abi::com::{IUNKNOWN, Iid, QueryError};
-use adv_abi::{Env, Outcome};
-use adv_cpu::backend::GuestExt;
-use adv_machine::Wait;
+use adv_cpu::GuestMemExt;
+use adv_machine::{CallAbi, ServiceEnv, ServiceOutcome, Wait};
+
+pub(super) mod swap_chain;
+
+#[derive(Clone, Copy)]
+pub(super) enum VtableKind {
+    Factory,
+    Adapter,
+    Output,
+    SwapChain,
+    Duplication,
+}
+
+const WIN64_FACTORY: &[&str] = &[
+    "IDXGIFactory7::QueryInterface",
+    "IDXGIFactory7::AddRef",
+    "IDXGIFactory7::Release",
+    "IDXGIFactory7::SetPrivateData",
+    "IDXGIFactory7::SetPrivateDataInterface",
+    "IDXGIFactory7::GetPrivateData",
+    "IDXGIFactory7::GetParent",
+    "IDXGIFactory7::EnumAdapters",
+    "IDXGIFactory7::MakeWindowAssociation",
+    "IDXGIFactory7::GetWindowAssociation",
+    "IDXGIFactory7::CreateSwapChain",
+    "IDXGIFactory7::CreateSoftwareAdapter",
+    "IDXGIFactory7::EnumAdapters1",
+    "IDXGIFactory7::IsCurrent",
+    "IDXGIFactory7::IsWindowedStereoEnabled",
+    "IDXGIFactory7::CreateSwapChainForHwnd",
+    "IDXGIFactory7::CreateSwapChainForCoreWindow",
+    "IDXGIFactory7::GetSharedResourceAdapterLuid",
+    "IDXGIFactory7::RegisterStereoStatusWindow",
+    "IDXGIFactory7::RegisterStereoStatusEvent",
+    "IDXGIFactory7::UnregisterStereoStatus",
+    "IDXGIFactory7::RegisterOcclusionStatusWindow",
+    "IDXGIFactory7::RegisterOcclusionStatusEvent",
+    "IDXGIFactory7::UnregisterOcclusionStatus",
+    "IDXGIFactory7::CreateSwapChainForComposition",
+    "IDXGIFactory7::GetCreationFlags",
+    "IDXGIFactory7::EnumAdapterByLuid",
+    "IDXGIFactory7::EnumWarpAdapter",
+    "IDXGIFactory7::CheckFeatureSupport",
+    "IDXGIFactory7::EnumAdapterByGpuPreference",
+    "IDXGIFactory7::RegisterAdaptersChangedEvent",
+    "IDXGIFactory7::UnregisterAdaptersChangedEvent",
+];
+
+const WIN64_ADAPTER: &[&str] = &[
+    "IDXGIAdapter4::QueryInterface",
+    "IDXGIAdapter4::AddRef",
+    "IDXGIAdapter4::Release",
+    "IDXGIAdapter4::SetPrivateData",
+    "IDXGIAdapter4::SetPrivateDataInterface",
+    "IDXGIAdapter4::GetPrivateData",
+    "IDXGIAdapter4::GetParent",
+    "IDXGIAdapter4::EnumOutputs",
+    "IDXGIAdapter4::GetDesc",
+    "IDXGIAdapter4::CheckInterfaceSupport",
+    "IDXGIAdapter4::GetDesc1",
+    "IDXGIAdapter4::GetDesc2",
+    "IDXGIAdapter4::RegisterHardwareContentProtectionTeardownStatusEvent",
+    "IDXGIAdapter4::UnregisterHardwareContentProtectionTeardownStatus",
+    "IDXGIAdapter4::QueryVideoMemoryInfo",
+    "IDXGIAdapter4::SetVideoMemoryReservation",
+    "IDXGIAdapter4::RegisterVideoMemoryBudgetChangeNotificationEvent",
+    "IDXGIAdapter4::UnregisterVideoMemoryBudgetChangeNotification",
+    "IDXGIAdapter4::GetDesc3",
+];
+
+const WIN64_OUTPUT: &[&str] = &[
+    "IDXGIOutput6::QueryInterface",
+    "IDXGIOutput6::AddRef",
+    "IDXGIOutput6::Release",
+    "IDXGIOutput6::SetPrivateData",
+    "IDXGIOutput6::SetPrivateDataInterface",
+    "IDXGIOutput6::GetPrivateData",
+    "IDXGIOutput6::GetParent",
+    "IDXGIOutput6::GetDesc",
+    "IDXGIOutput6::GetDisplayModeList",
+    "IDXGIOutput6::FindClosestMatchingMode",
+    "IDXGIOutput6::WaitForVBlank",
+    "IDXGIOutput6::TakeOwnership",
+    "IDXGIOutput6::ReleaseOwnership",
+    "IDXGIOutput6::GetGammaControlCapabilities",
+    "IDXGIOutput6::SetGammaControl",
+    "IDXGIOutput6::GetGammaControl",
+    "IDXGIOutput6::SetDisplaySurface",
+    "IDXGIOutput6::GetDisplaySurfaceData",
+    "IDXGIOutput6::GetFrameStatistics",
+    "IDXGIOutput6::GetDisplayModeList1",
+    "IDXGIOutput6::FindClosestMatchingMode1",
+    "IDXGIOutput6::GetDisplaySurfaceData1",
+    "IDXGIOutput6::DuplicateOutput",
+    "IDXGIOutput6::SupportsOverlays",
+    "IDXGIOutput6::CheckOverlaySupport",
+    "IDXGIOutput6::CheckOverlayColorSpaceSupport",
+    "IDXGIOutput6::DuplicateOutput1",
+    "IDXGIOutput6::GetDesc1",
+    "IDXGIOutput6::CheckHardwareCompositionSupport",
+];
+
+const WIN64_SWAP_CHAIN: &[&str] = &[
+    "IDXGISwapChain2::QueryInterface",
+    "IDXGISwapChain2::AddRef",
+    "IDXGISwapChain2::Release",
+    "IDXGISwapChain2::SetPrivateData",
+    "IDXGISwapChain2::SetPrivateDataInterface",
+    "IDXGISwapChain2::GetPrivateData",
+    "IDXGISwapChain2::GetParent",
+    "IDXGISwapChain2::GetDevice",
+    "IDXGISwapChain2::Present",
+    "IDXGISwapChain2::GetBuffer",
+    "IDXGISwapChain2::SetFullscreenState",
+    "IDXGISwapChain2::GetFullscreenState",
+    "IDXGISwapChain2::GetDesc",
+    "IDXGISwapChain2::ResizeBuffers",
+    "IDXGISwapChain2::ResizeTarget",
+    "IDXGISwapChain2::GetContainingOutput",
+    "IDXGISwapChain2::GetFrameStatistics",
+    "IDXGISwapChain2::GetLastPresentCount",
+    "IDXGISwapChain2::GetDesc1",
+    "IDXGISwapChain2::GetFullscreenDesc",
+    "IDXGISwapChain2::GetHwnd",
+    "IDXGISwapChain2::GetCoreWindow",
+    "IDXGISwapChain2::Present1",
+    "IDXGISwapChain2::IsTemporaryMonoSupported",
+    "IDXGISwapChain2::GetRestrictToOutput",
+    "IDXGISwapChain2::SetBackgroundColor",
+    "IDXGISwapChain2::GetBackgroundColor",
+    "IDXGISwapChain2::SetRotation",
+    "IDXGISwapChain2::GetRotation",
+    "IDXGISwapChain2::SetSourceSize",
+    "IDXGISwapChain2::GetSourceSize",
+    "IDXGISwapChain2::SetMaximumFrameLatency",
+    "IDXGISwapChain2::GetMaximumFrameLatency",
+    "IDXGISwapChain2::GetFrameLatencyWaitableObject",
+    "IDXGISwapChain2::SetMatrixTransform",
+    "IDXGISwapChain2::GetMatrixTransform",
+];
+
+const WIN64_DUPLICATION: &[&str] = &[
+    "IDXGIOutputDuplication::QueryInterface",
+    "IDXGIOutputDuplication::AddRef",
+    "IDXGIOutputDuplication::Release",
+    "IDXGIOutputDuplication::SetPrivateData",
+    "IDXGIOutputDuplication::SetPrivateDataInterface",
+    "IDXGIOutputDuplication::GetPrivateData",
+    "IDXGIOutputDuplication::GetParent",
+    "IDXGIOutputDuplication::GetDesc",
+    "IDXGIOutputDuplication::AcquireNextFrame",
+    "IDXGIOutputDuplication::GetFrameDirtyRects",
+    "IDXGIOutputDuplication::GetFrameMoveRects",
+    "IDXGIOutputDuplication::GetFramePointerShape",
+    "IDXGIOutputDuplication::MapDesktopSurface",
+    "IDXGIOutputDuplication::UnMapDesktopSurface",
+    "IDXGIOutputDuplication::ReleaseFrame",
+];
+
+impl VtableKind {
+    fn win32(self, state: &State) -> u32 {
+        match self {
+            Self::Factory => state.factory_vtable,
+            Self::Adapter => state.adapter_vtable,
+            Self::Output => state.output_vtable,
+            Self::SwapChain => state.swap_chain_vtable,
+            Self::Duplication => state.duplication_vtable,
+        }
+    }
+
+    fn win64(self) -> &'static [&'static str] {
+        match self {
+            Self::Factory => WIN64_FACTORY,
+            Self::Adapter => WIN64_ADAPTER,
+            Self::Output => WIN64_OUTPUT,
+            Self::SwapChain => WIN64_SWAP_CHAIN,
+            Self::Duplication => WIN64_DUPLICATION,
+        }
+    }
+}
 
 impl From<QueryError> for Error {
     fn from(error: QueryError) -> Self {
@@ -43,7 +221,7 @@ impl FactoryOrigin {
     }
 }
 
-pub(super) const ADAPTER_INTERFACES: [Iid; 5] = [
+const ADAPTER_INTERFACES: [Iid; 5] = [
     IID_IDXGIADAPTER,
     IID_IDXGIADAPTER1,
     IID_IDXGIADAPTER2,
@@ -61,37 +239,81 @@ const OUTPUT_INTERFACES: [Iid; 7] = [
 ];
 
 pub(super) fn create_factory(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     origin: FactoryOrigin,
     iid: Iid,
 ) -> Result<u32, Error> {
+    // Win64 uses the same interface set for versioned factories and devices.
+    let origin = if origin == FactoryOrigin::Version1 && env.is_64() {
+        FactoryOrigin::Device
+    } else {
+        origin
+    };
     if !matches!(iid, IUNKNOWN | IID_IDXGIOBJECT)
         && !origin.interfaces().any(|supported| supported == iid)
     {
         return Err(Error::NoInterface);
     }
-    let vtable = env.ext.get::<State>().factory_vtable;
     create(
         env,
-        vtable,
+        VtableKind::Factory,
         Kind::Factory(Factory::default()),
         None,
         origin.interfaces(),
     )
 }
 
+/// Create an object that holds a reference to `parent`. Nothing is left behind
+/// if that, or the object itself, cannot be had.
 pub(super) fn create(
-    env: &mut Env<'_>,
-    vtable: u32,
+    env: &mut ServiceEnv<'_>,
+    vtable: VtableKind,
+    kind: Kind,
+    parent: Option<u32>,
+    interfaces: impl IntoIterator<Item = Iid>,
+) -> Result<u32, Error> {
+    if let Some(parent) = parent {
+        retain(env, parent)?;
+    }
+    let created = publish(env, vtable, kind, parent, interfaces);
+    if let (Err(_), Some(parent)) = (&created, parent) {
+        release(env, parent);
+    }
+    created
+}
+
+/// [`create`], taking over a reference to `parent` on success.
+fn publish(
+    env: &mut ServiceEnv<'_>,
+    vtable: VtableKind,
     kind: Kind,
     parent: Option<u32>,
     interfaces: impl IntoIterator<Item = Iid>,
 ) -> Result<u32, Error> {
     let com = env.ext.get::<State>().com;
-    let heaps = env.ext.get_mut::<adv_os::Heaps>();
-    let pointer = heaps
-        .alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, 4, false)
+    let pointer = if env.is_64() {
+        crate::win64::ComArena64::alloc_interface(env, "dxgi.dll", vtable.win64())
+            .ok_or(Error::OutOfMemory)?
+    } else {
+        let vtable_addr = vtable.win32(env.ext.get::<State>());
+        let pointer = if let Some((vm, cpu)) = env.vm.as_win32_mut() {
+            let heaps = env.ext.get_mut::<adv_os::Heaps>();
+            heaps.alloc(cpu, vm, heaps.process_heap, 4, false)
+        } else {
+            env.vm.alloc_low(4).ok()
+        }
         .ok_or(Error::OutOfMemory)?;
+        if env
+            .vm
+            .mem_mut()
+            .write_u32(u64::from(pointer), vtable_addr)
+            .is_err()
+        {
+            free(env, pointer);
+            return Err(Error::OutOfMemory);
+        }
+        pointer
+    };
     let object = Object {
         kind,
         parent,
@@ -99,99 +321,134 @@ pub(super) fn create(
         notifications: Default::default(),
         next_cookie: 1,
     };
-    if env.cpu.write_u32(pointer, vtable).is_err() {
-        free(env, pointer);
-        return Err(Error::OutOfMemory);
-    }
-    let Some(identity) = com.create(&mut env.sys.objects, pointer, IID_IDXGIOBJECT, object) else {
+    let Some(identity) = com.create(
+        &mut env.services.objects,
+        pointer.into(),
+        IID_IDXGIOBJECT,
+        object,
+    ) else {
         free(env, pointer);
         return Err(Error::OutOfMemory);
     };
     for iid in interfaces {
-        assert!(com.register_interface(&mut env.sys.objects, identity, iid, pointer));
-    }
-    if let Some(parent) = parent {
-        assert!(
-            com.add_ref::<Object>(&mut env.sys.objects, parent)
-                .is_some()
-        );
+        assert!(com.register_interface(&mut env.services.objects, identity, iid, pointer.into()));
     }
     Ok(pointer)
 }
 
-fn free(env: &mut Env<'_>, pointer: u32) {
-    let heaps = env.ext.get_mut::<adv_os::Heaps>();
-    heaps.free(env.cpu, &mut env.sys.vm, heaps.process_heap, pointer);
+fn free(env: &mut ServiceEnv<'_>, pointer: u32) {
+    if crate::win64::ComArena64::free_interface(env.ext, pointer) {
+        return;
+    }
+    if let Some((vm, cpu)) = env.vm.as_win32_mut() {
+        let heaps = env.ext.get_mut::<adv_os::Heaps>();
+        heaps.free(cpu, vm, heaps.process_heap, pointer);
+        return;
+    }
+    env.vm.free_storage(u64::from(pointer));
 }
 
-pub(super) fn object<'a>(env: &'a Env<'_>, this: u32) -> Result<&'a Object, Error> {
+pub(super) fn object<'a>(env: &'a ServiceEnv<'_>, this: u32) -> Result<&'a Object, Error> {
     env.ext
         .get::<State>()
         .com
-        .get(&env.sys.objects, this)
+        .get(&env.services.objects, this.into())
         .ok_or(Error::InvalidCall)
 }
 
-pub(super) fn object_mut<'a>(env: &'a mut Env<'_>, this: u32) -> Result<&'a mut Object, Error> {
+/// Settle that `this` is a factory, which becomes the parent of what it makes.
+pub(super) fn check_factory(env: &ServiceEnv<'_>, this: u32) -> Result<(), Error> {
+    match object(env, this)?.kind {
+        Kind::Factory(_) => Ok(()),
+        Kind::Adapter(_) | Kind::Output | Kind::SwapChain(_) | Kind::Duplication(_) => {
+            Err(Error::InvalidCall)
+        }
+    }
+}
+
+pub(super) fn object_mut<'a>(
+    env: &'a mut ServiceEnv<'_>,
+    this: u32,
+) -> Result<&'a mut Object, Error> {
     env.ext
         .get::<State>()
         .com
-        .get_mut(&mut env.sys.objects, this)
+        .get_mut(&mut env.services.objects, this.into())
         .ok_or(Error::InvalidCall)
 }
 
-pub(super) fn query(env: &mut Env<'_>, this: u32, iid: Iid) -> Result<u32, Error> {
+pub(super) fn query(env: &mut ServiceEnv<'_>, this: u32, iid: Iid) -> Result<u32, Error> {
     Ok(env
         .ext
         .get::<State>()
         .com
-        .query::<Object>(&mut env.sys.objects, this, iid)?)
+        .query::<Object>(&mut env.services.objects, this.into(), iid)? as u32)
 }
 
-pub(super) fn parent(env: &mut Env<'_>, this: u32, iid: Iid) -> Result<u32, Error> {
+pub(super) fn parent(env: &mut ServiceEnv<'_>, this: u32, iid: Iid) -> Result<u32, Error> {
     let parent = object(env, this)?.parent.ok_or(Error::NoInterface)?;
     query(env, parent, iid)
 }
 
-pub(super) fn add_ref(env: &mut Env<'_>, this: u32) -> u32 {
+pub(super) fn add_ref(env: &mut ServiceEnv<'_>, this: u32) -> u32 {
     env.ext
         .get::<State>()
         .com
-        .add_ref::<Object>(&mut env.sys.objects, this)
+        .add_ref::<Object>(&mut env.services.objects, this.into())
         .unwrap_or(0)
 }
 
-pub(super) fn release(env: &mut Env<'_>, this: u32) -> Outcome {
+/// Take a reference that something will keep, unless `this` has no more to give.
+pub(super) fn retain(env: &mut ServiceEnv<'_>, this: u32) -> Result<(), Error> {
+    object(env, this)?;
+    match add_ref(env, this) {
+        0 => Err(Error::OutOfMemory),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn release(env: &mut ServiceEnv<'_>, this: u32) -> ServiceOutcome {
     let mut interfaces = Vec::new();
-    let refs = destroy(env, this, &mut interfaces);
+    let mut interfaces64 = Vec::new();
+    let refs = destroy(env, this, &mut interfaces, &mut interfaces64);
+    debug_assert!(interfaces64.is_empty());
     release_interfaces(env, interfaces, refs)
 }
 
-fn destroy(env: &mut Env<'_>, this: u32, interfaces: &mut Vec<u32>) -> u32 {
+pub(super) fn destroy64(env: &mut ServiceEnv<'_>, this: u32) -> (u32, Vec<u32>, Vec<u64>) {
+    let mut interfaces = Vec::new();
+    let mut interfaces64 = Vec::new();
+    let refs = destroy(env, this, &mut interfaces, &mut interfaces64);
+    (refs, interfaces, interfaces64)
+}
+
+fn destroy(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    interfaces: &mut Vec<u32>,
+    interfaces64: &mut Vec<u64>,
+) -> u32 {
     let com = env.ext.get::<State>().com;
-    let Some(released) = com.release::<Object>(&mut env.sys.objects, this) else {
+    let Some(released) = com.release::<Object>(&mut env.services.objects, this.into()) else {
         return 0;
     };
     if let Some(destroyed) = released.destroyed {
         for pointer in destroyed.interfaces {
-            free(env, pointer);
+            free(env, pointer as u32);
         }
-        interfaces.extend(
-            destroyed
-                .value
-                .private
-                .into_values()
-                .filter_map(|value| match value {
-                    PrivateData::Interface(pointer) => Some(pointer),
-                    PrivateData::Bytes(_) => None,
-                }),
-        );
+        for value in destroyed.value.private.into_values() {
+            match value {
+                PrivateData::Interface(pointer) => interfaces.push(pointer),
+                PrivateData::Interface64(pointer) => interfaces64.push(pointer),
+                PrivateData::Bytes(_) => (),
+            }
+        }
         match destroyed.value.kind {
             Kind::SwapChain(chain) => {
                 if chain.fullscreen.Windowed == 0 {
                     release_output(env, this, interfaces);
                 }
-                chain.destroy(env, this, interfaces);
+                chain.destroy(env, this, interfaces, interfaces64);
             }
             Kind::Duplication(duplication) => {
                 env.ext.get_mut::<State>().output.duplicating = false;
@@ -201,85 +458,171 @@ fn destroy(env: &mut Env<'_>, this: u32, interfaces: &mut Vec<u32>) -> u32 {
             Kind::Factory(_) | Kind::Adapter(_) => (),
         }
         if let Some(parent) = destroyed.value.parent {
-            destroy(env, parent, interfaces);
+            destroy(env, parent, interfaces, interfaces64);
         }
     }
     released.references
 }
 
+pub(super) fn release_interfaces_all(
+    env: &mut ServiceEnv<'_>,
+    mut interfaces64: Vec<u64>,
+    interfaces: Vec<u32>,
+    result: u32,
+) -> ServiceOutcome {
+    while let Some(pointer) = interfaces64.pop() {
+        if pointer == 0 {
+            continue;
+        }
+        return unknown_call64(env, pointer, 2, move |env| {
+            release_interfaces_all(env, interfaces64, interfaces, result)
+        });
+    }
+    release_interfaces(env, interfaces, result)
+}
+
 pub(super) fn release_interfaces(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     mut interfaces: Vec<u32>,
     result: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     match interfaces.pop() {
         Some(pointer) => unknown_call(env, pointer, 2, move |env| {
             release_interfaces(env, interfaces, result)
         }),
-        None => Outcome::Return(result),
+        None => ServiceOutcome::Return(result),
     }
 }
 
+fn unknown_call64(
+    env: &mut ServiceEnv<'_>,
+    pointer: u64,
+    slot: u32,
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let target = env
+        .vm
+        .mem()
+        .read_u64(pointer)
+        .and_then(|vtable| env.vm.mem().read_u64(vtable + u64::from(slot) * 8));
+    let Ok(target) = target else {
+        return ServiceOutcome::Return(Error::InvalidCall.hresult());
+    };
+    ServiceOutcome::call(target, CallAbi::Windows, [pointer], move |env, _| then(env))
+}
+
 fn unknown_call(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     slot: u32,
-    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
-) -> Outcome {
-    let Ok(target) = env
-        .cpu
-        .read_u32(pointer)
-        .and_then(|vtable| env.cpu.read_u32(vtable + slot * 4))
-    else {
-        return Outcome::Return(Error::InvalidCall.hresult());
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let target = if env.is_64() {
+        env.vm
+            .mem()
+            .read_u64(u64::from(pointer))
+            .and_then(|vtable| env.vm.mem().read_u64(vtable + u64::from(slot) * 8))
+    } else {
+        env.vm
+            .mem()
+            .read_u32(u64::from(pointer))
+            .and_then(|vtable| {
+                env.vm
+                    .mem()
+                    .read_u32(u64::from(vtable) + u64::from(slot) * 4)
+            })
+            .map(u64::from)
     };
-    Outcome::call(target, [pointer], move |env, _| then(env))
+    let Ok(target) = target else {
+        return ServiceOutcome::Return(Error::InvalidCall.hresult());
+    };
+    ServiceOutcome::call(
+        target,
+        CallAbi::Windows,
+        [u64::from(pointer)],
+        move |env, _| then(env),
+    )
 }
 
 pub(super) fn store_private(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     iid: Iid,
     value: Option<PrivateData>,
-) -> Outcome {
+) -> ServiceOutcome {
     let Ok(object) = object_mut(env, this) else {
         return match value {
             Some(PrivateData::Interface(pointer)) => unknown_call(env, pointer, 2, |_| {
-                Outcome::Return(Error::InvalidCall.hresult())
+                ServiceOutcome::Return(Error::InvalidCall.hresult())
             }),
-            Some(PrivateData::Bytes(_)) | None => Outcome::Return(Error::InvalidCall.hresult()),
+            Some(PrivateData::Bytes(_) | PrivateData::Interface64(_)) | None => {
+                ServiceOutcome::Return(Error::InvalidCall.hresult())
+            }
         };
     };
     let old = match value {
         Some(value) => object.private.insert(iid, value),
         None => {
             let Some(old) = object.private.remove(&iid) else {
-                return Outcome::Return(1);
+                return ServiceOutcome::Return(1);
             };
             Some(old)
         }
     };
     match old {
         Some(PrivateData::Interface(pointer)) => {
-            unknown_call(env, pointer, 2, |_| Outcome::Return(0))
+            unknown_call(env, pointer, 2, |_| ServiceOutcome::Return(0))
         }
-        Some(PrivateData::Bytes(_)) | None => Outcome::Return(0),
+        Some(PrivateData::Bytes(_) | PrivateData::Interface64(_)) | None => {
+            ServiceOutcome::Return(0)
+        }
     }
 }
 
-pub(super) fn store_interface(env: &mut Env<'_>, this: u32, iid: Iid, pointer: u32) -> Outcome {
+/// Store or remove private data on `this` for a 64-bit caller, returning any
+/// replaced 64-bit interface to release, or `Ok((1, None))` when removing an
+/// absent key.
+pub(super) fn swap_private64(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    iid: Iid,
+    value: Option<PrivateData>,
+) -> Result<(u32, Option<u64>), Error> {
+    let object = object_mut(env, this)?;
+    let old = match value {
+        Some(value) => object.private.insert(iid, value),
+        None => {
+            let Some(old) = object.private.remove(&iid) else {
+                return Ok((1, None));
+            };
+            Some(old)
+        }
+    };
+    let replaced = match old {
+        Some(PrivateData::Interface64(pointer)) => Some(pointer),
+        Some(PrivateData::Bytes(_) | PrivateData::Interface(_)) | None => None,
+    };
+    Ok((0, replaced))
+}
+
+pub(super) fn store_interface(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    iid: Iid,
+    pointer: u32,
+) -> ServiceOutcome {
     if pointer == 0 {
         return store_private(env, this, iid, None);
     }
     if let Err(error) = object(env, this) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     unknown_call(env, pointer, 1, move |env| {
         store_private(env, this, iid, Some(PrivateData::Interface(pointer)))
     })
 }
 
-pub(super) fn private(env: &Env<'_>, this: u32, iid: Iid) -> Result<PrivateData, Error> {
+pub(super) fn private(env: &ServiceEnv<'_>, this: u32, iid: Iid) -> Result<PrivateData, Error> {
     match object(env, this)?
         .private
         .get(&iid)
@@ -287,40 +630,57 @@ pub(super) fn private(env: &Env<'_>, this: u32, iid: Iid) -> Result<PrivateData,
     {
         PrivateData::Bytes(bytes) => Ok(PrivateData::Bytes(bytes.clone())),
         PrivateData::Interface(pointer) => Ok(PrivateData::Interface(*pointer)),
+        PrivateData::Interface64(pointer) => Ok(PrivateData::Interface64(*pointer)),
     }
 }
 
-pub(super) fn retain_private(env: &mut Env<'_>, pointer: u32) -> Outcome {
-    unknown_call(env, pointer, 1, |_| Outcome::Return(0))
+pub(super) fn retain_private(env: &mut ServiceEnv<'_>, pointer: u32) -> ServiceOutcome {
+    unknown_call(env, pointer, 1, |_| ServiceOutcome::Return(0))
 }
 
 pub(super) fn enum_adapter(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     factory: u32,
     adapter: Adapter,
 ) -> Result<u32, Error> {
-    if !matches!(object(env, factory)?.kind, Kind::Factory(_)) {
-        return Err(Error::InvalidCall);
-    }
-    let vtable = env.ext.get::<State>().adapter_vtable;
+    check_factory(env, factory)?;
     create(
         env,
-        vtable,
+        VtableKind::Adapter,
         Kind::Adapter(adapter),
         Some(factory),
         ADAPTER_INTERFACES,
     )
 }
 
-pub(super) fn enum_output(env: &mut Env<'_>, this: u32, index: u32) -> Result<u32, Error> {
+/// [`enum_adapter`] for a caller that names the interface it wants, which is
+/// refused before a missing adapter.
+pub(super) fn enum_adapter_as(
+    env: &mut ServiceEnv<'_>,
+    factory: u32,
+    adapter: Result<Adapter, Error>,
+    iid: Iid,
+) -> Result<u32, Error> {
+    if !ADAPTER_INTERFACES.contains(&iid) && !matches!(iid, IID_IDXGIOBJECT | IUNKNOWN) {
+        return Err(Error::NoInterface);
+    }
+    enum_adapter(env, factory, adapter?)
+}
+
+pub(super) fn enum_output(env: &mut ServiceEnv<'_>, this: u32, index: u32) -> Result<u32, Error> {
     if index != 0 || adapter(env, this)? != Adapter::Hardware || display(env).is_none() {
         return Err(Error::NotFound);
     }
-    let vtable = env.ext.get::<State>().output_vtable;
-    create(env, vtable, Kind::Output, Some(this), OUTPUT_INTERFACES)
+    create(
+        env,
+        VtableKind::Output,
+        Kind::Output,
+        Some(this),
+        OUTPUT_INTERFACES,
+    )
 }
 
-pub(super) fn adapter(env: &Env<'_>, this: u32) -> Result<Adapter, Error> {
+pub(super) fn adapter(env: &ServiceEnv<'_>, this: u32) -> Result<Adapter, Error> {
     match object(env, this)?.kind {
         Kind::Adapter(adapter) => Ok(adapter),
         Kind::Factory(_) | Kind::Output | Kind::SwapChain(_) | Kind::Duplication(_) => {
@@ -329,11 +689,23 @@ pub(super) fn adapter(env: &Env<'_>, this: u32) -> Result<Adapter, Error> {
     }
 }
 
-pub(super) fn adapter_desc(env: &Env<'_>, this: u32) -> Result<DXGI_ADAPTER_DESC2, Error> {
+pub(super) fn adapter_desc(env: &ServiceEnv<'_>, this: u32) -> Result<DXGI_ADAPTER_DESC2, Error> {
     Ok(adapter(env, this)?.description(&env.ext.get::<State>().provider.adapter))
 }
 
-pub(super) fn adapter_by_luid(env: &Env<'_>, luid: u64) -> Result<Adapter, Error> {
+pub(super) fn adapter_at(index: u32) -> Result<Adapter, Error> {
+    ADAPTERS.get(index as usize).copied().ok_or(Error::NotFound)
+}
+
+/// Every preference of `DXGI_GPU_PREFERENCE` keeps the enumeration order.
+pub(super) fn adapter_by_preference(index: u32, preference: u32) -> Result<Adapter, Error> {
+    match preference {
+        0..=2 => adapter_at(index),
+        _ => Err(Error::InvalidArgument),
+    }
+}
+
+pub(super) fn adapter_by_luid(env: &ServiceEnv<'_>, luid: u64) -> Result<Adapter, Error> {
     let adapter_info = &env.ext.get::<State>().provider.adapter;
     ADAPTERS
         .into_iter()
@@ -344,7 +716,7 @@ pub(super) fn adapter_by_luid(env: &Env<'_>, luid: u64) -> Result<Adapter, Error
         .ok_or(Error::NotFound)
 }
 
-pub(super) fn interface_support(env: &Env<'_>, this: u32, iid: Iid) -> Result<u64, Error> {
+pub(super) fn interface_support(env: &ServiceEnv<'_>, this: u32, iid: Iid) -> Result<u64, Error> {
     let adapter = adapter(env, this)?;
     if !matches!(iid, IID_IDXGIDEVICE | IID_ID3D10DEVICE) {
         return Err(Error::Unsupported);
@@ -356,14 +728,18 @@ pub(super) fn interface_support(env: &Env<'_>, this: u32, iid: Iid) -> Result<u6
 }
 
 pub(super) fn associate_window(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     window: u32,
     flags: u32,
 ) -> Result<(), Error> {
     if flags & !7 != 0
         || (window != 0
-            && !(env.ext.get::<State>().provider.window_exists)(env.ext, &env.sys.objects, window))
+            && !(env.ext.get::<State>().provider.window_exists)(
+                env.ext,
+                &env.services.objects,
+                window,
+            ))
     {
         return Err(Error::InvalidCall);
     }
@@ -375,18 +751,18 @@ pub(super) fn associate_window(
     Ok(())
 }
 
-pub(super) fn window(env: &Env<'_>, this: u32) -> Result<u32, Error> {
+pub(super) fn window(env: &ServiceEnv<'_>, this: u32) -> Result<u32, Error> {
     let Kind::Factory(factory) = &object(env, this)?.kind else {
         return Err(Error::InvalidCall);
     };
     Ok(factory.window.unwrap_or_default())
 }
 
-fn display(env: &Env<'_>) -> Option<Display> {
+fn display(env: &ServiceEnv<'_>) -> Option<Display> {
     (env.ext.get::<State>().provider.display)(env.ext, env.context)
 }
 
-pub(super) fn output_display(env: &Env<'_>, this: u32) -> Result<Display, Error> {
+pub(super) fn output_display(env: &ServiceEnv<'_>, this: u32) -> Result<Display, Error> {
     if !matches!(object(env, this)?.kind, Kind::Output) {
         return Err(Error::InvalidCall);
     }
@@ -394,7 +770,7 @@ pub(super) fn output_display(env: &Env<'_>, this: u32) -> Result<Display, Error>
 }
 
 pub(super) fn mode_list(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     this: u32,
     request: ModeRequest,
 ) -> Result<Vec<DXGI_MODE_DESC1>, Error> {
@@ -407,7 +783,7 @@ pub(super) fn mode_list(
 }
 
 pub(super) fn closest(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     this: u32,
     request: DXGI_MODE_DESC1,
 ) -> Result<DXGI_MODE_DESC1, Error> {
@@ -440,21 +816,24 @@ pub(super) fn closest(
         .ok_or(Error::NotFound)
 }
 
-pub(super) fn wait_vblank(env: &Env<'_>, this: u32) -> Outcome {
+pub(super) fn wait_vblank(env: &mut ServiceEnv<'_>, this: u32) -> ServiceOutcome {
     if let Err(error) = output_display(env, this) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     match (env.ext.get::<State>().provider.next_vblank)(env.ext) {
-        Some(delay) => Outcome::block_then_return(
-            Wait::Until(env.sys.clock.now_us() + delay.as_micros() as u64),
-            0,
-        ),
-        None => Outcome::Return(0),
+        Some(delay) => {
+            env.services.mark_exact_deadline();
+            ServiceOutcome::block(
+                Wait::Until(env.services.clock.now_us() + delay.as_micros() as u64),
+                |_, _| ServiceOutcome::Return(0),
+            )
+        }
+        None => ServiceOutcome::Return(0),
     }
 }
 
 pub(super) fn video_memory(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     this: u32,
     node: u32,
     segment: u32,
@@ -468,7 +847,7 @@ pub(super) fn video_memory(
 }
 
 pub(super) fn reserve_memory(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     this: u32,
     node: u32,
     segment: u32,
@@ -482,17 +861,17 @@ pub(super) fn reserve_memory(
 }
 
 pub(super) fn register_notification(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     notification: Notification,
     handle: u32,
     window: bool,
 ) -> Result<u32, Error> {
     let valid = if window {
-        (env.ext.get::<State>().provider.window_exists)(env.ext, &env.sys.objects, handle)
+        (env.ext.get::<State>().provider.window_exists)(env.ext, &env.services.objects, handle)
     } else {
         matches!(
-            env.sys.objects.get(handle),
+            env.services.objects.get(handle),
             Some(adv_machine::Object::Event { .. })
         )
     };
@@ -509,7 +888,7 @@ pub(super) fn register_notification(
 }
 
 pub(super) fn unregister_notification(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     notification: Notification,
     cookie: u32,
@@ -523,7 +902,7 @@ pub(super) fn unregister_notification(
 }
 
 pub(super) fn claim_output(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     claimant: u32,
     device: u32,
     direct: bool,
@@ -555,7 +934,7 @@ pub(super) fn claim_output(
     Ok(())
 }
 
-pub(super) fn release_output(env: &mut Env<'_>, claimant: u32, interfaces: &mut Vec<u32>) {
+pub(super) fn release_output(env: &mut ServiceEnv<'_>, claimant: u32, interfaces: &mut Vec<u32>) {
     let output = &mut env.ext.get_mut::<State>().output;
     if output
         .owner
@@ -576,14 +955,14 @@ pub(super) fn output_mode_changed(ext: &mut adv_machine::Ext) {
     ext.get_mut::<State>().output.epoch += 1;
 }
 
-pub(super) fn device(env: &mut Env<'_>, call: DeviceCall) -> Outcome {
+pub(super) fn device(env: &mut ServiceEnv<'_>, call: DeviceCall) -> ServiceOutcome {
     if let Some(devices) = env.ext.get::<State>().provider.devices {
         return devices.invoke(env, call);
     }
     device_unavailable(call.operation)
 }
 
-pub(super) fn device_unavailable(operation: DeviceOperation) -> Outcome {
+pub(super) fn device_unavailable(operation: DeviceOperation) -> ServiceOutcome {
     let error = match operation {
         DeviceOperation::CreateSwapChain
         | DeviceOperation::CreateSwapChainForHwnd
@@ -592,7 +971,7 @@ pub(super) fn device_unavailable(operation: DeviceOperation) -> Outcome {
         | DeviceOperation::DuplicateOutput
         | DeviceOperation::DuplicateOutput1 => Error::InvalidArgument,
         DeviceOperation::GetSharedResourceAdapterLuid => Error::InvalidSharedHandle,
-        DeviceOperation::ReleaseOwnership => return Outcome::Return(0),
+        DeviceOperation::ReleaseOwnership => return ServiceOutcome::Return(0),
         DeviceOperation::TakeOwnership
         | DeviceOperation::GetGammaControlCapabilities
         | DeviceOperation::SetGammaControl
@@ -601,5 +980,5 @@ pub(super) fn device_unavailable(operation: DeviceOperation) -> Outcome {
         | DeviceOperation::GetDisplaySurfaceData
         | DeviceOperation::GetDisplaySurfaceData1 => Error::Unavailable,
     };
-    Outcome::Return(error.hresult())
+    ServiceOutcome::Return(error.hresult())
 }

@@ -24,11 +24,20 @@ const REPERTOIRES: [(u32, Encoding, &str); 16] = [
     (31, Encoding::Symbol, "Symbol"),
 ];
 
+impl Encoding {
+    /// Index in the first OS/2 code page range word.
+    pub fn codepage_bit(self) -> Option<u32> {
+        REPERTOIRES
+            .iter()
+            .find_map(|&(bit, known, _)| (known == self).then_some(bit))
+    }
+}
+
 /// Whether a face's OS/2 code page flags declare `encoding`.
 pub(super) fn declares(codepages: u32, encoding: Encoding) -> bool {
-    REPERTOIRES
-        .iter()
-        .any(|&(bit, known, _)| known == encoding && codepages & (1 << bit) != 0)
+    encoding
+        .codepage_bit()
+        .is_some_and(|bit| codepages & (1 << bit) != 0)
 }
 
 /// Declared repertoires in callback order, with the guest ANSI charset first.

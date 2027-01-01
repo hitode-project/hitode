@@ -4,6 +4,8 @@
 //! and worker jobs compile on a background pool unless the shell requests
 //! synchronous compilation for diagnostics.
 
+pub(crate) mod amd64;
+
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -35,6 +37,7 @@ pub struct Cpu {
     native: bool,
     /// Guest instructions completed by finished runs.
     retired: u64,
+    poll_steps: u64,
     wake: Option<WakeEvent>,
     sender: Option<LocalSender>,
     service: Option<Rc<Service>>,
@@ -54,6 +57,7 @@ impl Cpu {
             budget: Some(Duration::from_secs(5)),
             native,
             retired: 0,
+            poll_steps: 0,
             wake: None,
             sender: None,
             service: None,
@@ -741,6 +745,18 @@ impl Backend for Cpu {
             .restore_context(c.as_ref().expect("initialized context"))
             .expect("restore complete guest context");
     }
+    fn watch_poll(&mut self, steps: u64) -> bool {
+        self.inner.memory.watch_state();
+        self.poll_steps = steps;
+        true
+    }
+    fn finish_poll(&mut self) -> bool {
+        self.poll_steps = 0;
+        self.inner.memory.finish_watch()
+    }
+    fn saved_architecture(&self, ctx: &Self::Context) -> Option<ArchitecturalState> {
+        Some(ctx.as_ref()?.cpu.clone().capture_architecture())
+    }
     fn set_execution_budget(&mut self, b: Option<Duration>) {
         self.budget = b;
     }
@@ -769,8 +785,16 @@ impl Backend for Cpu {
                 handler,
                 images: &images,
             };
-            let result = m.run_with_traps(self.park, FUEL, &mut raw, !self.native);
-            self.retired += FUEL - m.state.fuel;
+            let watching = self.poll_steps != 0;
+            let fuel = if watching { self.poll_steps } else { FUEL };
+            let result = m.run_with_traps(self.park, fuel, &mut raw, !self.native || watching);
+            self.retired += fuel - m.state.fuel;
+            if watching {
+                self.poll_steps = m.state.fuel;
+                if self.poll_steps == 0 {
+                    m.memory.finish_watch();
+                }
+            }
             let kind = match result {
                 Ok(RunOutcome::Parked | RunOutcome::ReachedStop) => {
                     m.state.eip = self.park;
@@ -938,7 +962,7 @@ impl Engine for Cpu {
             json(&format!(
                 "{} fp_exhaustive_budget_exceeded: {} owner_retired: {} retired: {} worker_retired: {} whole_worker_jobs: {}",
                 self.inner.diagnostics(),
-                crate::translate::opt::front::passes::exhaustive_budget_exceeded(),
+                self.inner.exhaustive_budget_exceeded(),
                 self.retired - self.inner.worker_retired(),
                 self.retired,
                 self.inner.worker_retired(),

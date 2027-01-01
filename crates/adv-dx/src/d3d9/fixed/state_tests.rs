@@ -96,8 +96,9 @@ mod state_tests {
         let mut env = env(&mut machine);
         let (pointer, _, _, _) = super::super::super::tests::setup(&mut env);
         let this = GuestPtr::new(pointer);
-        let initial = device(&env, pointer).unwrap().hot.borrow().versions;
-        let sampler = device(&env, pointer).unwrap().hot.borrow().fixed.sampler[&5];
+        let initial = env.with_service_env(|e| device(e, pointer).unwrap().hot.borrow().versions);
+        let sampler =
+            env.with_service_env(|e| device(e, pointer).unwrap().hot.borrow().fixed.sampler[&5]);
         for _ in 0..2 {
             assert_eq!(call(&mut env, set_render_ABI, &[pointer, 22, 3]), 0);
             assert_eq!(call(&mut env, set_stage_ABI, &[pointer, 1, 11, 1]), 0);
@@ -108,7 +109,7 @@ mod state_tests {
             assert_eq!(vertex_constant(&mut env, pointer, 3, &[0; 16]), 0);
         }
         assert_eq!(
-            device(&env, pointer).unwrap().hot.borrow().versions,
+            env.with_service_env(|e| device(e, pointer).unwrap().hot.borrow().versions),
             initial
         );
         assert_eq!(stateblocks::begin(&mut env, this), 0);
@@ -117,7 +118,7 @@ mod state_tests {
         assert_eq!(stateblocks::end(&mut env, this, GuestPtr::new(DATA)), 0);
         let block = GuestPtr::new(env.cpu.read_u32(DATA).unwrap());
         assert_eq!(
-            device(&env, pointer).unwrap().hot.borrow().versions,
+            env.with_service_env(|e| device(e, pointer).unwrap().hot.borrow().versions),
             initial
         );
         let bits = [0x8000_0000u32, 0x7fc0_1234, 0, 0];
@@ -125,21 +126,21 @@ mod state_tests {
             vertex_constant(&mut env, pointer, 3, bytemuck::cast_slice(&bits)),
             0
         );
-        let changed = device(&env, pointer).unwrap().hot.borrow().versions;
+        let changed = env.with_service_env(|e| device(e, pointer).unwrap().hot.borrow().versions);
         assert_eq!(changed[13], initial[13] + 1);
         assert_eq!(
             vertex_constant(&mut env, pointer, 3, bytemuck::cast_slice(&bits)),
             0
         );
         assert_eq!(
-            device(&env, pointer).unwrap().hot.borrow().versions,
+            env.with_service_env(|e| device(e, pointer).unwrap().hot.borrow().versions),
             changed
         );
         assert_eq!(call(&mut env, set_render_ABI, &[pointer, 22, 1]), 0);
         assert_eq!(call(&mut env, set_render_ABI, &[pointer, 14, 0]), 0);
         assert_eq!(stateblocks::apply(&mut env, block), 0);
-        let d = device(&env, pointer).unwrap();
-        let restored = {
+        let restored = env.with_service_env(|e| {
+            let d = device(e, pointer).unwrap();
             let hot = d.hot.borrow();
             assert_eq!(hot.fixed.render[&22], 3);
             assert_eq!(hot.fixed.render[&14], 0, "uncaptured state is retained");
@@ -148,10 +149,10 @@ mod state_tests {
                 [0; 4]
             );
             hot.versions
-        };
+        });
         assert_eq!(stateblocks::apply(&mut env, block), 0);
         assert_eq!(
-            device(&env, pointer).unwrap().hot.borrow().versions,
+            env.with_service_env(|e| device(e, pointer).unwrap().hot.borrow().versions),
             restored
         );
     }
@@ -172,28 +173,32 @@ mod state_tests {
             0
         );
         let block = env.cpu.read_u32(DATA).unwrap();
-        let key = device(&env, pointer).unwrap().hot.borrow().fixed.key();
+        let key = env.with_service_env(|e| device(e, pointer).unwrap().hot.borrow().fixed.key());
         assert_eq!(vertex_constant(&mut env, pointer, 0, &[0x3f; 16]), 0);
         assert_eq!(
             super::super::shaders::stateblocks::apply(&mut env, GuestPtr::new(block)),
             0
         );
-        {
-            let d = device(&env, pointer).unwrap();
+        env.with_service_env(|e| {
+            let d = device(e, pointer).unwrap();
             let hot = d.hot.borrow();
             assert_eq!(hot.fixed.cached_key(), Some(key));
             assert_eq!(hot.shaders.vertex_constants.floats[0], [0.; 4]);
-        }
+        });
         assert_eq!(call(&mut env, set_render_ABI, &[pointer, 22, 1]), 0);
-        device(&env, pointer).unwrap().hot.borrow().fixed.key();
+        env.with_service_env(|e| {
+            device(e, pointer).unwrap().hot.borrow().fixed.key();
+        });
         assert_eq!(
             super::super::shaders::stateblocks::apply(&mut env, GuestPtr::new(block)),
             0
         );
-        let d = device(&env, pointer).unwrap();
-        let hot = d.hot.borrow();
-        assert_eq!(hot.fixed.cached_key(), None);
-        assert_eq!(hot.fixed.key(), key);
+        env.with_service_env(|e| {
+            let d = device(e, pointer).unwrap();
+            let hot = d.hot.borrow();
+            assert_eq!(hot.fixed.cached_key(), None);
+            assert_eq!(hot.fixed.key(), key);
+        });
     }
 
     #[test]
@@ -413,13 +418,16 @@ mod state_tests {
         let mut machine = machine();
         let mut env = env(&mut machine);
         gpu(&mut env);
-        let (factory, _) = object(
-            &mut env,
-            "IDirect3D9",
-            IID_FACTORY,
-            Payload::Factory(Dialect::D3D9),
-        )
-        .unwrap();
+        let (factory, _) = env
+            .with_service_env(|e| {
+                object(
+                    e,
+                    "IDirect3D9",
+                    IID_FACTORY,
+                    Payload::Factory(Dialect::D3D9),
+                )
+            })
+            .unwrap();
         let parameters = GuestPtr::new(DATA + 0x100);
         parameters
             .write(
@@ -495,16 +503,11 @@ mod state_tests {
                         call(&mut env, set_render_ABI, &[pointer, 161, last_pixel]),
                         0
                     );
-                    let draw = prepare(
-                        &mut env,
-                        pointer,
-                        2,
-                        1,
-                        GuestPtr::new(vertices),
-                        stride,
-                        None,
-                    )
-                    .unwrap();
+                    let draw = env
+                        .with_service_env(|e| {
+                            prepare(e, pointer, 2, 1, u64::from(vertices), stride, None)
+                        })
+                        .unwrap();
                     assert_eq!(draw.state.last_pixel, last_pixel != 0);
                     for vertex in draw.vertices.iter() {
                         assert_eq!(vertex.color, [128. / 255., 64. / 255., 32. / 255., 1.]);
@@ -523,8 +526,8 @@ mod state_tests {
             }
         }
         assert_eq!(call(&mut env, end_scene_ABI, &[pointer]), 0);
-        assert_eq!(release(&mut env, pointer), 0);
-        assert_eq!(release(&mut env, factory), 0);
+        assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
+        assert_eq!(env.with_service_env(|e| release(e, factory)), 0);
         assert_eq!(env.sys.objects.object_count(), 0);
         assert!(env.ext.get::<Surfaces>().targets.is_empty());
     }
@@ -536,13 +539,16 @@ mod state_tests {
         let mut machine = machine();
         let mut env = env(&mut machine);
         gpu(&mut env);
-        let (factory, _) = object(
-            &mut env,
-            "IDirect3D9",
-            IID_FACTORY,
-            Payload::Factory(Dialect::D3D9),
-        )
-        .unwrap();
+        let (factory, _) = env
+            .with_service_env(|e| {
+                object(
+                    e,
+                    "IDirect3D9",
+                    IID_FACTORY,
+                    Payload::Factory(Dialect::D3D9),
+                )
+            })
+            .unwrap();
         let parameters = GuestPtr::new(DATA + 0x100);
         let present = D3DPRESENT_PARAMETERS {
             BackBufferWidth: 16,
@@ -614,7 +620,9 @@ mod state_tests {
             } else {
                 assert_eq!(call(&mut env, set_fvf_ABI, &[pointer, fvf]), 0);
             }
-            let draw = prepare(&mut env, pointer, 4, 1, GuestPtr::new(vertices), 28, None).unwrap();
+            let draw = env
+                .with_service_env(|e| prepare(e, pointer, 4, 1, u64::from(vertices), 28, None))
+                .unwrap();
             let p = draw.programmable.as_ref().unwrap();
             decoded.push(
                 (0..3)
@@ -627,12 +635,12 @@ mod state_tests {
         assert_eq!(decoded[0][0][2], [0.25, 0.75, 0., 1.]);
         assert_eq!(call(&mut env, end_scene_ABI, &[pointer]), 0);
         // Reset restores the default (no declaration) and drops the binding.
-        assert_eq!(release(&mut env, decl), 0);
+        assert_eq!(env.with_service_env(|e| release(e, decl)), 0);
         assert_eq!(call(&mut env, reset_ABI, &[pointer, parameters.addr()]), 0);
         assert_eq!(declaration::get(&mut env, this, output), 0);
         assert_eq!(output.read(env.cpu).unwrap(), 0);
-        assert_eq!(release(&mut env, pointer), 0);
-        assert_eq!(release(&mut env, factory), 0);
+        assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
+        assert_eq!(env.with_service_env(|e| release(e, factory)), 0);
         assert_eq!(env.sys.objects.object_count(), 0);
     }
 }
@@ -659,14 +667,24 @@ mod fixed_completion {
         m.ext.insert(StencilTarget(target.clone()));
         let mut e = env(&mut m);
         let (pointer, owner, _, back) = crate::d3d9::tests::setup(&mut e);
-        if let Some(Payload::Resource(r)) = com(&e).get_identity_mut(&mut e.sys.objects, back) {
+        if let Some(Payload::Resource(r)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut e.sys.objects, back)
+        {
             r.surface = Some(1);
             r.desc.Format = 21;
             r.desc.Pool = 0;
             r.desc.Width = 16;
             r.desc.Height = 12;
         }
-        if let Some(Payload::Device(d)) = com(&e).get_identity_mut(&mut e.sys.objects, owner) {
+        if let Some(Payload::Device(d)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut e.sys.objects, owner)
+        {
             d.hot.borrow_mut().scene = true;
             d.render_target = Some(back);
         }
@@ -674,14 +692,17 @@ mod fixed_completion {
             |ext, key| (key == 1).then(|| ext.get::<StencilTarget>().0.clone());
         e.ext.get_mut::<State>().gpu = Some(gpu);
         assert_eq!(
-            crate::d3d9::capabilities::caps(&e).unwrap().MaxActiveLights,
+            e.with_service_env(|e| crate::d3d9::capabilities::caps(e).unwrap().MaxActiveLights),
             8
         );
         assert_eq!(set_render(&mut e, GuestPtr::new(pointer), 22, 1), 0);
         (m, pointer, target)
     }
     fn store<T: bytemuck::Pod>(e: &mut Env<'_>, value: T) -> GuestPtr<T> {
-        let p = GuestPtr::new(alloc(e, std::mem::size_of::<T>() as u32).unwrap());
+        let p = GuestPtr::new(
+            e.with_service_env(|e| alloc(e, std::mem::size_of::<T>() as u32))
+                .unwrap(),
+        );
         p.write(e.cpu, value).unwrap();
         p
     }
@@ -706,38 +727,46 @@ mod fixed_completion {
             .get_mut::<State>()
             .tables
             .insert("IDirect3DTexture9", 0);
-        let owner = com(e).identity::<Payload>(&e.sys.objects, pointer).unwrap();
-        let (texture, _) = resources::make(
-            e,
-            Resource {
-                pointer: 0,
-                device: owner,
-                kind: resources::Kind::Texture,
-                desc: adv_abi::types::D3DSURFACE_DESC {
-                    Pool: 0,
-                    Type: 3,
-                    Format: 21,
-                    Width: 1,
-                    Height: 1,
-                    ..Default::default()
-                },
-                depth: None,
-                surface: Some(2),
-                storage: 0,
-                common: resources::Common::default(),
-                auto_filter: 2,
-                owns_surface: false,
-                back_buffer: None,
-                lockable: false,
-                lock: None,
-                offscreen_shadow: None,
-                container: None,
-                levels: Vec::new(),
-                level: 0,
-                lod: 0,
-            },
-        )
-        .unwrap();
+        let owner = e
+            .ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.sys.objects, pointer.into())
+            .unwrap();
+        let (texture, _) = e
+            .with_service_env(|e| {
+                resources::make(
+                    e,
+                    Resource {
+                        pointer: 0,
+                        device: owner,
+                        kind: resources::Kind::Texture,
+                        desc: adv_abi::types::D3DSURFACE_DESC {
+                            Pool: 0,
+                            Type: 3,
+                            Format: 21,
+                            Width: 1,
+                            Height: 1,
+                            ..Default::default()
+                        },
+                        depth: None,
+                        surface: Some(2),
+                        storage: 0,
+                        common: resources::Common::default(),
+                        auto_filter: 2,
+                        owns_surface: false,
+                        back_buffer: None,
+                        lockable: false,
+                        lock: None,
+                        offscreen_shadow: None,
+                        container: None,
+                        levels: Vec::new(),
+                        level: 0,
+                        lod: 0,
+                    },
+                )
+            })
+            .unwrap();
         e.ext.get_mut::<State>().provider.target = |ext, key| match key {
             1 => Some(ext.get::<StencilTarget>().0.clone()),
             2 => Some(ext.get::<TextureTarget>().0.clone()),
@@ -769,7 +798,9 @@ mod fixed_completion {
         count: u32,
     ) -> [u8; 4] {
         assert_eq!(set_fvf(e, GuestPtr::new(pointer), fvf), 0);
-        let data = alloc(e, std::mem::size_of_val(words) as u32).unwrap();
+        let data = e
+            .with_service_env(|e| alloc(e, std::mem::size_of_val(words) as u32))
+            .unwrap();
         e.cpu.write(data, bytemuck::cast_slice(words)).unwrap();
         assert!(matches!(
             draw_up(
@@ -820,7 +851,7 @@ mod fixed_completion {
             .unwrap();
         let blank = Some([0., 0., 0., 1.]);
         light(&mut e, pointer, 3, [0.5, 0.25, 0.125]);
-        let world_matrix = current(&e, pointer).unwrap().transforms[0];
+        let world_matrix = e.with_service_env(|e| current(e, pointer).unwrap().transforms[0]);
         let world = store(&mut e, world_matrix);
         let mut matrix = world.read(e.cpu).unwrap();
         matrix[12] = 0.125;
@@ -898,72 +929,84 @@ mod fixed_completion {
                 bytes.extend_from_slice(bytemuck::cast_slice(record));
                 bytes.extend_from_slice(&[0xa5][..padding]);
             }
-            let data = alloc(&mut e, bytes.len() as u32).unwrap();
+            let data = e
+                .with_service_env(|e| alloc(e, bytes.len() as u32))
+                .unwrap();
             e.cpu.write(data, &bytes).unwrap();
-            let draw = prepare(
-                &mut e,
-                pointer,
-                if point { 1 } else { 4 },
-                1,
-                GuestPtr::new(data),
-                stride,
-                None,
-            )
-            .unwrap();
-            let f = current(&e, pointer).unwrap();
-            let v = draw.state.viewport;
-            let lights = active(&f).unwrap();
-            let normal_matrix = normal_matrix(&f);
-            let decoded: Vec<_> = input
-                .iter()
-                .map(|&raw| {
-                    let [x, y, z, rhw] = raw;
-                    let (position, eye) = if transformed {
-                        let w = 1. / rhw;
-                        (
-                            [
-                                (((x + 0.5 - v.x) / v.width) * 2. - 1.) * w,
-                                (1. - ((y + 0.5 - v.y) / v.height) * 2.) * w,
-                                z * w,
-                                w,
-                            ],
-                            [0.; 4],
-                        )
-                    } else {
-                        let eye = row(row(raw, &f.transforms[0]), &f.transforms[1]);
-                        let mut position = row(eye, &f.transforms[2]);
-                        position[0] += position[3] / v.width;
-                        position[1] -= position[3] / v.height;
-                        (position, eye)
-                    };
-                    let diffuse = crate::fixed::tnl::color(color);
-                    let color = if lit {
-                        illuminate(
-                            &f,
-                            &lights,
-                            eye,
-                            [0., 0., -1.],
-                            &normal_matrix,
-                            Some(diffuse),
-                            Some(crate::fixed::tnl::color(highlight)),
-                        )
-                        .0
-                    } else {
-                        diffuse
-                    };
-                    Vertex {
-                        position,
-                        color,
-                        uv: [0.25, 0.75],
-                    }
+            let draw = e
+                .with_service_env(|e| {
+                    prepare(
+                        e,
+                        pointer,
+                        if point { 1 } else { 4 },
+                        1,
+                        u64::from(data),
+                        stride,
+                        None,
+                    )
                 })
-                .collect();
-            drop(f);
+                .unwrap();
+            let decoded: Vec<_> = e.with_service_env(|e| {
+                let f = current(e, pointer).unwrap();
+                let v = draw.state.viewport;
+                let lights = active(&f).unwrap();
+                let normal_matrix = normal_matrix(&f);
+                input
+                    .iter()
+                    .map(|&raw| {
+                        let [x, y, z, rhw] = raw;
+                        let (position, eye) = if transformed {
+                            let w = 1. / rhw;
+                            (
+                                [
+                                    (((x + 0.5 - v.x) / v.width) * 2. - 1.) * w,
+                                    (1. - ((y + 0.5 - v.y) / v.height) * 2.) * w,
+                                    z * w,
+                                    w,
+                                ],
+                                [0.; 4],
+                            )
+                        } else {
+                            let eye = row(row(raw, &f.transforms[0]), &f.transforms[1]);
+                            let mut position = row(eye, &f.transforms[2]);
+                            position[0] += position[3] / v.width;
+                            position[1] -= position[3] / v.height;
+                            (position, eye)
+                        };
+                        let diffuse = crate::fixed::tnl::color(color);
+                        let color = if lit {
+                            illuminate(
+                                &f,
+                                &lights,
+                                eye,
+                                [0., 0., -1.],
+                                &normal_matrix,
+                                Some(diffuse),
+                                Some(crate::fixed::tnl::color(highlight)),
+                            )
+                            .0
+                        } else {
+                            diffuse
+                        };
+                        Vertex {
+                            position,
+                            color,
+                            uv: [0.25, 0.75],
+                        }
+                    })
+                    .collect()
+            });
             let mut old = draw.clone();
             old.fixed_vertex = None;
             old.vertices = decoded.clone().into();
-            let bounds = |draw| {
-                recording::damage::bounds(&e, device(&e, pointer).unwrap(), &Operation::Draw(draw))
+            let mut bounds = |draw| {
+                e.with_service_env(|e| {
+                    recording::damage::bounds(
+                        e,
+                        device(e, pointer).unwrap(),
+                        &Operation::Draw(draw),
+                    )
+                })
             };
             if point {
                 let baseline = bounds(old.clone());
@@ -990,6 +1033,7 @@ mod fixed_completion {
             gpu.clear(&reference, blank, None).unwrap();
             gpu.draw_programmable(&target, draw.programmable.as_ref().unwrap(), &draw.state)
                 .unwrap();
+            let v = draw.state.viewport;
             let decoded = if point {
                 let vertex = decoded[0];
                 [
@@ -1319,10 +1363,12 @@ mod fixed_completion {
         for index in 0..8 {
             assert_eq!(light_enable(&mut e, this, index, 1), 0);
         }
-        assert!(active(&current(&e, p).unwrap()).is_ok());
+        assert!(e.with_service_env(|e| active(&current(e, p).unwrap()).is_ok()));
         assert_eq!(light_enable(&mut e, this, u32::MAX, 1), 0);
         assert_eq!(
-            Rejected::from(active(&current(&e, p).unwrap()).unwrap_err()).code,
+            e.with_service_env(
+                |e| Rejected::from(active(&current(e, p).unwrap()).unwrap_err()).code
+            ),
             UNAVAILABLE
         );
     }
@@ -1333,7 +1379,7 @@ mod fixed_completion {
         let mut e = env(&mut m);
         let (p, _, _, _) = crate::d3d9::tests::setup(&mut e);
         let this = GuestPtr::new(p);
-        let mut translation = current(&e, p).unwrap().transforms[0];
+        let mut translation = e.with_service_env(|e| current(e, p).unwrap().transforms[0]);
         translation[12] = 3.;
         let input = store(&mut e, translation);
         assert_eq!(set_transform(&mut e, this, 256, input), 0);
@@ -1400,7 +1446,8 @@ mod fixed_completion {
         l[5..8].fill(1f32.to_bits());
         lp.write(e.cpu, l).unwrap();
         assert_eq!(set_light(&mut e, this, 0xffff_fffe, lp), 0);
-        let mut material = state_map::material_words(current(&e, p).unwrap().material);
+        let mut material =
+            e.with_service_env(|e| state_map::material_words(current(e, p).unwrap().material));
         material[3] = 0.5;
         material[8..11].copy_from_slice(&[0.5, 0.25, 0.125]);
         material[16] = 2.;
@@ -1558,30 +1605,50 @@ mod fixed_completion {
             .unwrap()
             .clear_with_stencil(&attached, Some([0., 0., 0., 1.]), Some(0.6), None)
             .unwrap();
-        let owner = com(&e).identity::<Payload>(&e.sys.objects, p).unwrap();
-        let (_, id) = object(
-            &mut e,
-            "IDirect3DSurface9",
-            resources::IID_SURFACE,
-            Payload::Resource(Resource::new_depth(
-                owner,
-                adv_abi::types::D3DSURFACE_DESC {
-                    Format: 80,
-                    Type: 1,
-                    Usage: 2,
-                    Width: 16,
-                    Height: 12,
-                    ..Default::default()
-                },
-                depth,
-            )),
-        )
-        .unwrap();
-        assert!(com(&e).retain_internal(&mut e.sys.objects, id));
-        com(&e)
+        let owner = e
+            .ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&e.sys.objects, p.into())
+            .unwrap();
+        let (_, id) = e
+            .with_service_env(|e| {
+                object(
+                    e,
+                    "IDirect3DSurface9",
+                    resources::IID_SURFACE,
+                    Payload::Resource(Resource::new_depth(
+                        owner,
+                        adv_abi::types::D3DSURFACE_DESC {
+                            Format: 80,
+                            Type: 1,
+                            Usage: 2,
+                            Width: 16,
+                            Height: 12,
+                            ..Default::default()
+                        },
+                        depth,
+                    )),
+                )
+            })
+            .unwrap();
+        assert!(
+            e.ext
+                .get::<State>()
+                .com
+                .retain_internal(&mut e.sys.objects, id)
+        );
+        e.ext
+            .get::<State>()
+            .com
             .release_identity::<Payload>(&mut e.sys.objects, id)
             .unwrap();
-        if let Some(Payload::Device(d)) = com(&e).get_identity_mut(&mut e.sys.objects, owner) {
+        if let Some(Payload::Device(d)) = e
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut e.sys.objects, owner)
+        {
             d.depth_stencil = Some(id);
         }
         for (state, value) in [(137, 0), (7, 1), (23, 2), (195, 0.25f32.to_bits())] {

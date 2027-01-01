@@ -1,35 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist.ts";
+import { componentForDll, componentName, missingRuntimeComponent } from "./redist.ts";
 
-test("componentForDll matches VC140 MFC modules regardless of case", () => {
-  assert.deepEqual(componentForDll("mfc140u.dll"), {
-    id: "vc140-mfc",
-    name: "Microsoft Visual C++ 2015–2022",
-    dll: "mfc140u.dll",
-  });
-  assert.deepEqual(componentForDll("MFC140.DLL"), {
-    id: "vc140-mfc",
-    name: "Microsoft Visual C++ 2015–2022",
-    dll: "MFC140.DLL",
-  });
+const mfc = { id: "vc140-mfc", name: "Microsoft Visual C++ 2015–2022" };
+const mono = { id: "wine-mono", name: "Wine Mono" };
+
+// spec: HOST-LIB-9
+test("componentForDll matches the modules of a component regardless of case", () => {
+  assert.deepEqual(componentForDll("mfc140u.dll"), { ...mfc, dll: "mfc140u.dll" });
+  assert.deepEqual(componentForDll("MFC140.DLL"), { ...mfc, dll: "MFC140.DLL" });
+  assert.deepEqual(componentForDll(" MSCOREE.DLL "), { ...mono, dll: "MSCOREE.DLL" });
   assert.equal(componentForDll("vcruntime140.dll"), null);
   assert.equal(componentForDll("d3d11.dll"), null);
 });
 
-test("missingRuntimeComponent parses host missing_dll errors", () => {
-  assert.deepEqual(missingRuntimeComponent("missing_dll:mfc140u.dll"), {
-    id: "vc140-mfc",
-    name: "Microsoft Visual C++ 2015–2022",
-    dll: "mfc140u.dll",
-  });
-  assert.equal(missingRuntimeComponent("missing_dll:mscoree.dll"), null);
-  assert.equal(missingRuntimeComponent("missing_dll:unknown.dll"), null);
-  assert.equal(missingRuntimeComponent("other error"), null);
+// spec: HOST-LIB-9, HOST-LIB-18
+test("missingRuntimeComponent reads the host errors that name a component", () => {
+  assert.deepEqual(missingRuntimeComponent("missing_dll:mfc140u.dll"), { ...mfc, dll: "mfc140u.dll" });
+  assert.deepEqual(missingRuntimeComponent("missing_dll:mscoree.dll"), { ...mono, dll: "mscoree.dll" });
+  const wide = { id: "wine-x64", name: "Wine x86_64" };
+  assert.deepEqual(missingRuntimeComponent("missing_component:wine-x64"), wide);
+  assert.deepEqual(missingRuntimeComponent("missing_component:wine-mono: this program needs it"), mono);
+  assert.deepEqual(missingRuntimeComponent("missing_component:wine-x64: this program needs it"), wide);
+  for (const other of [
+    "missing_dll:unknown.dll",
+    "missing_component:unknown",
+    "missing_component:wine-x64-other",
+    "failed: missing_component:wine-x64",
+    "other error",
+  ]) assert.equal(missingRuntimeComponent(other), null, other);
 });
 
-test("isDotnetRuntimeDll recognizes mscoree.dll regardless of case", () => {
-  assert.equal(isDotnetRuntimeDll("mscoree.dll"), true);
-  assert.equal(isDotnetRuntimeDll(" MSCOREE.DLL "), true);
-  assert.equal(isDotnetRuntimeDll("mfc140u.dll"), false);
+test("componentName falls back to the ID", () => {
+  assert.equal(componentName("wine-mono"), "Wine Mono");
+  assert.equal(componentName("future"), "future");
 });

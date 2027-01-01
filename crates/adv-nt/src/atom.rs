@@ -1,8 +1,7 @@
 //! Global atoms, after Wine's `unix/sync.c`: the server holds the table;
 //! integral atoms (`#123` or a value below 0xc000) never reach it.
 
-use adv_machine::{Env, Outcome};
-
+use crate::host::{Host, Reply};
 use crate::object::{write_bytes, write_u32};
 use crate::protocol::{
     AddAtomRequest, DeleteAtomRequest, FindAtomRequest, GetAtomInformationRequest,
@@ -20,9 +19,9 @@ const NAME: u32 = 6;
 
 /// The integral atom `name` (a pointer below 0x10000, or `#` and digits)
 /// stands for, or `None` for a string atom.
-fn integral(env: &Env<'_>, name: u32, length: u32) -> Result<Option<u16>, Error> {
+fn integral(env: &impl Host, name: u64, length: u32) -> Result<Option<u16>, Error> {
     if name >> 16 == 0 {
-        return match name {
+        return match name as u32 {
             1..MAXINTATOM => Ok(Some(name as u16)),
             _ => Err(status::INVALID_PARAMETER.into()),
         };
@@ -31,9 +30,7 @@ fn integral(env: &Env<'_>, name: u32, length: u32) -> Result<Option<u16>, Error>
         return Err(status::OBJECT_NAME_INVALID.into());
     }
     let mut bytes = vec![0; length as usize / 2 * 2];
-    env.cpu
-        .read(name, &mut bytes)
-        .map_err(|_| status::ACCESS_VIOLATION)?;
+    env.load(name, &mut bytes)?;
     let text: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
@@ -63,7 +60,7 @@ fn integral(env: &Env<'_>, name: u32, length: u32) -> Result<Option<u16>, Error>
 }
 
 /// NtAddAtom(*name, length, *atom)
-pub fn add(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn add<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     lookup(env, args, |env, name| {
         let mut request = AddAtomRequest::default();
         let (reply, _) = server::request(env, &mut request, &[name], &mut [])?;
@@ -73,7 +70,7 @@ pub fn add(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtFindAtom(*name, length, *atom)
-pub fn find(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn find<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     lookup(env, args, |env, name| {
         let mut request = FindAtomRequest::default();
         let (reply, _) = server::request(env, &mut request, &[name], &mut [])?;
@@ -83,22 +80,21 @@ pub fn find(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// Stores the atom of `name`, integral or as `server` finds it.
-fn lookup(
-    env: &mut Env<'_>,
-    args: &[u32],
-    server: impl FnOnce(&mut Env<'_>, &[u8]) -> Result<u32, Error>,
-) -> Outcome {
+fn lookup<H: Host>(
+    env: &mut H,
+    args: &[u64],
+    server: impl FnOnce(&mut H, &[u8]) -> Result<u32, Error>,
+) -> Reply<H> {
     let &[name, length, atom] = args else {
         unreachable!()
     };
+    let length = length as u32;
     status::finish((|| {
         let value = match integral(env, name, length)? {
             Some(value) => value,
             None => {
                 let mut bytes = vec![0; length as usize];
-                env.cpu
-                    .read(name, &mut bytes)
-                    .map_err(|_| status::ACCESS_VIOLATION)?;
+                env.load(name, &mut bytes)?;
                 server(env, &bytes)? as u16
             }
         };
@@ -107,13 +103,13 @@ fn lookup(
 }
 
 /// NtDeleteAtom(atom)
-pub fn delete(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    let atom = args[0] & 0xffff;
+pub fn delete<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let atom = args[0] as u32 & 0xffff;
     if atom == 0 {
-        return Outcome::Return(status::INVALID_HANDLE);
+        return status::done(status::INVALID_HANDLE);
     }
     if atom < MAXINTATOM {
-        return Outcome::Return(status::SUCCESS);
+        return status::done(status::SUCCESS);
     }
     let mut request = DeleteAtomRequest {
         atom,
@@ -126,16 +122,17 @@ pub fn delete(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtQueryInformationAtom(atom, class, *info, size, *returned)
-pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[atom, class, info, size, returned] = args else {
         unreachable!()
     };
+    let [atom, class, size] = [atom, class, size].map(|arg| arg as u32);
     let atom = atom & 0xffff;
     if class != ATOM_BASIC_INFORMATION {
-        return Outcome::Return(INVALID_INFO_CLASS);
+        return status::done(INVALID_INFO_CLASS);
     }
     if size < BASIC_SIZE {
-        return Outcome::Return(status::INVALID_PARAMETER);
+        return status::done(status::INVALID_PARAMETER);
     }
     // ATOM_BASIC_INFORMATION: ReferenceCount, Pinned, NameLength, Name.
     let capacity = size - BASIC_SIZE;
@@ -150,7 +147,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 name.truncate(fits);
                 name.push(0);
                 let bytes: Vec<u8> = name.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-                write_bytes(env, info + NAME, &bytes)?;
+                write_bytes(env, info + u64::from(NAME), &bytes)?;
                 length = 2 * (name.len() as u32 - 1);
             }
             let result = if capacity == 0 {
@@ -178,7 +175,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             } else {
                 name.truncate(size);
                 name.extend_from_slice(&[0, 0]);
-                write_bytes(env, info + NAME, &name)?;
+                write_bytes(env, info + u64::from(NAME), &name)?;
                 (
                     reply.count,
                     reply.pinned,
@@ -199,7 +196,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         Ok(result)
     })();
     match result {
-        Ok(result) => Outcome::Return(result),
+        Ok(result) => status::done(result),
         Err(error) => status::finish(Err(error)),
     }
 }

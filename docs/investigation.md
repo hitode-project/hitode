@@ -175,6 +175,18 @@ python3 tools/performance/play_session.py --wine <dist> --binary <runner> --exe 
 
 - `at` is seconds since launch. Coordinates refer to the guest canvas.
   Keep resolution and window mode fixed. A slower build may miss timed input.
+- For Ctrl skipping, measure time between the same two story events. Pick
+  distinct, repeatable pictures and take each `frame_fnv1a64` from a
+  headless `report`. On either guest width, `await-frame START 30000`
+  freezes at the start. Then `await-frame END 30000 hold 17` resumes
+  with Ctrl down and releases it at the end. Use the second receipt's
+  `elapsed_us` for wall time. Verify both frozen pictures, discard misses
+  and compare the same route. Frame counts do not measure story progress.
+  Report the receipt's `check_us` alongside elapsed time. It measures
+  readback and matching during this interval. Use `probes` to avoid a
+  full hash on obvious mismatches. The report's `scene_gate` gives
+  cumulative costs. Send
+  `resume` to continue or `close` to finish.
 - Add `checkpoint` to save the picture and report, and `reset_metrics` to
   start a measurement interval. Keep path-free scenarios in `tools/performance/scenarios/`.
 - Use `--mode hidden --audio --mute-audio` without capture or trace for the

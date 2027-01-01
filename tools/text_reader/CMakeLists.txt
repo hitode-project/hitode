@@ -5,21 +5,37 @@ project(LunaHook LANGUAGES CXX RC)
 # and the dated adaptation notice with the reader in every distribution.
 set(upstream_revision "1cafa7beee2548a8ad82ff26151bab092378fc88")
 
-if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(FATAL_ERROR "Use the MSVC x86 developer shell.")
+if(NOT MSVC OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(X86|x64)$")
+    message(FATAL_ERROR "Use the MSVC x86 or x64 developer shell.")
 endif()
-set(LUNAHOOK_ROOT "" CACHE PATH "Upstream NativeImpl/LunaHook directory")
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(bits 64)
+    set(arch x86_64)
+    set(license_dir share/hitode/licenses/LunaHook64)
+    # Build directly from the source archive that accompanies the Win64 layer.
+    set(LUNATRANSLATOR_ARCHIVE "" CACHE FILEPATH "Pinned LunaTranslator tar.gz")
+    file(SHA256 "${LUNATRANSLATOR_ARCHIVE}" digest)
+    if(NOT digest STREQUAL "668a1b169e7bd5c00a6fd62ca1bea0381fad534d8937c0985a4d2986ecbe38d1")
+        message(FATAL_ERROR "Expected the LunaTranslator archive for ${upstream_revision}.")
+    endif()
+    file(ARCHIVE_EXTRACT INPUT "${LUNATRANSLATOR_ARCHIVE}" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+    set(LUNAHOOK_ROOT "${CMAKE_CURRENT_BINARY_DIR}/LunaTranslator-${upstream_revision}/src/NativeImpl/LunaHook")
+    install(FILES "${LUNATRANSLATOR_ARCHIVE}" DESTINATION ${license_dir} RENAME LunaTranslator.tar.gz)
+    set(tables_pattern "^(charset_default |compound_chars_default |charset_IwakuraAria |charset_9 )")
+else()
+    set(bits 32)
+    set(arch i386)
+    set(license_dir share/hitode/licenses/LunaHook)
+    set(LUNAHOOK_ROOT "" CACHE PATH "Upstream NativeImpl/LunaHook directory")
+    set(tables_pattern "^(PiAS |thfont |kizfont |sizfont |charset_default |charset_Robotics_Notes_|charset_SG|compound_chars_)")
+endif()
 set(hook "${LUNAHOOK_ROOT}/LunaHook")
-file(GLOB engines CONFIGURE_DEPENDS "${hook}/engine32/*.cpp")
-# Light.vn has read-only functions selected below. Bakin requires a CLR helper.
-list(REMOVE_ITEM engines "${hook}/engine32/Lightvn.cpp" "${hook}/engine32/Bakin.cpp")
+file(GLOB engines CONFIGURE_DEPENDS "${hook}/engine${bits}/*.cpp")
 
-# Keep the upstream resource IDs for PiAS, early Leaf and the x86 MAGES
-# decoders. Scripts and tables for other platforms stay out of the DLL.
+# Keep the upstream resource IDs for the selected PC decoders.
 set(resources "${hook}/resource/resource.rc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${resources}")
-file(STRINGS "${resources}" tables REGEX
-    "^(PiAS |thfont |kizfont |sizfont |charset_default |charset_Robotics_Notes_|charset_SG|compound_chars_)")
+file(STRINGS "${resources}" tables REGEX "${tables_pattern}")
 string(JOIN "\n" tables ${tables})
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/tables.rc" CONTENT "@tables@\n" @ONLY)
 
@@ -41,7 +57,14 @@ function(section output input begin end)
     file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}" CONTENT "@selected@" @ONLY)
 endfunction()
 
-section(lightvn.inc engine32/Lightvn.cpp "namespace\n{\n\tbool _1()" "bool Lightvn::attach_function()")
+if(bits EQUAL 64)
+    list(APPEND engines "${hook}/engines/python/python3.cpp")
+else()
+    # Light.vn has read-only functions selected below. Bakin requires a CLR helper.
+    list(REMOVE_ITEM engines "${hook}/engine32/Lightvn.cpp" "${hook}/engine32/Bakin.cpp")
+    list(APPEND engines "${hook}/util/disasm/disasm.cc")
+    section(lightvn.inc engine32/Lightvn.cpp "namespace\n{\n\tbool _1()" "bool Lightvn::attach_function()")
+endif()
 section(renpy.inc engines/python/python.cpp "void RenpyCommonFilter(" "\nnamespace")
 section(ppsspp.inc emulators/ppsspp.cpp "struct PPSSPPFunction" "#if 0")
 section(v8_filter.inc engines/v8/v8.cpp "#define MAGIC_SEND" "namespace\n{\n\tbool useclipboard")
@@ -63,13 +86,12 @@ add_library(LunaHook MODULE
     ${hook}/engines/python/python2.cpp
     guest.cpp
     ${engines}
-    ${hook}/enginecollection32.cpp
+    ${hook}/enginecollection${bits}.cpp
     ${hook}/enginecontrol.cpp
     ${hook}/engines/lua/lua51.cpp
     ${hook}/engines/mages/mages.cpp
     ${hook}/engines/mages/readString.cpp
     ${hook}/engines/pchooks/pchooks.cpp
-    ${hook}/util/disasm/disasm.cc
     ${hook}/util/dyncodec/dynsjis.cc
     ${hook}/util/dyncodec/dynsjiscodec.cc
     ${hook}/util/ithsys/ithsys.cc
@@ -85,7 +107,7 @@ target_include_directories(LunaHook PRIVATE
     ${LUNAHOOK_ROOT} ${LUNAHOOK_ROOT}/include ${hook} ${hook}/util ${hook}/engines)
 target_compile_features(LunaHook PRIVATE cxx_std_17)
 target_compile_definitions(LunaHook PRIVATE BUILD_HOOK=1 UNICODE _UNICODE)
-set_target_properties(LunaHook PROPERTIES OUTPUT_NAME "LunaHook32" MSVC_RUNTIME_LIBRARY MultiThreaded)
+set_target_properties(LunaHook PROPERTIES OUTPUT_NAME "LunaHook${bits}" MSVC_RUNTIME_LIBRARY MultiThreaded)
 string(REPLACE "/O2" "/O1" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
 # MSVC uses source paths when naming anonymous namespaces, which can
 # otherwise change the link order across build directories.
@@ -98,8 +120,8 @@ target_precompile_headers(LunaHook PRIVATE guest.h)
 target_link_libraries(LunaHook PRIVATE Version Shlwapi Psapi)
 target_link_options(LunaHook PRIVATE /OPT:REF /Brepro)
 install(TARGETS LunaHook
-    RUNTIME DESTINATION lib/wine/i386-windows
-    LIBRARY DESTINATION lib/wine/i386-windows)
+    RUNTIME DESTINATION lib/wine/${arch}-windows
+    LIBRARY DESTINATION lib/wine/${arch}-windows)
 
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/NOTICE.json" CONTENT [=[
 {
@@ -109,10 +131,10 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/NOTICE.json" CONTENT [=[
   "attribution": "HIllya51 and the LunaTranslator contributors. Upstream credits include Artikash/Textractor.",
   "downloadLocation": "https://github.com/HIllya51/LunaTranslator/archive/@upstream_revision@.tar.gz",
   "configuration": "tools/text_reader/CMakeLists.txt",
-  "note": "Hitode contributors modified LunaHook32.dll on 2026-12-19 to use a read-only guest registry, callbacks and the upstream PiAS, Leaf and MAGES character tables. Distributed under GPLv3 without warranty. See LICENSE."
+  "note": "Hitode contributors modified LunaHook@bits@.dll on 2027-01-01 to use a read-only guest registry, callbacks and upstream character tables. Distributed under GPLv3 without warranty. See LICENSE."
 }
 ]=] @ONLY)
 # The adapter sources go with the DLL they built.
 install(FILES "${LUNAHOOK_ROOT}/../../../LICENSE" "${CMAKE_CURRENT_BINARY_DIR}/NOTICE.json"
     CMakeLists.txt engines.cpp guest.cpp guest.h runtime.h
-    DESTINATION share/hitode/licenses/LunaHook)
+    DESTINATION ${license_dir})

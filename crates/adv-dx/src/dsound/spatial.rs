@@ -35,8 +35,11 @@ impl Vector {
             f32::from_bits(words[2]),
         )
     }
-    fn words(self) -> [u32; 3] {
+    pub(super) fn words(self) -> [u32; 3] {
         [self.x.to_bits(), self.y.to_bits(), self.z.to_bits()]
+    }
+    pub(super) fn to_array(self) -> [f32; 3] {
+        [self.x, self.y, self.z]
     }
     pub(super) fn read(cpu: &dyn Guest, at: u32) -> Result<Self, String> {
         let word = |i: u32| cpu.read_u32(at + i * 4).map_err(|e| e.to_string());
@@ -121,6 +124,40 @@ impl Default for Listener {
 }
 
 impl Listener {
+    pub(super) fn from_words(words: [u32; 16]) -> Self {
+        Self {
+            position: Vector::from_words([words[1], words[2], words[3]]),
+            velocity: Vector::from_words([words[4], words[5], words[6]]),
+            front: Vector::from_words([words[7], words[8], words[9]]),
+            top: Vector::from_words([words[10], words[11], words[12]]),
+            distance_factor: f32::from_bits(words[13]),
+            rolloff_factor: f32::from_bits(words[14]),
+            doppler_factor: f32::from_bits(words[15]),
+        }
+    }
+    pub(super) fn to_words(self) -> [u32; 15] {
+        let p = self.position.words();
+        let v = self.velocity.words();
+        let f = self.front.words();
+        let t = self.top.words();
+        [
+            p[0],
+            p[1],
+            p[2],
+            v[0],
+            v[1],
+            v[2],
+            f[0],
+            f[1],
+            f[2],
+            t[0],
+            t[1],
+            t[2],
+            self.distance_factor.to_bits(),
+            self.rolloff_factor.to_bits(),
+            self.doppler_factor.to_bits(),
+        ]
+    }
     pub(super) fn read(cpu: &dyn Guest, at: u32) -> Result<Self, String> {
         let float = |offset: u32| {
             cpu.read_u32(at + offset)
@@ -197,6 +234,42 @@ pub(super) struct Source {
 }
 
 impl Source {
+    pub(super) fn from_words(words: [u32; 16], frequency: u32) -> Self {
+        Self {
+            position: Vector::from_words([words[1], words[2], words[3]]),
+            velocity: Vector::from_words([words[4], words[5], words[6]]),
+            inside_cone: words[7],
+            outside_cone: words[8],
+            cone: Vector::from_words([words[9], words[10], words[11]]),
+            cone_outside_volume: words[12] as i32,
+            min_distance: f32::from_bits(words[13]),
+            max_distance: f32::from_bits(words[14]),
+            mode: words[15],
+            frequency,
+        }
+    }
+    pub(super) fn to_words(self) -> [u32; 15] {
+        let p = self.position.words();
+        let v = self.velocity.words();
+        let c = self.cone.words();
+        [
+            p[0],
+            p[1],
+            p[2],
+            v[0],
+            v[1],
+            v[2],
+            self.inside_cone,
+            self.outside_cone,
+            c[0],
+            c[1],
+            c[2],
+            self.cone_outside_volume as u32,
+            self.min_distance.to_bits(),
+            self.max_distance.to_bits(),
+            self.mode,
+        ]
+    }
     pub(super) fn new(frequency: u32) -> Self {
         Self {
             position: Vector::default(),

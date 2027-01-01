@@ -123,6 +123,16 @@ static void callback_kinds(void)
     check("bad-window", waveOutOpen(&output,0,&format,(DWORD_PTR)0x123456,0,CALLBACK_WINDOW)==MMSYSERR_INVALPARAM);
     DestroyWindow(window);
 }
+/* spec: WINE-AUD-14 */
+static void clock(void)
+{
+    DWORD start = timeGetTime(), ticks = GetTickCount(), elapsed;
+    Sleep(50);
+    elapsed = timeGetTime() - start;
+    check("time-advances", elapsed >= 49);
+    /* GetTickCount may lag by one of its own periods. */
+    check("time-matches-ticks", abs((int)(elapsed - (GetTickCount() - ticks))) <= 32);
+}
 static void controls(void)
 {
     WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0};
@@ -394,6 +404,7 @@ static void adpcm_streams(void)
 int main(void)
 {
     callback_kinds();
+    clock();
     controls();
     formats();
     named_sound();

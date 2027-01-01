@@ -67,7 +67,9 @@ fn copy_rects(
         Ok(plan) => plan,
         Err(code) => return Outcome::Return(code),
     };
-    let Some(scratch) = alloc(env, std::mem::size_of::<Arguments>() as u32) else {
+    let Some(scratch) =
+        env.with_service_env(|env| alloc(env, std::mem::size_of::<Arguments>() as u32))
+    else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
     let copy = Job {
@@ -80,7 +82,7 @@ fn copy_rects(
     };
     let outcome = entry(env, copy, entries, 0);
     after(env, outcome, move |env, outcome| {
-        free(env, scratch);
+        env.with_service_env(|env| free(env, scratch));
         outcome
     })
 }
@@ -94,17 +96,19 @@ fn plan(
     destination: GuestPtr<()>,
     points: GuestPtr<POINT>,
 ) -> Result<(Route, Vec<Entry>, u32), u32> {
-    let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
-        .filter(|_| device(env, this.addr()).is_some())
-        .ok_or(INVALID)?;
-    let surface = |pointer: GuestPtr<()>| {
-        resources::resource(env, pointer.addr())
-            .filter(|r| r.kind == resources::Kind::Surface && r.device == owner)
-            .map(|r| r.desc)
-            .ok_or(INVALID)
-    };
-    let (from, to) = (surface(source)?, surface(destination)?);
+    let (from, to) = env.with_service_env(|env| {
+        let owner = com(env)
+            .identity::<Payload>(&env.services.objects, this.addr().into())
+            .filter(|_| device(env, this.addr()).is_some())
+            .ok_or(INVALID)?;
+        let surface = |pointer: GuestPtr<()>| {
+            resources::resource(env, pointer.addr())
+                .filter(|r| r.kind == resources::Kind::Surface && r.device == owner)
+                .map(|r| r.desc)
+                .ok_or(INVALID)
+        };
+        Ok::<_, u32>((surface(source)?, surface(destination)?))
+    })?;
     if from.Format != to.Format || (rects.is_null() && count > 1) {
         return Err(INVALID);
     }
@@ -256,22 +260,53 @@ fn entry(env: &mut Env<'_>, copy: Job, entries: Vec<Entry>, index: usize) -> Out
 /// Lock both surfaces and copy the rectangle's rows.
 fn rows(env: &mut Env<'_>, copy: Job, from: Rect) -> Outcome {
     let (source_lock, destination_lock) = (copy.field(40), copy.field(48));
-    let outcome = readback::lock_internal(env, copy.source, source_lock, copy.field(0), READ_ONLY);
+    let from_rect = match copy.field::<RECT>(0).read(env.cpu) {
+        Ok(rect) => Some(rect),
+        Err(_) => return Outcome::Return(INVALID),
+    };
+    let to_rect = match copy.field::<RECT>(16).read(env.cpu) {
+        Ok(rect) => Some(rect),
+        Err(_) => return Outcome::Return(INVALID),
+    };
+    let outcome = crate::run_service_with(env, |env| {
+        readback::lock_op(
+            env,
+            copy.source.addr(),
+            readback::LockOutput::Win32(source_lock),
+            from_rect,
+            READ_ONLY,
+            true,
+        )
+    });
     after(env, outcome, move |env, outcome| {
         if !matches!(outcome, Outcome::Return(0)) {
             return outcome;
         }
-        let outcome =
-            readback::lock_internal(env, copy.destination, destination_lock, copy.field(16), 0);
+        let outcome = crate::run_service_with(env, |env| {
+            readback::lock_op(
+                env,
+                copy.destination.addr(),
+                readback::LockOutput::Win32(destination_lock),
+                to_rect,
+                0,
+                true,
+            )
+        });
         after(env, outcome, move |env, outcome| {
             if !matches!(outcome, Outcome::Return(0)) {
-                let unlocked = readback::unlock_internal(env, copy.source);
+                let unlocked = crate::run_service_with(env, |env| {
+                    readback::unlock_internal(env, copy.source.addr())
+                });
                 return after(env, unlocked, move |_, _| outcome);
             }
             let code = copy_rows(env, copy, from, source_lock, destination_lock);
-            let unlocked = readback::unlock_internal(env, copy.destination);
+            let unlocked = crate::run_service_with(env, |env| {
+                readback::unlock_internal(env, copy.destination.addr())
+            });
             after(env, unlocked, move |env, unlocked| {
-                let source = readback::unlock_internal(env, copy.source);
+                let source = crate::run_service_with(env, |env| {
+                    readback::unlock_internal(env, copy.source.addr())
+                });
                 after(env, source, move |_, source| match (code, unlocked) {
                     (0, Outcome::Return(0)) => source,
                     (0, unlocked) => unlocked,

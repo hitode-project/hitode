@@ -1,6 +1,7 @@
 use super::*;
 
 mod raster;
+mod repeat;
 use crate::d3d11::desc::Misc;
 use adv_abi::types::{
     D3D11_BOX, D3D11_INPUT_ELEMENT_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE1D_DESC,
@@ -1042,10 +1043,11 @@ fn destroyed_render_targets_leave_no_recorded_history() {
             .recording
             .tracked()
     };
-    let settled = (0..4).map(|_| frame(&mut machine)).last().unwrap();
+    // Frames that keep changing are not always followed.
+    let settled = (0..4).map(|_| frame(&mut machine)).max().unwrap();
     assert_ne!(settled, 0);
-    for _ in 0..16 {
-        assert_eq!(frame(&mut machine), settled);
+    for _ in 0..32 {
+        assert!(frame(&mut machine) <= settled);
     }
     method(&mut machine, back, 2, &[]);
     assert_eq!(method(&mut machine, chain, 2, &[]), 0);
@@ -1089,10 +1091,174 @@ fn guest_staging_write_uploads_before_the_recorded_copy() {
         let traffic = gpu::traffic(&machine.ext).unwrap();
         assert_eq!(traffic.upload_bytes - before.upload_bytes, 16);
         assert_eq!(traffic.readback_bytes - before.readback_bytes, 16);
-        assert!(traffic.submissions > before.submissions);
+        assert_eq!(traffic.submissions - before.submissions, 1);
         let counters = gpu::frame_counters(&machine.ext).unwrap();
         assert_eq!((counters.maps, counters.constant_time_maps), (2, 0));
     }
+}
+
+// spec: GFX-REC-7 PROC-MACH-5
+#[test]
+fn staging_map_lets_another_guest_run_before_completion() {
+    let mut machine = machine();
+    let mut execution = gpu::Execution::new(Gpu::request(SOFTWARE_ADAPTER).unwrap());
+    execution.wake = Some(adv_sync::WakeEvent::new().unwrap());
+    machine.ext.get_mut::<State>().execution = Some(execution);
+    let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
+    let source = texture(&mut machine, device, 0, Bind::SHADER, 0, 0, 2);
+    let staging = texture(&mut machine, device, 3, 0, 0x20000, 0, 2);
+    assert_eq!(method(&mut machine, context, 47, &[staging, source]), 0);
+    let table = machine.ext.get::<State>().table;
+    let object = table.get_mut(&mut machine.sys.objects, staging).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let fence = object
+        .pending()
+        .get_mut(&0)
+        .unwrap()
+        .ready
+        .replace(receive)
+        .unwrap();
+
+    let exit = machine.resolve_import("fixture", "exit").unwrap();
+    let map = machine
+        .resolve_import(DLL, "ID3D11DeviceContext2::Map")
+        .unwrap();
+    let mut caller = Asm::new(CODE);
+    for arg in [INIT, 0, 1, 0, staging, context] {
+        caller.push_imm(arg);
+    }
+    caller.call(map).mov_mem_eax(RESULT).call(exit).hlt();
+    machine.cpu.write(CODE, &caller.bytes).unwrap();
+    write_value(&mut machine, RESULT, u32::MAX);
+    machine.spawn("Map", CODE, &[], 65536).unwrap();
+    assert!(matches!(
+        machine.run(),
+        RunResult::Idle {
+            next_deadline: None
+        }
+    ));
+    let enter = machine
+        .resolve_import(DLL, "ID3D11Multithread::Enter")
+        .unwrap();
+    let pause = machine.resolve_import("fixture", "pause").unwrap();
+    let mut peer = Asm::new(CODE + 256);
+    peer.push_imm(device)
+        .call(enter)
+        .call(pause)
+        .call(exit)
+        .hlt();
+    machine.cpu.write(CODE + 256, &peer.bytes).unwrap();
+    let owner = machine.spawn("peer", CODE + 256, &[], 65536).unwrap();
+    assert!(matches!(machine.run(), RunResult::HostRequest));
+    assert_eq!(machine.cpu.read_u32(RESULT).unwrap(), u32::MAX);
+    fence.recv().unwrap();
+    send.send(()).unwrap();
+    assert!(!pump(&mut machine).unwrap());
+    assert!(matches!(
+        machine.run(),
+        RunResult::Idle {
+            next_deadline: None
+        }
+    ));
+    assert!(machine.sys.context(owner).is_done());
+    assert_eq!(machine.cpu.read_u32(RESULT).unwrap(), u32::MAX);
+    assert!(pump(&mut machine).unwrap());
+    assert!(matches!(machine.run(), RunResult::Exited(_)));
+    assert_eq!(machine.cpu.read_u32(RESULT).unwrap(), 0);
+    assert_ne!(machine.cpu.read_u32(INIT).unwrap(), 0);
+}
+
+// spec: GFX-REC-7
+#[test]
+fn staging_snapshot_preserves_padding_and_feeds_gpu_copies_before_and_after_map() {
+    let mut machine = machine();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
+    machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
+    let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
+    let source = texture(&mut machine, device, 0, Bind::SHADER, 0, 0, 4);
+    let staging = texture(&mut machine, device, 3, 0, 0x30000, 0, 2);
+    let result = texture(&mut machine, device, 3, 0, 0x20000, 0, 2);
+    let table = machine.ext.get::<State>().table;
+    let mapped = map(&mut machine, context, staging, 2);
+    write_value(&mut machine, mapped.pData + 8, 0xdead_beefu32);
+    method(&mut machine, context, 15, &[staging, 0]);
+    let copy = [staging, 0, 0, 0, 0, source, 0, DESCRIPTOR];
+    write_value(
+        &mut machine,
+        DESCRIPTOR,
+        D3D11_BOX {
+            left: 1,
+            top: 1,
+            front: 0,
+            right: 3,
+            bottom: 3,
+            back: 1,
+        },
+    );
+    for (value, gpu_first) in [(0, false), (100, true), (200, false)] {
+        let pixels: [u32; 16] = std::array::from_fn(|i| value + i as u32);
+        write_value(&mut machine, ARRAY, pixels);
+        assert_eq!(
+            method(&mut machine, context, 48, &[source, 0, 0, ARRAY, 16, 0]),
+            0
+        );
+        assert_eq!(method(&mut machine, context, 46, &copy), 0);
+        if gpu_first {
+            assert_eq!(method(&mut machine, context, 47, &[result, staging]), 0);
+        }
+        // Gate notification independently of GPU speed while retaining the
+        // real fence for the successful nonblocking call.
+        let object = table.get_mut(&mut machine.sys.objects, staging).unwrap();
+        if value == 0 {
+            assert!(object.backing().unwrap().is_none());
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let ready = object
+            .pending()
+            .get_mut(&0)
+            .unwrap()
+            .ready
+            .replace(receive)
+            .unwrap();
+        let args = [staging, 0, 1, 0x100000, INIT];
+        assert_eq!(method(&mut machine, context, 14, &args), 0x887a000a);
+        ready.recv().unwrap();
+        send.send(()).unwrap();
+        assert_eq!(method(&mut machine, context, 14, &args), 0);
+        assert_eq!(machine.cpu.read_u32(mapped.pData + 8).unwrap(), 0xdead_beef);
+        assert_eq!(machine.cpu.read_u32(mapped.pData).unwrap(), value + 5);
+        method(&mut machine, context, 15, &[staging, 0]);
+        if !gpu_first {
+            assert_eq!(method(&mut machine, context, 47, &[result, staging]), 0);
+        }
+        let copied = map(&mut machine, context, result, 1);
+        assert_eq!(machine.cpu.read_u32(copied.pData).unwrap(), value + 5);
+        assert_eq!(
+            machine
+                .cpu
+                .read_u32(copied.pData + copied.RowPitch + 4)
+                .unwrap(),
+            value + 10
+        );
+        method(&mut machine, context, 15, &[result, 0]);
+    }
+    // Overwrite one texel before Map. The other three still come from the snapshot.
+    assert_eq!(method(&mut machine, context, 46, &copy), 0);
+    write_value(
+        &mut machine,
+        DESCRIPTOR,
+        D3D11_BOX {
+            right: 1,
+            bottom: 1,
+            back: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(method(&mut machine, context, 46, &copy), 0);
+    let mapped = map(&mut machine, context, staging, 1);
+    assert_eq!(machine.cpu.read_u32(mapped.pData).unwrap(), 200);
+    assert_eq!(machine.cpu.read_u32(mapped.pData + 4).unwrap(), 206);
+    method(&mut machine, context, 15, &[staging, 0]);
 }
 
 // spec: GFX-REC-7
@@ -1317,16 +1483,28 @@ fn gdi_surface_dc_reads_gpu_output_and_uploads_gdi_writes() {
     let mut machine = machine();
     let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
+    struct Reenter(u32);
+    machine.ext.insert(Reenter(0));
     configure_surface_dc(
         &mut machine,
         MemoryDc {
             create: |env, surface, done| {
-                assert_eq!(env.cpu.read_u32(surface.pixels).unwrap(), 0xffff0000);
+                assert_eq!(env.vm.mem().read_u32(surface.pixels).unwrap(), 0xffff0000);
                 done(env, Ok(7))
             },
-            flush: |env, dc, surface, done| {
-                assert_eq!(dc, 7);
-                env.cpu.write_u32(surface.pixels, 0xff0000ff).unwrap();
+            // A second ReleaseDC finishes while the first is waiting for GdiFlush.
+            flush: |env, _, _, done| {
+                env.ext.get_mut::<MemoryDc>().flush = |env, dc, surface, done| {
+                    assert_eq!(dc, 7);
+                    env.vm
+                        .mem_mut()
+                        .write_u32(surface.pixels, 0xff0000ff)
+                        .unwrap();
+                    done(env, Ok(()))
+                };
+                let surface = env.ext.get::<Reenter>().0;
+                let inner = dxgi::dc::release_op(env, surface);
+                assert!(matches!(inner, ServiceOutcome::Return(0)));
                 done(env, Ok(()))
             },
             release: |env, dc, done| {
@@ -1359,9 +1537,15 @@ fn gdi_surface_dc_reads_gpu_output_and_uploads_gdi_writes() {
     machine.cpu.write(IID, &IID_IDXGISURFACE1).unwrap();
     assert_eq!(method(&mut machine, target, 0, &[IID, OUT]), 0);
     let surface = machine.cpu.read_u32(OUT).unwrap();
+    machine.ext.get_mut::<Reenter>().0 = surface;
     assert_eq!(method(&mut machine, surface, 11, &[0, OUT]), 0);
     assert_eq!(machine.cpu.read_u32(OUT).unwrap(), 7);
-    assert_eq!(method(&mut machine, surface, 12, &[0]), 0);
+    let leased = refs(&mut machine, surface);
+    assert_eq!(
+        method(&mut machine, surface, 12, &[0]),
+        crate::dxgi::Error::InvalidCall.hresult()
+    );
+    assert_eq!(refs(&mut machine, surface), leased - 1);
 
     write_value(
         &mut machine,
@@ -1399,7 +1583,6 @@ fn alt_enter_respects_window_association_and_toggles_exclusive_mode() {
                 release: |_, _, _| unreachable!(),
                 discard: |_, _| unreachable!(),
             },
-            memory: |_| unreachable!(),
             window: |_, _, _| None,
             submitted: |_, _, _, _| (),
             completed: |_, _| None,
@@ -1905,7 +2088,6 @@ fn guest_output_ownership_gamma_surface_copy_and_duplication_share_the_display()
                 release: |_, _, _| unreachable!(),
                 discard: |_, _| unreachable!(),
             },
-            memory: |_| unreachable!(),
             window: |_, _, _| None,
             submitted: |_, _, _, _| (),
             completed: |_, _| None,
@@ -2262,4 +2444,124 @@ fn batched_download_preserves_multiple_disjoint_dirty_rects() {
         }
     }
     assert_eq!(method(&mut machine, context, 15, &[staging, 0]), 0);
+}
+
+// spec: GFX-DXGI-5
+#[test]
+fn flip_model_swap_chain_preserves_back_buffer_zero_identity_across_presents() {
+    use crate::dxgi::swap::Window;
+    use adv_abi::types::{DXGI_MODE_DESC, DXGI_SWAP_CHAIN_DESC};
+    use adv_device::frame::test_support::CapturePresenter;
+
+    for swap_effect in [3i32, 4i32] {
+        let mut machine = machine();
+        let (presenter, frames) = CapturePresenter::new();
+        let (hardware, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
+            software: SOFTWARE_ADAPTER,
+            validation: !cfg!(target_os = "android"),
+            ..Default::default()
+        })
+        .unwrap();
+        let gpu = Gpu::request_with_presenter(hardware, queue, Box::new(presenter)).unwrap();
+        machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
+        configure_swap_chains(
+            &mut machine,
+            9600,
+            |_, _, window| {
+                (window == 1).then_some(Window {
+                    client: [8, 6],
+                    minimized: false,
+                })
+            },
+            |env, _, _, then| then(env, adv_machine::Resume::Returned(1)),
+            None,
+        );
+
+        let swap_output = OUT + 32;
+        let desc = DXGI_SWAP_CHAIN_DESC {
+            BufferDesc: DXGI_MODE_DESC {
+                Format: 28,
+                ..Default::default()
+            },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: 32,
+            BufferCount: 2,
+            OutputWindow: 1,
+            Windowed: 1,
+            SwapEffect: swap_effect,
+            Flags: 0,
+        };
+        write_value(&mut machine, DESCRIPTOR, desc);
+        let create = machine
+            .resolve_import(DLL, "D3D11CreateDeviceAndSwapChain")
+            .unwrap();
+        assert_eq!(
+            guest_call(
+                &mut machine,
+                create,
+                &[
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    7,
+                    DESCRIPTOR,
+                    swap_output,
+                    OUT,
+                    LEVEL,
+                    CONTEXT
+                ]
+            ),
+            0
+        );
+        let chain = machine.cpu.read_u32(swap_output).unwrap();
+        let device = machine.cpu.read_u32(OUT).unwrap();
+        let context = machine.cpu.read_u32(CONTEXT).unwrap();
+
+        machine.cpu.write(IID, &IID_ID3D11TEXTURE2D).unwrap();
+        assert_eq!(method(&mut machine, chain, 9, &[0, IID, OUT]), 0);
+        let back_buffer = machine.cpu.read_u32(OUT).unwrap();
+        let rtv = create_object(&mut machine, device, 9, &[back_buffer, 0]);
+        assert_eq!(method(&mut machine, back_buffer, 2, &[]), 0);
+
+        let expected: [([f32; 4], [u8; 4]); 3] = [
+            ([1.0, 0.0, 0.0, 1.0], [0, 0, 255, 255]),
+            ([0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+            ([0.0, 0.0, 1.0, 1.0], [255, 0, 0, 255]),
+        ];
+        for (clear, bgra) in expected {
+            write_value(&mut machine, DESCRIPTOR, clear);
+            assert_eq!(method(&mut machine, context, 50, &[rtv, DESCRIPTOR]), 0);
+            assert_eq!(method(&mut machine, chain, 8, &[0, 0]), 0);
+            let frame = frames
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+            assert_eq!((frame.pixels.width, frame.pixels.height), (8, 6));
+            assert!(
+                frame
+                    .pixels
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == bgra),
+                "swap_effect={swap_effect}: expected {bgra:?}, got {:?}",
+                &frame.pixels.bgra[..4]
+            );
+            assert_eq!(method(&mut machine, chain, 9, &[0, IID, OUT]), 0);
+            let after = machine.cpu.read_u32(OUT).unwrap();
+            assert_eq!(after, back_buffer);
+            assert_eq!(method(&mut machine, after, 2, &[]), 0);
+        }
+
+        assert_eq!(method(&mut machine, rtv, 2, &[]), 0);
+        assert_eq!(method(&mut machine, chain, 2, &[]), 0);
+        assert_eq!(method(&mut machine, context, 2, &[]), 0);
+        assert_eq!(method(&mut machine, device, 2, &[]), 0);
+    }
 }

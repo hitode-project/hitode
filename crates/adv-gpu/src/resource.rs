@@ -223,6 +223,10 @@ impl Buffer {
     pub fn slice(&self, range: std::ops::Range<u64>) -> BufferSlice<'_> {
         self.inner.slice(range)
     }
+    /// True for clones of the same allocation.
+    pub fn same_buffer(&self, other: &Self) -> bool {
+        self.inner.same(&other.inner)
+    }
 }
 
 #[cfg(feature = "backend")]
@@ -279,4 +283,12 @@ pub struct SamplerDesc {
 pub struct Sampler {
     #[allow(dead_code)] // read by the backends
     pub(crate) inner: crate::imp::Sampler,
+}
+
+#[cfg(feature = "backend")]
+impl Sampler {
+    /// True for clones of the same interned object.
+    pub fn same_sampler(&self, other: &Self) -> bool {
+        self.inner.same(&other.inner)
+    }
 }

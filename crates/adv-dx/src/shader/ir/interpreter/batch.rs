@@ -105,6 +105,7 @@ pub struct Batch {
     steps: Vec<Step>,
     slots: usize,
     inputs: Vec<(u32, usize)>,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     input_mask: u32,
     input_slots_mask: u64,
     outputs: Vec<(u32, usize)>,
@@ -272,6 +273,7 @@ impl Batch {
         })
     }
 
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn input_mask(&self) -> u32 {
         self.input_mask
     }

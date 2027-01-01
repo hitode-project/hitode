@@ -9,12 +9,15 @@
 //! context through `NtContinue`.
 
 use crate::ntsync;
-use adv_cpu::backend::{ArchitecturalState, GuestExt, Reg};
+use adv_cpu::backend::{ArchitecturalState, GuestExt};
 use adv_machine::{Env, Outcome, Wait};
 use std::os::fd::AsRawFd;
 
 use crate::exception::{self, Dispatchers};
-use crate::object::{Attributes, read_u32, read_unicode_string, write_bytes, write_u32};
+use crate::host::{Answer, At, Caller, Host, Reply, World};
+use crate::object::{
+    Attributes, read_handle, read_i64, read_u32, write_bytes, write_handle, write_u32,
+};
 use crate::protocol::{
     CancelTimerRequest, CreateEventRequest, CreateMutexRequest, CreateSemaphoreRequest,
     CreateTimerRequest, DupHandleRequest, EventOpRequest, GetTimerInfoRequest,
@@ -22,7 +25,7 @@ use crate::protocol::{
     ReleaseMutexRequest, ReleaseSemaphoreRequest, SelectRequest, SetTimerRequest,
 };
 use crate::server::{self, Time};
-use crate::status::{self, Status};
+use crate::status::{self, Error, Status};
 
 const NOTIFICATION_EVENT: u32 = 0;
 const SYNCHRONIZATION_EVENT: u32 = 1;
@@ -53,21 +56,19 @@ const INVALID_PARAMETER_1: Status = 0xc000_00ef;
 const RETRY_US: u64 = 1000;
 
 /// NtCreateEvent(*handle, access, *attributes, type, initial_state)
-pub fn create_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn create_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes, kind, state] = args else {
         unreachable!()
     };
+    let kind = kind as u32;
     status::finish((|| {
-        write_u32(env, handle, 0)?;
+        write_handle(env, handle, 0)?;
         if kind != NOTIFICATION_EVENT && kind != SYNCHRONIZATION_EVENT {
             return Err(status::INVALID_PARAMETER.into());
         }
-        let objattr = match attributes {
-            0 => Vec::new(),
-            attributes => Attributes::read(env, attributes)?.wire(),
-        };
+        let objattr = Attributes::wire_at(env, attributes)?;
         let mut request = CreateEventRequest {
-            access,
+            access: access as u32,
             manual_reset: i32::from(kind == NOTIFICATION_EVENT),
             initial_state: i32::from(state as u8 != 0),
             ..Default::default()
@@ -77,24 +78,21 @@ pub fn create_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         {
             return Err(reply.header.error.into());
         }
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtCreateMutant(*handle, access, *attributes, owned)
-pub fn create_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn create_mutant<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes, owned] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
-        let objattr = match attributes {
-            0 => Vec::new(),
-            attributes => Attributes::read(env, attributes)?.wire(),
-        };
+        write_handle(env, handle, 0)?;
+        let objattr = Attributes::wire_at(env, attributes)?;
         let mut request = CreateMutexRequest {
-            access,
+            access: access as u32,
             owned: i32::from(owned as u8 != 0),
             ..Default::default()
         };
@@ -103,26 +101,28 @@ pub fn create_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         {
             return Err(reply.header.error.into());
         }
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtReleaseMutant(handle, *previous_count)
-pub fn release_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn release_mutant<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, previous] = args else {
         unreachable!()
     };
     status::finish((|| {
         let tid = server::current_tid(env)?;
-        if let Some(value) = inproc_operation(env, handle, 3, 0, ntsync::MUTEX_UNLOCK, [tid, 0])? {
+        if let Some(value) =
+            inproc_operation(env, handle as u32, 3, 0, ntsync::MUTEX_UNLOCK, [tid, 0])?
+        {
             if previous != 0 {
                 write_u32(env, previous, 1u32.wrapping_sub(value[1]))?;
             }
             return Ok(());
         }
         let mut request = ReleaseMutexRequest {
-            handle,
+            handle: handle as u32,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
@@ -135,40 +135,30 @@ pub fn release_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtYieldExecution(): another thread runs if one is ready.
-pub fn yield_execution(env: &mut Env<'_>, _: &[u32]) -> Outcome {
-    Outcome::block_then_return(yielded(env), status::SUCCESS)
-}
-
-/// The wait of a thread that yields: none of its own unless it submitted a
-/// frame the session paces (PROC-CLOCK-8).
-fn yielded(env: &mut Env<'_>) -> Wait {
-    if let Some(until) = env.sys.take_submitted_vsync() {
-        env.sys.keep_exact_deadline();
-        return Wait::Until(until);
-    }
-    env.sys.poll_observation(adv_machine::Observation::Yield);
-    Wait::Yield
+pub fn yield_execution<H: Host>(env: &mut H, _: &[u64]) -> Reply<H> {
+    let wait = env.yielded();
+    H::World::block(wait, false, |_, _| status::done(status::SUCCESS))
 }
 
 /// NtSetEvent(handle, *previous_state)
-pub fn set_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn set_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     event_op(env, args, SET_EVENT)
 }
 
 /// NtResetEvent(handle, *previous_state)
-pub fn reset_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn reset_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     event_op(env, args, RESET_EVENT)
 }
 
-fn event_op(env: &mut Env<'_>, args: &[u32], op: i32) -> Outcome {
+fn event_op<H: Host>(env: &mut H, args: &[u64], op: i32) -> Reply<H> {
     let &[handle, previous] = args else {
         unreachable!()
     };
-    let signaler = trace_signaler(env);
+    let signaler = env.signaler();
     status::finish((|| {
         let state = signal_as(
             env,
-            handle,
+            handle as u32,
             op,
             (adv_machine::WakePriority::Normal, signaler),
         )?;
@@ -181,16 +171,12 @@ fn event_op(env: &mut Env<'_>, args: &[u32], op: i32) -> Outcome {
 
 /// Set, reset or pulse an event, in process when it has an in-process sync,
 /// and return its previous state. The server rejects event operations on those.
-pub(crate) fn signal(env: &mut Env<'_>, handle: u32, op: i32) -> Result<u32, status::Error> {
+pub fn signal(env: &mut impl Caller, handle: u32, op: i32) -> Result<u32, status::Error> {
     signal_as(env, handle, op, (adv_machine::WakePriority::Normal, None))
 }
 
-fn trace_signaler(env: &Env<'_>) -> Option<adv_machine::CtxId> {
-    env.sys.schedule_trace.enabled().then_some(env.context)
-}
-
 fn signal_as(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     handle: u32,
     op: i32,
     delivery: (adv_machine::WakePriority, Option<adv_machine::CtxId>),
@@ -214,34 +200,41 @@ fn signal_as(
 }
 
 /// NtWaitForSingleObject(handle, alertable, *timeout)
-pub fn wait_single(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn wait_single<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, alertable, timeout] = args else {
         unreachable!()
     };
-    wait(env, &[handle], true, alertable, timeout)
+    wait(env, &[handle as u32], true, alertable, timeout)
 }
 
 /// NtWaitForMultipleObjects(count, *handles, wait_any, alertable, *timeout)
-pub fn wait_multiple(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn wait_multiple<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[count, handles, wait_any, alertable, timeout] = args else {
         unreachable!()
     };
+    let count = count as u32;
     if count == 0 || count > MAXIMUM_WAIT_OBJECTS {
-        return Outcome::Return(INVALID_PARAMETER_1);
+        return status::done(INVALID_PARAMETER_1);
     }
-    let handles: Result<Vec<u32>, Status> = (0..count)
-        .map(|index| read_u32(env, handles + 4 * index))
+    let handles: Result<Vec<u32>, Status> = (0..u64::from(count))
+        .map(|index| read_handle(env, handles.wrapping_add(env.pointer() * index)))
         .collect();
     match handles {
         Ok(handles) if handles.iter().any(|&handle| handle >= u32::MAX - 5) => {
-            Outcome::Return(status::INVALID_HANDLE)
+            status::done(status::INVALID_HANDLE)
         }
         Ok(handles) => wait(env, &handles, wait_any as u8 != 0, alertable, timeout),
-        Err(status) => Outcome::Return(status),
+        Err(status) => status::done(status),
     }
 }
 
-fn wait(env: &mut Env<'_>, handles: &[u32], any: bool, alertable: u32, timeout: u32) -> Outcome {
+fn wait<H: Host>(
+    env: &mut H,
+    handles: &[u32],
+    any: bool,
+    alertable: u64,
+    timeout: u64,
+) -> Reply<H> {
     if let Some(outcome) = inproc_wait(env, handles, any, alertable, timeout, None) {
         return outcome;
     }
@@ -259,37 +252,38 @@ fn wait(env: &mut Env<'_>, handles: &[u32], any: bool, alertable: u32, timeout: 
 
 /// Waits, not alertable and without a timeout, for `handle`, then passes
 /// the wait's status to `then`.
-pub fn wait_then(
-    env: &mut Env<'_>,
+pub fn wait_then<H: Host>(
+    env: &mut H,
     handle: u32,
-    then: impl FnOnce(&mut Env<'_>, Status) -> Outcome + 'static,
-) -> Outcome {
+    then: impl for<'a, 'b> FnOnce(&'b mut At<'a, H>, Status) -> Reply<H> + 'static,
+) -> Reply<H> {
     wait_then_alertable(env, handle, false, Box::new(then))
 }
 
-type WaitThen = Box<dyn FnOnce(&mut Env<'_>, Status) -> Outcome>;
+type WaitThen<W> =
+    Box<dyn for<'a, 'b> FnOnce(&'b mut <W as World>::Env<'a>, Status) -> <W as World>::Outcome>;
 
-/// An internal object wait with Wine's requested alertability.
-pub fn wait_then_alertable(
-    env: &mut Env<'_>,
+/// An internal object wait with Wine's requested alertability. A user APC
+/// ends it with `STATUS_USER_APC`, and runs once `then` finishes the call.
+pub fn wait_then_alertable<H: Host>(
+    env: &mut H,
     handle: u32,
     alertable: bool,
-    then: WaitThen,
-) -> Outcome {
-    match prepare_inproc_wait(env, &[handle], true, u32::from(alertable), 0, None) {
-        Ok(wait) => {
-            return run_inproc_wait(
-                env,
-                wait,
-                Box::new(move |env, ended| match ended {
-                    Ended::Status(code) => then(env, code),
-                    Ended::Apc { func, args } => match then(env, USER_APC) {
-                        Outcome::Return(_) => run_apc(env, None, func, args, USER_APC),
-                        outcome => outcome,
-                    },
-                }),
-            );
+    then: WaitThen<H::World>,
+) -> Reply<H> {
+    let then: Then<H::World> = Box::new(move |env, ended| match ended {
+        Ended::Status(code) => then(env, code),
+        Ended::Apc(apc) => {
+            let outcome = then(env, USER_APC);
+            if outcome.returns() {
+                env.run_apc(apc, USER_APC)
+            } else {
+                outcome
+            }
         }
+    });
+    match prepare_inproc_wait(env, &[handle], true, u64::from(alertable), 0, None) {
+        Ok(wait) => return run_inproc_wait(env, wait, then),
         Err(status::Error::Status(status::NOT_IMPLEMENTED)) => {}
         Err(error) => return status::finish(Err(error)),
     }
@@ -303,27 +297,17 @@ pub fn wait_then_alertable(
         SELECT_INTERRUPTIBLE | if alertable { SELECT_ALERTABLE } else { 0 },
         None,
     );
-    run_select(
-        env,
-        select,
-        Box::new(move |env, ended| match ended {
-            Ended::Status(status) => then(env, status),
-            Ended::Apc { func, args } => match then(env, USER_APC) {
-                Outcome::Return(_) => run_apc(env, None, func, args, USER_APC),
-                outcome => outcome,
-            },
-        }),
-    )
+    run_select(env, select, then)
 }
 
 /// NtDelayExecution(alertable, *timeout)
-pub fn delay(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn delay<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[alertable, timeout] = args else {
         unreachable!()
     };
     let timeout = match read_timeout(env, timeout) {
         Ok(timeout) => timeout,
-        Err(status) => return Outcome::Return(status),
+        Err(status) => return status::done(status),
     };
     let alertable = alertable as u8 != 0;
     // An endless sleep has no deadline to wait for: only an alert or the
@@ -335,20 +319,26 @@ pub fn delay(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             env,
             select,
             Box::new(|env, ended| match ended {
-                Ended::Status(0x102) => Outcome::Return(status::SUCCESS),
-                Ended::Status(code) => Outcome::Return(code),
-                Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
+                Ended::Status(0x102) => status::done(status::SUCCESS),
+                Ended::Status(code) => status::done(code),
+                Ended::Apc(apc) => env.run_apc(apc, USER_APC),
             }),
         );
     };
     // Wine yields even when the time has already come.
     let deadline = deadline_us(env, timeout);
-    let wait = if deadline > env.sys.clock.now_us() {
+    let wait = if deadline > env.services().clock.now_us() {
         Wait::Until(deadline)
     } else {
-        yielded(env)
+        env.yielded()
     };
-    Outcome::block_then_return(wait, status::SUCCESS)
+    H::World::block(wait, false, |_, _| status::done(status::SUCCESS))
+}
+
+pub struct UserApc {
+    pub(crate) func: u64,
+    pub(crate) args: [u64; 3],
+    pub(crate) flags: u32,
 }
 
 /// A `select` the thread repeats until the server ends it, as Wine's
@@ -362,7 +352,8 @@ struct Select {
     /// When the machine lets the server see the timeout pass; none for an
     /// infinite wait.
     deadline: Option<u64>,
-    /// Wine names a wait by an address on the waiting thread's stack.
+    /// Names the wait to the server, which only returns it with the wake-up.
+    /// Wine uses an address on the waiting thread's stack.
     cookie: u64,
 }
 
@@ -370,63 +361,68 @@ struct Select {
 enum Ended {
     Status(Status),
     /// A user APC to run, as `func(args)`.
-    Apc {
-        func: u32,
-        args: [u32; 3],
-    },
+    Apc(UserApc),
 }
 
-type Then = Box<dyn FnOnce(&mut Env<'_>, Ended) -> Outcome>;
+type Then<W> =
+    Box<dyn for<'a, 'b> FnOnce(&'b mut <W as World>::Env<'a>, Ended) -> <W as World>::Outcome>;
 
 /// A wait from a system call, which returns its status or runs the APC
 /// that ended it.
-fn begin_select(env: &mut Env<'_>, op: Vec<u8>, flags: i32, timeout: u32) -> Outcome {
+fn begin_select<H: Host>(env: &mut H, op: Vec<u8>, flags: i32, timeout: u64) -> Reply<H> {
     let timeout = match read_timeout(env, timeout) {
         Ok(timeout) => timeout,
-        Err(status) => return Outcome::Return(status),
+        Err(status) => return status::done(status),
     };
     let select = new_select(env, op, flags, timeout);
     run_select(
         env,
         select,
         Box::new(|env, ended| match ended {
-            Ended::Status(status) => Outcome::Return(status),
-            Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
+            Ended::Status(status) => status::done(status),
+            Ended::Apc(apc) => env.run_apc(apc, USER_APC),
         }),
     )
 }
 
-fn new_select(env: &mut Env<'_>, op: Vec<u8>, flags: i32, timeout: Option<i64>) -> Select {
+fn new_select(env: &mut impl Host, op: Vec<u8>, flags: i32, timeout: Option<i64>) -> Select {
     // As Wine's `server_wait`: a relative timeout becomes an absolute time
     // on the performance counter, which the server reads negated.
-    let time = Time::now(&mut env.sys.clock);
+    let time = Time::now(&mut env.services_mut().clock);
     let absolute = match timeout {
         None => TIMEOUT_INFINITE,
         Some(timeout) if timeout < 0 => timeout - time.monotonic as i64,
         Some(timeout) => timeout,
     };
+    let deadline = timeout.map(|timeout| deadline_us(env, timeout));
+    let Selects(cookie) = env.ext_mut().get_or_default::<Selects>();
+    *cookie += 1;
     Select {
         op,
         flags,
         timeout: absolute,
-        deadline: timeout.map(|timeout| deadline_us(env, timeout)),
-        cookie: u64::from(env.cpu.reg(Reg::Esp)),
+        deadline,
+        cookie: *cookie,
     }
 }
 
+/// The last cookie of a wait. Zero and `signals::COOKIE` name other wake-ups.
+#[derive(Default)]
+struct Selects(u64);
+
 /// Sends the `select`; if the server cannot end it at once, blocks until
 /// it does.
-fn run_select(env: &mut Env<'_>, select: Select, then: Then) -> Outcome {
+fn run_select<H: Host>(env: &mut H, select: Select, then: Then<H::World>) -> Reply<H> {
     run_select_result(env, select, then, 0, [0; APC_RESULT_SIZE])
 }
 
-fn run_select_result(
-    env: &mut Env<'_>,
+fn run_select_result<H: Host>(
+    env: &mut H,
     select: Select,
-    then: Then,
+    then: Then<H::World>,
     previous: u32,
     result: [u8; APC_RESULT_SIZE],
-) -> Outcome {
+) -> Reply<H> {
     let mut request = SelectRequest {
         prev_apc: previous,
         flags: select.flags,
@@ -442,7 +438,7 @@ fn run_select_result(
         Err(error) => return status::finish(Err(error)),
     };
     if reply.header.error == KERNEL_APC {
-        let result = match crate::apc::invoke(env, &call, false) {
+        let result = match crate::apc::serve(env, &call) {
             Ok(result) => result,
             Err(error) => return status::finish(Err(error)),
         };
@@ -451,34 +447,47 @@ fn run_select_result(
     if reply.signaled == 0 {
         return block(env, select, then);
     }
-    env.ext
-        .get_or_default::<Timers>()
-        .waits
-        .remove(&env.context);
+    end_wait(env);
     if reply.header.error != USER_APC {
-        return then(env, Ended::Status(reply.header.error));
+        return conclude(env, then, Ended::Status(reply.header.error));
     }
     let word = |offset: usize| u32::from_le_bytes(call[offset..offset + 4].try_into().unwrap());
     if size < APC_CALL_SIZE || word(0) != APC_USER {
-        return Outcome::Fail("a user APC without its call".into());
+        return status::fail("a user APC without its call".into());
     }
     // struct user_apc: type, flags, then the 64-bit function and arguments.
-    let apc = Ended::Apc {
-        func: word(8),
-        args: [word(16), word(24), word(32)],
-    };
-    then(env, apc)
+    let wide = |at: usize| u64::from_le_bytes(call[at..at + 8].try_into().unwrap());
+    let apc = Ended::Apc(UserApc {
+        flags: word(4),
+        func: wide(8),
+        args: [wide(16), wide(24), wide(32)],
+    });
+    conclude(env, then, apc)
 }
 
-fn block(env: &mut Env<'_>, select: Select, then: Then) -> Outcome {
+fn conclude<H: Host>(env: &mut H, then: Then<H::World>, ended: Ended) -> Reply<H> {
+    env.go_on(|env| then(env, ended))
+}
+
+/// Forgets the wait that the current thread's timers wake.
+fn end_wait(env: &mut impl Caller) {
+    let context = env.context();
+    env.ext_mut()
+        .get_or_default::<Timers>()
+        .waits
+        .remove(&context);
+}
+
+fn block<H: Host>(env: &mut H, select: Select, then: Then<H::World>) -> Reply<H> {
     let wake = match server::begin_wait(env) {
         Ok(wake) => wake,
         Err(error) => return status::finish(Err(error)),
     };
-    env.ext
+    let context = env.context();
+    env.ext_mut()
         .get_or_default::<Timers>()
         .waits
-        .insert(env.context, wake);
+        .insert(context, wake);
     let deadline = match timer_deadline(env) {
         Ok(timer) => match (select.deadline, timer) {
             (Some(wait), Some(timer)) => Some(wait.min(timer)),
@@ -493,23 +502,20 @@ fn block(env: &mut Env<'_>, select: Select, then: Then) -> Outcome {
     };
     // spec: PROC-CLOCK-1
     // Only a delay is eligible. An object or I/O producer needs real time.
-    if timed {
-        Outcome::block_timed(wait, move |env, _| wake_up(env, select, then))
-    } else {
-        Outcome::block(wait, move |env, _| wake_up(env, select, then))
-    }
+    H::World::block(wait, timed, move |env, _| wake_up(env, select, then))
 }
 
 /// Ends a blocked wait with the server's wake-up, or blocks again.
-fn wake_up(env: &mut Env<'_>, mut select: Select, then: Then) -> Outcome {
+fn wake_up<H: Host>(env: &mut H, mut select: Select, then: Then<H::World>) -> Reply<H> {
     match server::wake_up(env) {
         Err(error) => status::finish(Err(error)),
         // The thread was killed while it waited.
         Ok(Some(wake_up)) if wake_up.cookie == 0 => {
-            server::end_thread(env, env.context);
-            Outcome::ExitThread(wake_up.signaled)
+            let context = env.context();
+            env.end_thread(context);
+            Reply::<H>::exit_thread(wake_up.signaled)
         }
-        Ok(Some(wake_up)) if wake_up.cookie != select.cookie => Outcome::Fail(format!(
+        Ok(Some(wake_up)) if wake_up.cookie != select.cookie => status::fail(format!(
             "a wake-up for wait {:#x} ended wait {:#x}",
             wake_up.cookie, select.cookie
         )),
@@ -518,14 +524,11 @@ fn wake_up(env: &mut Env<'_>, mut select: Select, then: Then) -> Outcome {
             run_select(env, select, then)
         }
         Ok(Some(wake_up)) => {
-            env.ext
-                .get_or_default::<Timers>()
-                .waits
-                .remove(&env.context);
-            then(env, Ended::Status(wake_up.signaled))
+            end_wait(env);
+            conclude(env, then, Ended::Status(wake_up.signaled))
         }
         Ok(None) => {
-            let now = env.sys.clock.now_us();
+            let now = env.services().clock.now_us();
             select.deadline = select.deadline.map(|deadline| deadline.max(now + RETRY_US));
             block(env, select, then)
         }
@@ -546,7 +549,7 @@ pub fn continue_alertable(env: &mut Env<'_>, context: Box<ArchitecturalState>) -
         select,
         Box::new(move |env, ended| match ended {
             Ended::Status(_) => exception::resume_with(env, context),
-            Ended::Apc { func, args } => run_apc(env, Some(context), func, args, USER_APC),
+            Ended::Apc(apc) => run_apc(env, Some(context), apc, USER_APC),
         }),
     )
 }
@@ -555,13 +558,14 @@ pub fn continue_alertable(env: &mut Env<'_>, context: Box<ArchitecturalState>) -
 /// context it interrupted go on the stack, and the thread continues in
 /// `KiUserApcDispatcher`. Without a context, the APC interrupts the system
 /// call, which then returns STATUS_USER_APC.
-fn run_apc(
+pub(crate) fn run_apc(
     env: &mut Env<'_>,
     context: Option<Box<ArchitecturalState>>,
-    func: u32,
-    args: [u32; 3],
+    apc: UserApc,
     return_status: Status,
 ) -> Outcome {
+    let func = apc.func as u32;
+    let args = apc.args.map(|a| a as u32);
     let Some(&Dispatchers {
         apc: dispatcher, ..
     }) = env.ext.try_get::<Dispatchers>()
@@ -600,6 +604,31 @@ fn run_apc(
     checkpoint.state.regs[4] = stack;
     checkpoint.state.eip = dispatcher;
     Outcome::ResumeExecution(checkpoint)
+}
+
+/// Queues the user APC `routine(args)` to `thread`.
+pub(crate) fn queue_user_apc(
+    env: &mut impl Caller,
+    thread: u32,
+    routine: u64,
+    args: [u64; 3],
+) -> Result<(), Error> {
+    let mut request = QueueApcRequest {
+        handle: thread,
+        ..Default::default()
+    };
+    let mut call = [0u8; APC_CALL_SIZE];
+    call[..4].copy_from_slice(&APC_USER.to_le_bytes());
+    for (field, value) in call[8..]
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip([routine].into_iter().chain(args))
+    {
+        *field = value.to_le_bytes();
+    }
+    let (reply, _) = server::request(env, &mut request, &[&call], &mut [])?;
+    status::check(reply.header.error)
 }
 
 /// NtQueueApcThread(thread, func, arg1, arg2, arg3)
@@ -642,22 +671,24 @@ pub fn queue_apc_ex2(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 
 /// The LARGE_INTEGER timeout at `address`; none when it is null or
 /// infinite.
-fn read_timeout(env: &Env<'_>, address: u32) -> Result<Option<i64>, Status> {
+fn read_timeout(env: &impl Host, address: impl Into<u64>) -> Result<Option<i64>, Status> {
+    let address = address.into();
     if address == 0 {
         return Ok(None);
     }
-    let timeout = i64::from(read_u32(env, address)?) | i64::from(read_u32(env, address + 4)?) << 32;
+    let timeout = read_i64(env, address)?;
     Ok((timeout != TIMEOUT_INFINITE).then_some(timeout))
 }
 
 /// The machine time a timeout ends: relative in 100 ns ticks when
 /// negative, else an absolute system time.
-fn deadline_us(env: &mut Env<'_>, timeout: i64) -> u64 {
-    let now = env.sys.clock.now_us();
+fn deadline_us(env: &mut impl Caller, timeout: i64) -> u64 {
+    let clock = &mut env.services_mut().clock;
+    let now = clock.now_us();
     let ticks = if timeout < 0 {
         timeout.unsigned_abs()
     } else {
-        (timeout as u64).saturating_sub(env.sys.clock.system_time())
+        (timeout as u64).saturating_sub(clock.system_time())
     };
     now + ticks.div_ceil(10)
 }
@@ -676,27 +707,39 @@ struct TimerEntry {
     deadline_us: u64,
 }
 
-pub(crate) fn forget_timer(env: &mut Env<'_>, handle: u32) {
-    if let Some(timers) = env.ext.try_get_mut::<Timers>() {
+pub(crate) fn cancel_wait(env: &mut impl Caller, context: adv_machine::CtxId) {
+    let ext = env.ext_mut();
+    if let Some(timers) = ext.try_get_mut::<Timers>()
+        && let Some(wake) = timers.waits.remove(&context)
+        && let Some(waits) = ext.try_get_mut::<InprocWaits>()
+        && let Some(index) = waits.0.iter().position(|(handle, _, _)| *handle == wake)
+    {
+        waits.0.swap_remove(index);
+        env.services_mut().objects.close(wake);
+    }
+}
+
+pub(crate) fn forget_timer(ext: &mut adv_machine::Ext, handle: u32) {
+    if let Some(timers) = ext.try_get_mut::<Timers>() {
         timers.armed.remove(&handle);
     }
 }
 
-fn has_due_timer(env: &Env<'_>) -> bool {
-    let Some(timers) = env.ext.try_get::<Timers>() else {
+fn has_due_timer(env: &impl Caller) -> bool {
+    let Some(timers) = env.ext().try_get::<Timers>() else {
         return false;
     };
     if timers.armed.is_empty() {
         return false;
     }
-    let now = env.sys.clock.now_us();
+    let now = env.services().clock.now_us();
     timers.armed.values().any(|entry| entry.deadline_us <= now)
 }
 
-fn timer_deadline(env: &mut Env<'_>) -> Result<Option<u64>, status::Error> {
-    let now = env.sys.clock.now_us();
+fn timer_deadline(env: &mut impl Caller) -> Result<Option<u64>, status::Error> {
+    let now = env.services().clock.now_us();
     let (mut deadline, expired) = {
-        let Some(timers) = env.ext.try_get::<Timers>() else {
+        let Some(timers) = env.ext().try_get::<Timers>() else {
             return Ok(None);
         };
         if timers.armed.is_empty() {
@@ -736,18 +779,18 @@ fn timer_deadline(env: &mut Env<'_>) -> Result<Option<u64>, status::Error> {
             reply = server::request(env, &mut request, &[], &mut [])?.0;
             server::close(env, duplicate.handle)?;
         }
-        let now = env.sys.clock.now_us();
+        let now = env.services().clock.now_us();
         let when = if reply.when > 0 {
             now + (reply.when as u64)
-                .saturating_sub(env.sys.clock.system_time())
+                .saturating_sub(env.services_mut().clock.system_time())
                 .div_ceil(10)
         } else {
             reply.when.unsigned_abs().div_ceil(10)
         };
         if reply.header.error != status::SUCCESS || reply.when == TIMEOUT_INFINITE || when <= now {
-            env.ext.get_mut::<Timers>().armed.remove(&handle);
+            env.ext_mut().get_mut::<Timers>().armed.remove(&handle);
         } else {
-            env.ext
+            env.ext_mut()
                 .get_mut::<Timers>()
                 .armed
                 .insert(handle, TimerEntry { deadline_us: when });
@@ -758,85 +801,58 @@ fn timer_deadline(env: &mut Env<'_>) -> Result<Option<u64>, status::Error> {
 }
 
 /// NtCreateSemaphore(*handle, access, *attributes, initial, maximum)
-pub fn create_semaphore(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn create_semaphore<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes, initial, max] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
+        write_handle(env, handle, 0)?;
+        let (initial, max) = (initial as u32, max as u32);
         if (max as i32) <= 0 || (initial as i32) < 0 || initial > max {
             return Err(status::INVALID_PARAMETER.into());
         }
-        let attributes = if attributes == 0 {
-            Vec::new()
-        } else {
-            Attributes::read(env, attributes)?.wire()
-        };
+        let attributes = Attributes::wire_at(env, attributes)?;
         let mut request = CreateSemaphoreRequest {
-            access,
+            access: access as u32,
             initial,
             max,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&attributes], &mut [])?;
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
-pub(crate) fn open_attributes(env: &Env<'_>, address: u32) -> Result<Attributes, status::Error> {
-    if address == 0 || read_u32(env, address)? != 24 {
-        return Err(status::INVALID_PARAMETER.into());
-    }
-    let root = read_u32(env, address + 4)?;
-    let name = read_u32(env, address + 8)?;
-    let name = if name == 0 {
-        if root != 0 {
-            return Err(status::OBJECT_NAME_INVALID.into());
-        }
-        None
-    } else {
-        if read_u32(env, name + 4)? & 1 != 0 {
-            return Err(0x8000_0002.into());
-        }
-        Some(read_unicode_string(env, name)?)
-    };
-    Ok(Attributes {
-        security: Vec::new(),
-        root,
-        attributes: read_u32(env, address + 12)?,
-        name,
-    })
-}
-
 /// NtOpenSemaphore(*handle, access, *attributes)
-pub fn open_semaphore(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_semaphore<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
-        let attr = open_attributes(env, attributes)?;
+        write_handle(env, handle, 0)?;
+        let attr = Attributes::read_open(env, attributes)?;
         let mut request = OpenSemaphoreRequest {
-            access,
+            access: access as u32,
             attributes: attr.attributes,
             rootdir: attr.root,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&attr.name_bytes()], &mut [])?;
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtReleaseSemaphore(handle, count, *previous)
-pub fn release_semaphore(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn release_semaphore<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, count, previous] = args else {
         unreachable!()
     };
+    let (handle, count) = (handle as u32, count as u32);
     // Windows 11 rejects zero and negative releases with ERROR_INVALID_PARAMETER.
     if count as i32 <= 0 {
-        return Outcome::Return(status::INVALID_PARAMETER);
+        return status::done(status::INVALID_PARAMETER);
     }
     status::finish((|| {
         if let Some(value) = inproc_operation(env, handle, 4, 2, ntsync::SEM_RELEASE, [count, 0])? {
@@ -860,10 +876,11 @@ pub fn release_semaphore(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtQuerySemaphore(handle, class, *info, length, *returned)
-pub fn query_semaphore(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query_semaphore<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, class, info, length, returned] = args else {
         unreachable!()
     };
+    let (handle, class, length) = (handle as u32, class as u32, length as u32);
     status::finish((|| {
         if class != 0 {
             return Err(status::INVALID_INFO_CLASS.into());
@@ -895,63 +912,64 @@ pub fn query_semaphore(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtCreateTimer(*handle, access, *attributes, type)
-pub fn create_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn create_timer<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes, kind] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
-        if kind > 1 {
+        write_handle(env, handle, 0)?;
+        if kind as u32 > 1 {
             return Err(status::INVALID_PARAMETER.into());
         }
-        let attributes = if attributes == 0 {
-            Vec::new()
-        } else {
-            Attributes::read(env, attributes)?.wire()
-        };
+        let attributes = Attributes::wire_at(env, attributes)?;
         let mut request = CreateTimerRequest {
-            access,
-            manual: i32::from(kind == 0),
+            access: access as u32,
+            manual: i32::from(kind as u32 == 0),
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&attributes], &mut [])?;
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtOpenTimer(*handle, access, *attributes)
-pub fn open_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_timer<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
-        let attr = open_attributes(env, attributes)?;
+        write_handle(env, handle, 0)?;
+        let attr = Attributes::read_open(env, attributes)?;
         let mut request = OpenTimerRequest {
-            access,
+            access: access as u32,
             attributes: attr.attributes,
             rootdir: attr.root,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&attr.name_bytes()], &mut [])?;
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtSetTimer(handle, *when, callback, arg, resume, period, *state)
-pub fn set_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn set_timer<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, when, callback, arg, resume, period, state] = args else {
         unreachable!()
     };
+    let handle = handle as u32;
     status::finish((|| {
-        let expire = i64::from(read_u32(env, when)?) | i64::from(read_u32(env, when + 4)?) << 32;
+        // The callback of an AMD64 timer is not delivered.
+        if env.is_64() && callback != 0 {
+            return Err(status::NOT_SUPPORTED.into());
+        }
+        let expire = read_i64(env, when)?;
         let mut request = SetTimerRequest {
             handle,
             expire,
-            callback: u64::from(callback),
-            arg: u64::from(arg),
+            callback,
+            arg,
             period: period as i32,
             ..Default::default()
         };
@@ -961,14 +979,15 @@ pub fn set_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         status::check(reply.header.error)?;
         let when = (expire != TIMEOUT_INFINITE).then(|| deadline_us(env, expire));
-        let timers = env.ext.get_or_default::<Timers>();
+        let timers = env.ext_mut().get_or_default::<Timers>();
         if let Some(deadline_us) = when {
             timers.armed.insert(handle, TimerEntry { deadline_us });
         } else {
             timers.armed.remove(&handle);
         }
-        for &wake in timers.waits.values() {
-            env.sys.set_event(wake);
+        let waits: Vec<_> = timers.waits.values().copied().collect();
+        for wake in waits {
+            env.set_event(wake);
         }
         if resume as u8 != 0 {
             return Err(0x4000_0025.into());
@@ -978,10 +997,11 @@ pub fn set_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtCancelTimer(handle, *state)
-pub fn cancel_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn cancel_timer<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, state] = args else {
         unreachable!()
     };
+    let handle = handle as u32;
     status::finish((|| {
         let mut request = CancelTimerRequest {
             handle,
@@ -992,18 +1012,17 @@ pub fn cancel_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             write_bytes(env, state, &[reply.signaled as u8])?;
         }
         status::check(reply.header.error)?;
-        if let Some(timers) = env.ext.try_get_mut::<Timers>() {
-            timers.armed.remove(&handle);
-        }
+        forget_timer(env.ext_mut(), handle);
         Ok(())
     })())
 }
 
 /// NtQueryTimer(handle, class, *info, length, *returned)
-pub fn query_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query_timer<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, class, info, length, returned] = args else {
         unreachable!()
     };
+    let (handle, class, length) = (handle as u32, class as u32, length as u32);
     status::finish((|| {
         if class != 0 {
             return Err(status::INVALID_INFO_CLASS.into());
@@ -1017,9 +1036,9 @@ pub fn query_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         let now = if reply.when > 0 {
-            env.sys.clock.system_time()
+            env.services_mut().clock.system_time()
         } else {
-            Time::now(&mut env.sys.clock).monotonic
+            Time::now(&mut env.services_mut().clock).monotonic
         };
         let remaining = reply.when.unsigned_abs().saturating_sub(now);
         write_bytes(env, info, &remaining.to_le_bytes())?;
@@ -1032,7 +1051,7 @@ pub fn query_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtTestAlert(): deliver a pending user APC and return success.
-pub fn test_alert(env: &mut Env<'_>, _: &[u32]) -> Outcome {
+pub fn test_alert<H: Host>(env: &mut H, _: &[u64]) -> Reply<H> {
     let select = new_select(
         env,
         Vec::new(),
@@ -1043,8 +1062,8 @@ pub fn test_alert(env: &mut Env<'_>, _: &[u32]) -> Outcome {
         env,
         select,
         Box::new(|env, ended| match ended {
-            Ended::Status(_) => Outcome::Return(status::SUCCESS),
-            Ended::Apc { func, args } => run_apc(env, None, func, args, status::SUCCESS),
+            Ended::Status(_) => status::done(status::SUCCESS),
+            Ended::Apc(apc) => env.run_apc(apc, status::SUCCESS),
         }),
     )
 }
@@ -1071,16 +1090,22 @@ fn alert_index(tid: u32) -> Result<u32, Status> {
     Ok(index)
 }
 
-fn alert_slot(env: &mut Env<'_>, tid: u32) -> Result<(u32, adv_machine::sched::Handle), Status> {
+fn alert_slot(
+    env: &mut impl Caller,
+    tid: u32,
+) -> Result<(u32, adv_machine::sched::Handle), Status> {
     let index = alert_index(tid)?;
-    if let Some(slot) = env.ext.get_or_default::<Alerts>().0.get(&index) {
+    if let Some(slot) = env.ext_mut().get_or_default::<Alerts>().0.get(&index) {
         return Ok((index, slot.event));
     }
-    let event = env.sys.objects.insert(adv_machine::sched::Object::Event {
-        manual_reset: true,
-        signaled: false,
-    });
-    env.ext.get_or_default::<Alerts>().0.insert(
+    let event = env
+        .services_mut()
+        .objects
+        .insert(adv_machine::sched::Object::Event {
+            manual_reset: true,
+            signaled: false,
+        });
+    env.ext_mut().get_or_default::<Alerts>().0.insert(
         index,
         AlertSlot {
             event,
@@ -1090,40 +1115,30 @@ fn alert_slot(env: &mut Env<'_>, tid: u32) -> Result<(u32, adv_machine::sched::H
     Ok((index, event))
 }
 
-fn alert_event(env: &mut Env<'_>, tid: u32) -> Result<adv_machine::sched::Handle, Status> {
-    alert_slot(env, tid).map(|(_, event)| event)
+/// Notes whether the thread of alert `index` waits for a lock, and returns
+/// what was noted before.
+fn note_contended_wait(env: &mut impl Caller, index: u32, contended: bool) -> bool {
+    env.ext_mut()
+        .get_or_default::<Alerts>()
+        .0
+        .get_mut(&index)
+        .is_some_and(|slot| std::mem::replace(&mut slot.contended_wait, contended))
 }
 
 /// NtAlertThreadByThreadId(tid)
-pub fn alert_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    match alert_slot(env, args[0]) {
+pub fn alert_thread<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    match alert_slot(env, args[0] as u32) {
         Ok((index, event)) => {
-            let signaler = trace_signaler(env);
-            let handoff = env
-                .ext
-                .get_or_default::<Alerts>()
-                .0
-                .get_mut(&index)
-                .is_some_and(|slot| std::mem::take(&mut slot.contended_wait));
-            if handoff {
-                env.sys
-                    .set_event_handoff(event, adv_machine::WakePriority::Normal, signaler);
-            } else {
-                // A bare alert stays pending until the waiter resumes.
-                // Keep the notifier's turn when arming preemption so adjacent
-                // alerts can coalesce (NT-PROC-2, PROC-MACH-5).
-                env.sys
-                    .set_event_from(event, adv_machine::WakePriority::Normal, signaler);
-                env.sys.note_thread_alert();
-            }
-            Outcome::Return(status::SUCCESS)
+            let contended = note_contended_wait(env, index, false);
+            env.alert(event, contended);
+            status::done(status::SUCCESS)
         }
-        Err(status) => Outcome::Return(status),
+        Err(code) => status::done(code),
     }
 }
 
 /// NtWaitForAlertByThreadId(address, *timeout)
-pub fn wait_alert(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn wait_alert<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let address = args[0];
     let result = (|| {
         let tid = server::current_tid(env)?;
@@ -1132,59 +1147,57 @@ pub fn wait_alert(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let deadline = timeout.map(|timeout| deadline_us(env, timeout));
         Ok((index, event, deadline))
     })();
-    match result {
-        Ok((index, handle, deadline)) => {
-            if address != 0
-                && let Some(slot) = env.ext.get_or_default::<Alerts>().0.get_mut(&index)
-            {
-                slot.contended_wait = true;
-            }
-            Outcome::block(Wait::Object { handle, deadline }, move |env, resume| {
-                if let Some(slot) = env.ext.get_or_default::<Alerts>().0.get_mut(&index) {
-                    slot.contended_wait = false;
-                }
-                if matches!(
-                    resume,
-                    adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout)
-                ) {
-                    Outcome::Return(0x102)
-                } else {
-                    env.sys.reset_event(handle);
-                    Outcome::Return(0x101)
-                }
-            })
-        }
-        Err(error) => status::finish(Err(error)),
+    let (index, handle, deadline) = match result {
+        Ok(wait) => wait,
+        Err(error) => return status::finish(Err(error)),
+    };
+    if address != 0 {
+        note_contended_wait(env, index, true);
     }
+    let wait = Wait::Object { handle, deadline };
+    H::World::block(wait, false, move |env, resume| {
+        note_contended_wait(env, index, false);
+        if matches!(
+            resume,
+            adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout)
+        ) {
+            status::done(0x102)
+        } else {
+            env.services_mut().reset_event(handle);
+            status::done(0x101)
+        }
+    })
 }
 
 /// NtOpenEvent(*handle, access, *attributes)
-pub fn open_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        write_u32(env, args[0], 0)?;
-        let attr = open_attributes(env, args[2])?;
+        write_handle(env, args[0], 0)?;
+        let attr = Attributes::read_open(env, args[2])?;
         let mut request = crate::protocol::OpenEventRequest {
-            access: args[1],
+            access: args[1] as u32,
             attributes: attr.attributes,
             rootdir: attr.root,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&attr.name_bytes()], &mut [])?;
-        write_u32(env, args[0], reply.handle)?;
+        write_handle(env, args[0], reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtQueryEvent(handle, class, *info, length, *result_length)
-pub fn query_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        if args[1] != 0 {
+        if args[1] as u32 != 0 {
             return Err(status::INVALID_INFO_CLASS.into());
         }
-        if args[3] != 8 {
+        if args[3] as u32 != 8 {
             return Err(status::INFO_LENGTH_MISMATCH.into());
         }
-        if let Some(value) = inproc_operation(env, args[0], 2, 1, ntsync::EVENT_READ, [0; 2])? {
+        if let Some(value) =
+            inproc_operation(env, args[0] as u32, 2, 1, ntsync::EVENT_READ, [0; 2])?
+        {
             write_u32(env, args[2], u32::from(value[0] == 0))?;
             write_u32(env, args[2] + 4, value[1])?;
             if args[4] != 0 {
@@ -1193,7 +1206,7 @@ pub fn query_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             return Ok(());
         }
         let mut request = crate::protocol::QueryEventRequest {
-            handle: args[0],
+            handle: args[0] as u32,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
@@ -1208,19 +1221,20 @@ pub fn query_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtPulseEvent(handle, *previous_state)
-pub fn pulse_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn pulse_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     event_op(env, args, 0)
 }
 
 /// NtSignalAndWaitForSingleObject(signal, wait, alertable, *timeout)
-pub fn signal_and_wait(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    if args[0] == 0 {
-        return Outcome::Return(status::INVALID_HANDLE);
+pub fn signal_and_wait<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let [signal, wait] = [args[0], args[1]].map(|handle| handle as u32);
+    if signal == 0 {
+        return status::done(status::INVALID_HANDLE);
     }
-    if let Some(outcome) = inproc_wait(env, &[args[1]], true, args[2], args[3], Some(args[0])) {
+    if let Some(outcome) = inproc_wait(env, &[wait], true, args[2], args[3], Some(signal)) {
         return outcome;
     }
-    let op = [3u32, args[1], args[0]]
+    let op = [3u32, wait, signal]
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect();
@@ -1244,11 +1258,7 @@ pub fn create_debug(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if args[3] & !1 != 0 {
             return Err(status::INVALID_PARAMETER.into());
         }
-        let attributes = if args[2] == 0 {
-            Vec::new()
-        } else {
-            Attributes::read(env, args[2])?.wire()
-        };
+        let attributes = Attributes::wire_at(env, args[2])?;
         let mut request = crate::protocol::CreateDebugObjRequest {
             access: args[1],
             flags: args[3],
@@ -1270,37 +1280,39 @@ pub fn convert_counter(_: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtOpenMutant(*handle, access, *attributes)
-pub fn open_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_mutant<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        write_u32(env, args[0], 0)?;
-        let attr = open_attributes(env, args[2])?;
+        write_handle(env, args[0], 0)?;
+        let attr = Attributes::read_open(env, args[2])?;
         let mut request = crate::protocol::OpenMutexRequest {
-            access: args[1],
+            access: args[1] as u32,
             attributes: attr.attributes,
             rootdir: attr.root,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&attr.name_bytes()], &mut [])?;
-        write_u32(env, args[0], reply.handle)?;
+        write_handle(env, args[0], reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtSetEventBoostPriority(handle)
 pub fn boost_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    set_event(env, &[args[0], 0])
+    set_event(env, &[args[0].into(), 0])
 }
 
 /// NtQueryMutant(handle, class, *info, length, *result_length)
-pub fn query_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query_mutant<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        if args[1] != 0 {
+        if args[1] as u32 != 0 {
             return Err(status::INVALID_INFO_CLASS.into());
         }
-        if args[3] != 8 {
+        if args[3] as u32 != 8 {
             return Err(status::INFO_LENGTH_MISMATCH.into());
         }
-        if let Some(value) = inproc_operation(env, args[0], 3, 1, ntsync::MUTEX_READ, [0; 2])? {
+        if let Some(value) =
+            inproc_operation(env, args[0] as u32, 3, 1, ntsync::MUTEX_READ, [0; 2])?
+        {
             write_u32(env, args[2], 1u32.wrapping_sub(value[1]))?;
             let tid = server::current_tid(env)?;
             write_bytes(
@@ -1314,7 +1326,7 @@ pub fn query_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             return Ok(());
         }
         let mut request = crate::protocol::QueryMutexRequest {
-            handle: args[0],
+            handle: args[0] as u32,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
@@ -1333,37 +1345,33 @@ pub fn query_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtCreateKeyedEvent(*handle, access, *attributes, flags)
-pub fn create_keyed_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn create_keyed_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        write_u32(env, args[0], 0)?;
-        let attr = if args[2] == 0 {
-            Vec::new()
-        } else {
-            Attributes::read(env, args[2])?.wire()
-        };
+        write_handle(env, args[0], 0)?;
+        let attr = Attributes::wire_at(env, args[2])?;
         let mut request = crate::protocol::CreateKeyedEventRequest {
-            access: args[1],
+            access: args[1] as u32,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&attr], &mut [])?;
-        write_u32(env, args[0], reply.handle)?;
+        write_handle(env, args[0], reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtOpenKeyedEvent(*handle, access, *attributes)
-pub fn open_keyed_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_keyed_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        write_u32(env, args[0], 0)?;
-        let attr = open_attributes(env, args[2])?;
+        write_handle(env, args[0], 0)?;
+        let attr = Attributes::read_open(env, args[2])?;
         let mut request = crate::protocol::OpenKeyedEventRequest {
-            access: args[1],
+            access: args[1] as u32,
             attributes: attr.attributes,
             rootdir: attr.root,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&attr.name_bytes()], &mut [])?;
-        write_u32(env, args[0], reply.handle)?;
+        write_handle(env, args[0], reply.handle)?;
         status::check(reply.header.error)
     })())
 }
@@ -1372,11 +1380,7 @@ pub fn open_keyed_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 pub fn create_completion(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     status::finish((|| {
         write_u32(env, args[0], 0)?;
-        let attr = if args[2] == 0 {
-            Vec::new()
-        } else {
-            Attributes::read(env, args[2])?.wire()
-        };
+        let attr = Attributes::wire_at(env, args[2])?;
         let mut request = crate::protocol::CreateCompletionRequest {
             access: args[1],
             concurrent: args[3],
@@ -1391,22 +1395,23 @@ pub fn create_completion(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 struct KeyedEvent(u32);
 
 /// NtWaitForKeyedEvent(handle, key, alertable, *timeout)
-pub fn wait_keyed_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn wait_keyed_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     keyed_event(env, args, 4)
 }
 
 /// NtReleaseKeyedEvent(handle, key, alertable, *timeout)
-pub fn release_keyed_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn release_keyed_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     keyed_event(env, args, 5)
 }
 
-fn keyed_event(env: &mut Env<'_>, args: &[u32], op: u32) -> Outcome {
-    if args[1] & 1 != 0 {
-        return Outcome::Return(INVALID_PARAMETER_1);
+fn keyed_event<H: Host>(env: &mut H, args: &[u64], op: u32) -> Reply<H> {
+    let (handle, key) = (args[0] as u32, args[1]);
+    if key & 1 != 0 {
+        return status::done(INVALID_PARAMETER_1);
     }
-    let handle = if args[0] != 0 {
-        args[0]
-    } else if let Some(event) = env.ext.try_get::<KeyedEvent>() {
+    let handle = if handle != 0 {
+        handle
+    } else if let Some(event) = env.ext().try_get::<KeyedEvent>() {
         event.0
     } else {
         let mut request = crate::protocol::CreateKeyedEventRequest {
@@ -1416,15 +1421,15 @@ fn keyed_event(env: &mut Env<'_>, args: &[u32], op: u32) -> Outcome {
         let result = server::request(env, &mut request, &[], &mut []);
         match result {
             Ok((reply, _)) if reply.header.error == 0 => {
-                env.ext.insert(KeyedEvent(reply.handle));
+                env.ext_mut().insert(KeyedEvent(reply.handle));
                 reply.handle
             }
-            Ok((reply, _)) => return Outcome::Return(reply.header.error),
+            Ok((reply, _)) => return status::done(reply.header.error),
             Err(error) => return status::finish(Err(error)),
         }
     };
     let mut data = Vec::new();
-    for value in [op, handle, args[1], 0] {
+    for value in [op, handle, key as u32, (key >> 32) as u32] {
         data.extend_from_slice(&value.to_le_bytes());
     }
     begin_select(
@@ -1444,7 +1449,7 @@ fn keyed_event(env: &mut Env<'_>, args: &[u32], op: u32) -> Outcome {
 pub fn open_completion(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     status::finish((|| {
         write_u32(env, args[0], 0)?;
-        let attr = open_attributes(env, args[2])?;
+        let attr = Attributes::read_open(env, args[2])?;
         let mut request = crate::protocol::OpenCompletionRequest {
             access: args[1],
             attributes: attr.attributes,
@@ -1458,16 +1463,16 @@ pub fn open_completion(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtAlertMultipleThreadByThreadId(*ids, count, unknown, unknown)
-pub fn alert_multiple(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn alert_multiple<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
         let mut events = Vec::new();
-        for index in 0..args[1] {
-            events.push(alert_event(env, read_u32(env, args[0] + index * 4)?)?);
+        for index in 0..u64::from(args[1] as u32) {
+            let tid = read_handle(env, args[0].wrapping_add(index * env.pointer()))?;
+            events.push(alert_slot(env, tid)?.1);
         }
         for event in events {
-            let signaler = trace_signaler(env);
-            env.sys
-                .set_event_from(event, adv_machine::WakePriority::Normal, signaler);
+            let signaler = env.signaler();
+            env.signal_event(event, adv_machine::WakePriority::Normal, signaler);
         }
         Ok(())
     })())
@@ -1477,11 +1482,7 @@ pub fn alert_multiple(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 pub fn create_job(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     status::finish((|| {
         write_u32(env, args[0], 0)?;
-        let attr = if args[2] == 0 {
-            Vec::new()
-        } else {
-            Attributes::read(env, args[2])?.wire()
-        };
+        let attr = Attributes::wire_at(env, args[2])?;
         let mut request = crate::protocol::CreateJobRequest {
             access: args[1],
             ..Default::default()
@@ -1496,7 +1497,7 @@ pub fn create_job(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 pub fn open_job(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     status::finish((|| {
         write_u32(env, args[0], 0)?;
-        let attr = open_attributes(env, args[2])?;
+        let attr = Attributes::read_open(env, args[2])?;
         let mut request = crate::protocol::OpenJobRequest {
             access: args[1],
             attributes: attr.attributes,
@@ -1581,7 +1582,7 @@ pub fn remove_completion(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 }
             }
             Ended::Status(status) => Outcome::Return(status),
-            Ended::Apc { .. } => unreachable!(),
+            Ended::Apc(_) => unreachable!(),
         }),
     )
 }
@@ -1692,14 +1693,11 @@ pub fn remove_completion_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 }
             }
             Ended::Status(code) => completion_ex_end(env, args[3], 0, code),
-            Ended::Apc {
-                func,
-                args: apc_args,
-            } => {
+            Ended::Apc(apc) => {
                 if let Err(error) = write_u32(env, args[3], 1) {
                     return Outcome::Return(error);
                 }
-                run_apc(env, None, func, apc_args, USER_APC)
+                run_apc(env, None, apc, USER_APC)
             }
         }),
     )
@@ -1730,7 +1728,7 @@ fn completion_ex_end(env: &mut Env<'_>, written: u32, count: u32, code: u32) -> 
 }
 
 /// NtClearEvent(handle)
-pub fn clear_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn clear_event<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     reset_event(env, &[args[0], 0])
 }
 
@@ -2124,14 +2122,21 @@ fn debug_event(env: &mut Env<'_>, args: [u32; 4], wait: bool) -> Outcome {
         Err(status::Error::Status(0x8000_000d)) => debug_event(env, args, true),
         Err(status::Error::Status(status::PENDING)) if !wait => Outcome::Return(0x102),
         Err(status::Error::Status(status::PENDING)) => {
-            let then: Then = Box::new(move |env, ended| match ended {
+            let then: Then<crate::host::Machine32> = Box::new(move |env, ended| match ended {
                 Ended::Status(0) => debug_event(env, args, false),
                 Ended::Status(code) => Outcome::Return(code),
-                Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
+                Ended::Apc(apc) => run_apc(env, None, apc, USER_APC),
             });
             // As NtWaitForSingleObject: a debug object's sync is in-process
             // when the device exists, and the server cannot queue on it.
-            let then = match prepare_inproc_wait(env, &[args[0]], true, args[1], args[2], None) {
+            let then = match prepare_inproc_wait(
+                env,
+                &[args[0]],
+                true,
+                args[1].into(),
+                args[2].into(),
+                None,
+            ) {
                 Ok(wait) => return run_inproc_wait(env, wait, then),
                 Err(status::Error::Status(status::NOT_IMPLEMENTED)) => then,
                 Err(error) => return status::finish(Err(error)),
@@ -2158,7 +2163,7 @@ fn debug_event(env: &mut Env<'_>, args: [u32; 4], wait: bool) -> Outcome {
 }
 
 fn inproc_get(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     handle: u32,
     kind: u32,
     access: u32,
@@ -2188,7 +2193,7 @@ fn inproc_status(errno: i32, command: u32) -> Status {
     }
 }
 fn inproc_operation(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     handle: u32,
     kind: u32,
     access: u32,
@@ -2196,7 +2201,7 @@ fn inproc_operation(
     value: [u32; 2],
 ) -> Result<Option<[u32; 2]>, status::Error> {
     let priority = adv_machine::WakePriority::Normal;
-    let signaler = trace_signaler(env);
+    let signaler = env.signaler();
     inproc_operation_as(
         env,
         handle,
@@ -2208,7 +2213,7 @@ fn inproc_operation(
     )
 }
 fn inproc_operation_as(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     handle: u32,
     kind: u32,
     access: u32,
@@ -2234,13 +2239,18 @@ fn inproc_operation_as(
 type InprocCompletion = std::rc::Weak<ntsync::Completion>;
 #[derive(Default)]
 struct InprocWaits(Vec<(adv_machine::sched::Handle, InprocCompletion, bool)>);
-pub(crate) fn deliver_inproc(env: &mut Env<'_>) -> bool {
+pub(crate) fn deliver_inproc(env: &mut impl Caller) -> bool {
     deliver_inproc_as(env, adv_machine::WakePriority::Normal)
 }
-fn deliver_inproc_as(env: &mut Env<'_>, priority: adv_machine::WakePriority) -> bool {
-    let Some(waits) = env.ext.try_get_mut::<InprocWaits>() else {
+fn deliver_inproc_as(env: &mut impl Caller, priority: adv_machine::WakePriority) -> bool {
+    let Some(waits) = env.ext_mut().try_get_mut::<InprocWaits>() else {
         return false;
     };
+    // Signaling takes the caller, so the waits leave their owner meanwhile.
+    if waits.0.is_empty() {
+        return false;
+    }
+    let mut waits = std::mem::take(waits);
     let mut delivered = false;
     waits.0.retain_mut(|(wake, result, notified)| {
         let Some(result) = result.upgrade() else {
@@ -2248,19 +2258,20 @@ fn deliver_inproc_as(env: &mut Env<'_>, priority: adv_machine::WakePriority) -> 
         };
         if let Some(completed) = result.get() {
             if !*notified {
-                *notified = env.sys.set_event_from(*wake, priority, completed.signaler);
+                *notified = env.signal_event(*wake, priority, completed.signaler);
             }
             // A family delivery pass still needs to see this ready process.
             delivered |= *notified;
         }
         true
     });
+    *env.ext_mut().get_mut::<InprocWaits>() = waits;
     delivered
 }
 
 /// Set an audio notification event; the waiters it satisfies run first, as
 /// the built-in stack's audio wakes do.
-pub fn set_audio_event(env: &mut Env<'_>, handle: u32) -> Result<(), status::Error> {
+pub fn set_audio_event(env: &mut impl Caller, handle: u32) -> Result<(), status::Error> {
     signal_as(
         env,
         handle,
@@ -2270,6 +2281,7 @@ pub fn set_audio_event(env: &mut Env<'_>, handle: u32) -> Result<(), status::Err
     .map(drop)
 }
 struct InprocWait {
+    observation: bool,
     pending: ntsync::Pending,
     _objects: Vec<server::InprocFd>,
     _alert: Option<server::InprocFd>,
@@ -2278,14 +2290,14 @@ struct InprocWait {
     deadline: Option<u64>,
     wake: Option<adv_machine::sched::Handle>,
 }
-fn inproc_wait(
-    env: &mut Env<'_>,
+fn inproc_wait<H: Host>(
+    env: &mut H,
     handles: &[u32],
     any: bool,
-    alertable: u32,
-    timeout: u32,
+    alertable: u64,
+    timeout: u64,
     signal: Option<u32>,
-) -> Option<Outcome> {
+) -> Option<Reply<H>> {
     server::inproc_device(env)?;
     match prepare_inproc_wait(env, handles, any, alertable, timeout, signal) {
         Err(status::Error::Status(status::NOT_IMPLEMENTED)) => None,
@@ -2294,22 +2306,23 @@ fn inproc_wait(
             env,
             wait,
             Box::new(|env, ended| match ended {
-                Ended::Status(code) => Outcome::Return(code),
-                Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
+                Ended::Status(code) => status::done(code),
+                Ended::Apc(apc) => env.run_apc(apc, USER_APC),
             }),
         )),
     }
 }
 fn prepare_inproc_wait(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     handles: &[u32],
     any: bool,
-    alertable: u32,
-    timeout: u32,
+    alertable: u64,
+    timeout: u64,
     signal: Option<u32>,
 ) -> Result<InprocWait, status::Error> {
     let device = server::inproc_device(env).ok_or(status::NOT_IMPLEMENTED)?;
     (|| {
+        let observation = signal.is_none() && env.services().proves_polls;
         let signal = signal
             .map(|handle| inproc_get(env, handle, 0, 0))
             .transpose()?;
@@ -2335,8 +2348,8 @@ fn prepare_inproc_wait(
                 4 => (ntsync::SEM_RELEASE, [1, 0]),
                 _ => unreachable!(),
             };
+            let signaler = env.signaler();
             // SAFETY: value supplies the command's UAPI fields.
-            let signaler = trace_signaler(env);
             unsafe {
                 ntsync::ioctl_from(signal.fd.as_raw_fd(), command, value.as_mut_ptr(), signaler)
             }
@@ -2374,6 +2387,7 @@ fn prepare_inproc_wait(
         let pending = unsafe { ntsync::wait_ioctl(device, command, &args) }
             .map_err(|e| status::Error::from(inproc_status(e, command)))?;
         Ok::<_, status::Error>(InprocWait {
+            observation: observation && timeout == Some(0),
             pending,
             _objects: objects,
             _alert: alert,
@@ -2384,7 +2398,7 @@ fn prepare_inproc_wait(
         })
     })()
 }
-fn run_inproc_wait(env: &mut Env<'_>, mut wait: InprocWait, then: Then) -> Outcome {
+fn run_inproc_wait<H: Host>(env: &mut H, mut wait: InprocWait, then: Then<H::World>) -> Reply<H> {
     let result = wait.pending.result().map(|result| {
         result
             .map(|(index, dead)| {
@@ -2398,16 +2412,18 @@ fn run_inproc_wait(env: &mut Env<'_>, mut wait: InprocWait, then: Then) -> Outco
     });
     let result = result.or_else(|| {
         wait.deadline
-            .filter(|&d| d <= env.sys.clock.now_us())
+            .filter(|&d| d <= env.services().clock.now_us())
             .map(|_| 0x102)
     });
     if let Some(result) = result {
+        // Both immediate ETIMEDOUT and expiry here observe the same objects.
+        if result == 0x102 && wait.observation {
+            env.services_mut()
+                .poll_observation(adv_machine::Observation::Object);
+        }
         if let Some(wake) = wait.wake {
-            env.ext
-                .get_or_default::<Timers>()
-                .waits
-                .remove(&env.context);
-            env.sys.objects.close(wake);
+            end_wait(env);
+            env.services_mut().objects.close(wake);
         }
         drop(wait);
         if result == USER_APC {
@@ -2419,17 +2435,21 @@ fn run_inproc_wait(env: &mut Env<'_>, mut wait: InprocWait, then: Then) -> Outco
             );
             return run_select(env, select, then);
         }
-        return then(env, Ended::Status(result));
+        return conclude(env, then, Ended::Status(result));
     }
     let wake = *wait.wake.get_or_insert_with(|| {
-        let wake = env.sys.objects.insert(adv_machine::sched::Object::Event {
-            manual_reset: false,
-            signaled: false,
-        });
-        env.ext
-            .get_or_default::<InprocWaits>()
-            .0
-            .push((wake, wait.pending.completion(), false));
+        let wake = env
+            .services_mut()
+            .objects
+            .insert(adv_machine::sched::Object::Event {
+                manual_reset: false,
+                signaled: false,
+            });
+        env.ext_mut().get_or_default::<InprocWaits>().0.push((
+            wake,
+            wait.pending.completion(),
+            false,
+        ));
         wake
     });
     let timer = match timer_deadline(env) {
@@ -2440,20 +2460,19 @@ fn run_inproc_wait(env: &mut Env<'_>, mut wait: InprocWait, then: Then) -> Outco
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    env.ext
+    let context = env.context();
+    env.ext_mut()
         .get_or_default::<Timers>()
         .waits
-        .insert(env.context, wake);
-    Outcome::block(
-        Wait::Object {
-            handle: wake,
-            deadline,
-        },
-        move |env, _| {
-            if wait.pending.result().is_none() || has_due_timer(env) {
-                server::run(env);
-            }
-            run_inproc_wait(env, wait, then)
-        },
-    )
+        .insert(context, wake);
+    let object = Wait::Object {
+        handle: wake,
+        deadline,
+    };
+    H::World::block(object, false, move |env, _| {
+        if wait.pending.result().is_none() || has_due_timer(env) {
+            server::run(env);
+        }
+        run_inproc_wait(env, wait, then)
+    })
 }

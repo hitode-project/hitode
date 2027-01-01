@@ -169,7 +169,7 @@ fn analyze(
 }
 
 /// The cells of a frame. One runs from a cut or a gap to the next.
-fn cells(frame: &BTreeSet<i32>, cuts: &BTreeSet<i32>) -> BTreeMap<i32, u8> {
+pub(super) fn cells(frame: &BTreeSet<i32>, cuts: &BTreeSet<i32>) -> BTreeMap<i32, u8> {
     let mut cells = BTreeMap::new();
     let mut start = None;
     for &p in frame {

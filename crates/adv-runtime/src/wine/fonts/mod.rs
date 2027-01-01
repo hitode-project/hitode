@@ -16,6 +16,8 @@ mod eudc;
 mod kerning;
 mod layout;
 mod logical;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+pub(super) mod native64;
 mod paint;
 mod placement;
 mod rectangle;
@@ -54,8 +56,24 @@ pub(super) struct Fonts {
 }
 pub(crate) use resource::SharedPublic;
 
+pub(super) fn install_win32_frontend(ext: &mut adv_machine::Ext) {
+    ext.insert(adv_nt::native::FontFrontend(driver::run));
+}
+
 pub(super) fn install<B: adv_cpu::backend::Backend>(
     machine: &mut adv_machine::Machine<B>,
+    text: Text,
+    locale: u32,
+    public: SharedPublic,
+) {
+    install_ext(&mut machine.ext, text, locale, public);
+    machine
+        .ext
+        .insert(adv_nt::native::FontFrontend(driver::run));
+}
+
+pub(super) fn install_ext(
+    ext: &mut adv_machine::Ext,
     text: Text,
     locale: u32,
     public: SharedPublic,
@@ -76,7 +94,7 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
     });
     let mut apis = Registry::default();
     register(&mut apis);
-    machine.ext.insert(Fonts {
+    ext.insert(Fonts {
         text,
         apis,
         codec: adv_os::nls::Codec::new(acp),
@@ -93,9 +111,6 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
         public_seen: 0,
         mirrored: Default::default(),
     });
-    machine
-        .ext
-        .insert(adv_nt::native::FontFrontend(driver::run));
 }
 fn set_last_error(env: &mut Env<'_>, value: u32) {
     let _ = env
@@ -192,7 +207,11 @@ fn request_for_handle(env: &Env<'_>, font: u32) -> FontRequest {
 }
 /// The request a LOGFONTW makes, whether or not a font object holds it.
 fn request_for_logfont(env: &Env<'_>, raw: [u8; 92]) -> FontRequest {
-    if let Some(fonts) = env.ext.try_get::<Fonts>() {
+    request_for_logfont_ext(env.ext, raw)
+}
+
+fn request_for_logfont_ext(ext: &adv_machine::Ext, raw: [u8; 92]) -> FontRequest {
+    if let Some(fonts) = ext.try_get::<Fonts>() {
         let mut cache = fonts.logfont_cache.borrow_mut();
         if let Some(pos) = cache.iter().position(|(cached, _)| *cached == raw) {
             if pos != 0 {
@@ -368,13 +387,7 @@ fn metrics_w(env: &mut Env<'_>, dc: Handle, output: GuestPtr<u8>) -> i32 {
     let request = font_request(env, dc.0);
     match env.ext.get_mut::<Fonts>().text.unicode_metrics(&request) {
         Ok((metrics, characters)) => {
-            let common = pack_metrics(&metrics);
-            let mut bytes = [0; 60];
-            bytes[..44].copy_from_slice(&common[..44]);
-            for (index, character) in characters.into_iter().enumerate() {
-                bytes[44 + index * 2..46 + index * 2].copy_from_slice(&character.to_le_bytes());
-            }
-            bytes[52..57].copy_from_slice(&common[48..53]);
+            let bytes = wide_metrics(&metrics, characters);
             if env.cpu.write(output.addr(), &bytes).is_err() {
                 set_last_error(env, 87);
                 return 0;
@@ -779,38 +792,17 @@ fn glyph(
         set_last_error(env, 87);
         Outcome::Return(GDI_ERROR)
     };
-    if format & !0x1ff != 0 || !matches!(format & 0x7f, 0..=6) {
-        return fail(env);
-    }
     let Ok(matrix) = matrix.read(env.cpu) else {
         return fail(env);
     };
-    let fixed = |at| i32::from_le_bytes(matrix[at..at + 4].try_into().unwrap());
     let font = font_request(env, dc);
-    let request = GlyphRequest {
-        character: if format & 0x80 != 0 {
-            Character::GlyphIndex(character)
-        } else if ansi {
-            ansi_character(env, &font, character)
-        } else {
-            Character::Unicode(character)
-        },
-        format: match format & 0x7f {
-            0 => GlyphFormat::Metrics,
-            1 => GlyphFormat::Monochrome,
-            2 => GlyphFormat::QuadraticOutline,
-            3 => GlyphFormat::CubicOutline,
-            4 => GlyphFormat::Gray2,
-            5 => GlyphFormat::Gray4,
-            _ => GlyphFormat::Gray8,
-        },
-        hinted: format & 0x100 == 0,
-        transform: Transform {
-            xx: fixed(0),
-            xy: fixed(4),
-            yx: fixed(8),
-            yy: fixed(12),
-        },
+    let character = if ansi && format & 0x80 == 0 {
+        ansi_character(env, &font, character)
+    } else {
+        Character::Unicode(character)
+    };
+    let Some(request) = glyph_request(character, format, matrix) else {
+        return fail(env);
     };
     let character = request.character;
     match env.ext.get_mut::<Fonts>().text.glyph(&font, request) {
@@ -844,15 +836,8 @@ fn glyph(
             } else {
                 Cow::Borrowed(&[][..])
             };
-            let mut glyph_metrics = glyph.metrics;
-            if glyph_metrics.width == 0 && glyph_metrics.height == 0 {
-                // GetGlyphOutline reports a 1×1 black box for an empty glyph
-                // even when the outline or bitmap needs zero bytes.
-                glyph_metrics.width = 1;
-                glyph_metrics.height = 1;
-            }
             if metrics
-                .write(env.cpu, pack_glyph_metrics(glyph_metrics))
+                .write(env.cpu, pack_glyph_metrics(glyph.metrics))
                 .is_err()
                 || (fetch && !bytes.is_empty() && env.cpu.write(buffer.addr(), &bytes).is_err())
             {
@@ -868,6 +853,35 @@ fn glyph(
     }
 }
 
+fn glyph_request(character: Character, format: u32, matrix: [u8; 16]) -> Option<GlyphRequest> {
+    if format & !0x1ff != 0 || !matches!(format & 0x7f, 0..=6) {
+        return None;
+    }
+    let fixed = |at| i32::from_le_bytes(matrix[at..at + 4].try_into().unwrap());
+    Some(GlyphRequest {
+        character: match character {
+            Character::Unicode(c) if format & 0x80 != 0 => Character::GlyphIndex(c),
+            other => other,
+        },
+        format: match format & 0x7f {
+            0 => GlyphFormat::Metrics,
+            1 => GlyphFormat::Monochrome,
+            2 => GlyphFormat::QuadraticOutline,
+            3 => GlyphFormat::CubicOutline,
+            4 => GlyphFormat::Gray2,
+            5 => GlyphFormat::Gray4,
+            _ => GlyphFormat::Gray8,
+        },
+        hinted: format & 0x100 == 0,
+        transform: Transform {
+            xx: fixed(0),
+            xy: fixed(4),
+            yx: fixed(8),
+            yy: fixed(12),
+        },
+    })
+}
+
 fn code(character: Character) -> super::text_records::Code {
     use super::text_records::Code;
     match character {
@@ -878,8 +892,8 @@ fn code(character: Character) -> super::text_records::Code {
 }
 
 /// The key text records name `font` by; it stays valid while records are on.
-fn recorded_font(env: &mut Env<'_>, font: &FontRequest) -> u32 {
-    let recorded = &mut env.ext.get_mut::<Fonts>().recorded;
+fn recorded_font(ext: &mut adv_machine::Ext, font: &FontRequest) -> u32 {
+    let recorded = &mut ext.get_mut::<Fonts>().recorded;
     let key = recorded
         .iter()
         .position(|known| known == font)
@@ -915,7 +929,7 @@ fn record_glyph(
         return;
     }
     let thread = super::text_records::thread(env);
-    let key = recorded_font(env, font);
+    let key = recorded_font(env.ext, font);
     let mut records = super::text_records::records(env.ext).unwrap();
     let sequence = records.sequence();
     records.push(super::text_records::TextRecord::Glyph(
@@ -1019,6 +1033,17 @@ fn encode_family(value: Family) -> u8 {
         Family::Reserved(value) => value,
     }
 }
+fn wide_metrics(metrics: &text::TextMetrics, characters: [u16; 4]) -> [u8; 60] {
+    let common = pack_metrics(metrics);
+    let mut bytes = [0; 60];
+    bytes[..44].copy_from_slice(&common[..44]);
+    for (index, character) in characters.into_iter().enumerate() {
+        bytes[44 + index * 2..46 + index * 2].copy_from_slice(&character.to_le_bytes());
+    }
+    bytes[52..57].copy_from_slice(&common[48..53]);
+    bytes
+}
+
 fn pack_metrics(metrics: &text::TextMetrics) -> [u8; 56] {
     let mut bytes = [0; 56];
     for (i, value) in [
@@ -1058,7 +1083,12 @@ fn pack_metrics(metrics: &text::TextMetrics) -> [u8; 56] {
     ]);
     bytes
 }
-fn pack_glyph_metrics(metrics: text::GlyphMetrics) -> [u8; 20] {
+fn pack_glyph_metrics(mut metrics: text::GlyphMetrics) -> [u8; 20] {
+    // GetGlyphOutline reports a 1×1 black box even for an empty glyph.
+    if metrics.width == 0 && metrics.height == 0 {
+        metrics.width = 1;
+        metrics.height = 1;
+    }
     let mut bytes = [0; 20];
     for (i, value) in [
         metrics.width,

@@ -1176,6 +1176,20 @@ impl Text {
                 "monochrome text requires one-bit storage".into(),
             ));
         }
+        self.paint_indexed(request, paint, pixels, &palette)
+    }
+
+    /// Draw monochrome glyphs using the DIB's original RGBQUAD table.
+    pub fn paint_indexed(
+        &mut self,
+        request: &FontRequest,
+        paint: Paint<'_>,
+        pixels: Pixels<'_>,
+        palette: &[[u8; 4]],
+    ) -> Result<(), TextError> {
+        if palette.is_empty() || palette.len() > pixels.format.colors() {
+            return Err(TextError::Font("invalid text palette".into()));
+        }
         self.paint_inner(request, paint, pixels, Some(palette))
     }
 
@@ -1184,7 +1198,7 @@ impl Text {
         request: &FontRequest,
         paint: Paint<'_>,
         pixels: Pixels<'_>,
-        palette: Option<[[u8; 4]; 2]>,
+        palette: Option<&[[u8; 4]]>,
     ) -> Result<(), TextError> {
         // Pixels carries no color table. Passing an indexed BITMAPINFO with only
         // the direct-color masks would make GDI read beyond that native buffer.

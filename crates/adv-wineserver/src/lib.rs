@@ -76,6 +76,13 @@ impl Tracing for NoTracing {
     }
 }
 
+/// Architecture of a new prefix. An existing system.reg supplies its own #arch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixArch {
+    Win32,
+    Win64,
+}
+
 pub struct Config {
     /// The Wine prefix; it must exist and belong to the current user.
     pub prefix: PathBuf,
@@ -119,6 +126,7 @@ pub struct Server {
 
 /// The strings the server reads through `getenv`, and its executable path.
 struct Environment {
+    arch: PrefixArch,
     prefix: CString,
     executable: CString,
     server_root: CString,
@@ -344,10 +352,21 @@ impl Server {
 
     /// Starts the server and runs it until it first waits.
     pub fn start(config: &Config, clock: &dyn Clock) -> Result<Server, Error> {
+        Self::start_with_arch(config, clock, PrefixArch::Win32)
+    }
+
+    /// Start with an explicit WINEARCH for a new prefix. Win64 supports both
+    /// AMD64 and i386 processes in the same object namespace.
+    pub fn start_with_arch(
+        config: &Config,
+        clock: &dyn Clock,
+        arch: PrefixArch,
+    ) -> Result<Server, Error> {
         let c_path = |path: &Path| {
             CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Path(path.to_owned()))
         };
         let environment = Environment {
+            arch,
             prefix: c_path(&config.prefix)?,
             server_root: c_path(&config.server_dir)?,
             executable: c_path(&config.install.join("wineserver"))?,
@@ -532,8 +551,10 @@ extern "C" fn hitode_host_getenv(name: *const c_char) -> *const c_char {
     // SAFETY: the server passes NUL-terminated names.
     match unsafe { CStr::from_ptr(name) }.to_bytes() {
         b"WINEPREFIX" => environment.prefix.as_ptr(),
-        // Hitode builds i386 prefixes only.
-        b"WINEARCH" => c"win32".as_ptr(),
+        b"WINEARCH" => match environment.arch {
+            PrefixArch::Win32 => c"win32".as_ptr(),
+            PrefixArch::Win64 => c"win64".as_ptr(),
+        },
         _ => std::ptr::null(),
     }
 }

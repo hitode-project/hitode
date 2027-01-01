@@ -8,7 +8,7 @@ pub(super) mod object;
 mod ops;
 
 #[cfg(feature = "gpu")]
-pub use ops::{install, register};
+pub use ops::{install, install64, register};
 
 #[cfg(feature = "gpu")]
 pub(super) use legacy::*;
@@ -263,14 +263,14 @@ mod legacy {
     ) -> Result<bool, CallError> {
         let object = com.get_identity(objects, identity).unwrap();
         let kind = object.kind;
-        let modern = com.canonical(objects, identity).unwrap() != object.old;
+        let modern = com.canonical(objects, identity).unwrap() as u32 != object.old;
         let mut allocated = Vec::new();
         let attached = (|| {
             let mut attach = |face: Face, aliases: &[Iid]| {
                 let pointer = allocate_face(surfaces, memory, state.tables[&face], &mut allocated)?;
                 let attached = aliases
                     .iter()
-                    .all(|&iid| com.register_interface(objects, identity, iid, pointer));
+                    .all(|&iid| com.register_interface(objects, identity, iid, pointer.into()));
                 Ok::<_, CallError>((pointer, attached))
             };
             match kind {
@@ -329,19 +329,21 @@ mod legacy {
             QueryError::ReferenceLimit => OUT_OF_MEMORY,
             QueryError::InvalidObject => INVALID,
         };
-        if let Some(object) = com.get::<ComState>(objects, this) {
+        if let Some(object) = com.get::<ComState>(objects, this.into()) {
             let faces = object.d3d_device_faces;
             if faces.contains(&this) && [IID_IDIRECT3DDEVICE2, IID_IDIRECT3DDEVICE3].contains(&iid)
             {
                 return Err(INVALID);
             }
             if faces.contains(&this) && iid == IID_IDIRECT3DDEVICE {
-                com.add_ref::<ComState>(objects, this)
+                com.add_ref::<ComState>(objects, this.into())
                     .ok_or(OUT_OF_MEMORY)?;
                 return Ok(this);
             }
             let kind = object.kind;
-            let pointer = com.query::<ComState>(objects, this, iid).map_err(map)?;
+            let pointer = com
+                .query::<ComState>(objects, this.into(), iid)
+                .map_err(map)? as u32;
             if let Kind::Surface(sid) = kind
                 && faces.contains(&pointer)
                 && !draw.d3d_surface_devices.contains_key(&pointer)
@@ -356,8 +358,9 @@ mod legacy {
                     .get(&sid)
                     .and_then(|owner| draw.device_objects.get(owner))
                     .and_then(|&identity| com.canonical(objects, identity))
+                    .map(|p| p as u32)
                     .unwrap_or(0);
-                let target = com.get::<ComState>(objects, this).unwrap().old;
+                let target = com.get::<ComState>(objects, this.into()).unwrap().old;
                 let mut device = super::object::Device::new(kind, Face::Device1, parent, target);
                 let desc = draw.described[&sid];
                 let depth = draw
@@ -374,14 +377,16 @@ mod legacy {
             }
             Ok(pointer)
         } else {
-            com.query::<Object>(objects, this, iid).map_err(map)
+            com.query::<Object>(objects, this.into(), iid)
+                .map(|p| p as u32)
+                .map_err(map)
         }
     }
 
     pub(in crate::ddraw) fn add_ref(draw: &DirectDraw, objects: &mut Objects, this: u32) -> u32 {
         let Some(com) = draw.com else { return 0 };
-        com.add_ref::<ComState>(objects, this)
-            .or_else(|| com.add_ref::<Object>(objects, this))
+        com.add_ref::<ComState>(objects, this.into())
+            .or_else(|| com.add_ref::<Object>(objects, this.into()))
             .unwrap_or(0)
     }
 
@@ -390,7 +395,7 @@ mod legacy {
         objects: &'a Objects,
         this: u32,
     ) -> Option<&'a super::object::Device> {
-        if let Some(Object::Device(device)) = draw.com?.get::<Object>(objects, this) {
+        if let Some(Object::Device(device)) = draw.com?.get::<Object>(objects, this.into()) {
             Some(device)
         } else {
             draw.d3d_surface_devices.get(&this)
@@ -402,7 +407,7 @@ mod legacy {
         objects: &'a mut Objects,
         this: u32,
     ) -> Option<&'a mut super::object::Device> {
-        if let Some(Object::Device(device)) = draw.com?.get_mut::<Object>(objects, this) {
+        if let Some(Object::Device(device)) = draw.com?.get_mut::<Object>(objects, this.into()) {
             Some(device)
         } else {
             draw.d3d_surface_devices.get_mut(&this)
@@ -416,20 +421,21 @@ mod legacy {
         this: u32,
     ) -> u32 {
         let Some(com) = draw.com else { return 0 };
-        let Some(released) = com.release::<Object>(objects, this) else {
+        let Some(released) = com.release::<Object>(objects, this.into()) else {
             return draw.release_com(objects, surfaces, this);
         };
         if let Some(destroyed) = released.destroyed {
+            let interfaces32: Vec<u32> = destroyed.interfaces.iter().map(|&p| p as u32).collect();
             match destroyed.value {
                 Object::Device(mut device) => {
                     draw.d3d
                         .as_mut()
                         .unwrap()
                         .devices
-                        .retain(|p| !destroyed.interfaces.contains(p));
+                        .retain(|p| !interfaces32.contains(p));
                     for viewport in std::mem::take(&mut device.viewports) {
                         if let Some(Object::Viewport { device, .. }) =
-                            com.get_mut::<Object>(objects, viewport)
+                            com.get_mut::<Object>(objects, viewport.into())
                         {
                             *device = None;
                         }
@@ -450,7 +456,7 @@ mod legacy {
                     }
                     for light in lights {
                         if let Some(Object::Light { viewport, .. }) =
-                            com.get_mut::<Object>(objects, light)
+                            com.get_mut::<Object>(objects, light.into())
                         {
                             *viewport = None;
                         }
@@ -458,7 +464,7 @@ mod legacy {
                     }
                 }
                 Object::Material(_) => {
-                    forget(draw, objects, &destroyed.interfaces, true);
+                    forget(draw, objects, &interfaces32, true);
                 }
                 Object::Light { .. } => (),
                 Object::VertexBuffer { data, size, .. } => surfaces.release(data, size),
@@ -469,7 +475,7 @@ mod legacy {
                     release(draw, surfaces, objects, buffer.device);
                 }
             }
-            for pointer in destroyed.interfaces {
+            for pointer in interfaces32 {
                 surfaces.release(pointer, 16);
             }
         }
@@ -486,8 +492,10 @@ mod legacy {
         for face in faces {
             if let Some(mut device) = draw.d3d_surface_devices.remove(&face) {
                 for viewport in std::mem::take(&mut device.viewports) {
-                    if let Some(Object::Viewport { device, .. }) =
-                        draw.com.unwrap().get_mut::<Object>(objects, viewport)
+                    if let Some(Object::Viewport { device, .. }) = draw
+                        .com
+                        .unwrap()
+                        .get_mut::<Object>(objects, viewport.into())
                     {
                         *device = None;
                     }
@@ -512,7 +520,7 @@ mod legacy {
             .unwrap()
             .devices
             .iter()
-            .filter_map(|&pointer| com.identity::<Object>(objects, pointer))
+            .filter_map(|&pointer| com.identity::<Object>(objects, pointer.into()))
             .collect::<Vec<_>>();
         let forget = |device: &mut super::object::Device| {
             for &pointer in interfaces {

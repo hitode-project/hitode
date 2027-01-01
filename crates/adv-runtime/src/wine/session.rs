@@ -3,36 +3,55 @@
 //!
 //! The prefix keeps Wine's state between runs. A new one starts from the
 //! installation's prefix template, what `wineboot --init` makes of an empty
-//! prefix. Its system32 links to the Wine installation's modules, as a prefix
-//! holds them. Outside drive C:, the program directory appears as `Games` on
+//! prefix. Every prefix is a Win64 one: syswow64 links to the installation's
+//! i386 modules, and system32 to the 64-bit ones while it has them. Outside drive C:, the program directory appears as `Games` on
 //! D: or the next letter free of optical mounts. A Host boots the prefix server once
 //! and keeps its volatile state between games. Game fonts are installed
 //! after wineboot has finished.
 mod debug;
 mod files;
 mod fonts;
+mod fronts64;
+pub use fronts64::{Host64, Win64Options};
+mod family;
 mod host;
 mod hotpatch;
+mod images64;
+pub use images64::{ImageObserver64, MappedImage64};
 mod installed;
+mod interactive;
 mod locale;
+mod migration;
+use family::Mixed;
+pub use migration::migrate_prefix_to_win64;
+mod polling64;
 mod probes;
+mod probes64;
 mod registry;
 pub mod saves;
+mod threads64;
+mod thunks;
+mod unix64;
+mod wide;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
 pub use adv_nt::exception::{
     DispatchFailure, ExceptionCounts, LastUnsupported, Postmortem, Record, StubGaps, WINE_STUB,
 };
+/// Opens a file that may be one of Wine's own and not have its contents yet.
+pub use adv_nt::file::bundled::open as open_system_file;
 pub use adv_nt::identity::Images;
 pub use debug::{
     RawDiagnostics, RawThreadSnapshot, current_stack_addresses, decode_fault_insn,
     guest_stack_addresses,
 };
+pub use files::{is_mono_runtime, mono_runtime, resolve_guest_c_path};
 pub use fonts::{game_fonts, prefix_fonts};
 pub use host::Host;
 pub use installed::Installed;
-pub use probes::TextProbe;
+pub use probes::{TextGuest, TextMachine, TextProbe};
+pub use probes64::TextProbe64;
 pub use registry::{
     RegistryReport, RegistryTree, RegistryValue, RegistryWatch, decode_codepage_text,
     validate_save_registry_root,
@@ -42,6 +61,8 @@ pub use saves::{
     SaveEntryKind, SaveObservation, SaveTrackingContext, find_ci_child, is_known_save_dir_name,
     is_rollup_save_dir_name, is_safe_save_directory, normalize_nfc,
 };
+use threads64::ThreadSlot64;
+pub use wide::is_wide_image_error;
 
 /// Whether the in-process Wine server has been started in this process.
 pub fn server_started() -> bool {
@@ -55,7 +76,7 @@ pub fn notify_names_changed() {
 
 use adv_drv::user::project;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -64,16 +85,20 @@ use std::time::{Duration, Instant};
 use adv_abi::Registry;
 use adv_cpu::{Cpu, backend::Guest};
 use adv_device::surface::SurfaceStore;
+use adv_machine::amd64::{Machine64, Placement, Stop64};
 use adv_machine::{HostFn, Machine, RunResult, SliceResult, layout::PARK_ADDR};
+use adv_nt::dispatch::amd64::NtCtx;
+use adv_nt::process::amd64::{Process64, Thread64};
 use adv_nt::server::{Connection, Progress, Time};
 use adv_nt::{params::Startup, process};
 use adv_sync::WakeEvent;
-use adv_wineserver::{Clock, Server, State};
+use adv_unix::{Elf64Session, elf64_session::Elf64Thread};
+use adv_wineserver::{Clock, PrefixArch, Server, State};
 
 /// What a session starts.
 pub struct Config<'a> {
-    /// The Wine installation: `lib/wine/i386-windows`, `i386-unix` and
-    /// `share/wine/nls`.
+    /// Wine installation with `lib/wine/i386-windows`, `i386-unix`,
+    /// `share/wine/nls` and optional `x86_64-windows` modules.
     pub dist: &'a Path,
     /// The player's prefix, which every game shares as one Windows user's
     /// machine, and the server's runtime files.
@@ -119,6 +144,9 @@ pub struct SessionOptions {
     pub profile: adv_nt::profile::Profile,
     /// The SoundFont that plays MIDI; none plays the bundled bank.
     pub sound_bank: Option<PathBuf>,
+    /// A Wine Mono package, or a folder of `wine-mono-*` packages, that .NET
+    /// programs run on instead of the prefix's and the distribution's.
+    pub mono_dir: Option<PathBuf>,
 }
 
 /// A program a session starts in place of its game: a tool in the program
@@ -169,6 +197,282 @@ pub enum Stop {
     Failed(String),
 }
 
+/// A native PE32+ entry, with the process and its first thread registered
+/// on the unified server. Unix objects are loaded before installing FS.
+pub struct Session64 {
+    pub machine: Machine64,
+    pub process: Process64,
+    pub thread: Thread64,
+    pub elf: Elf64Session,
+    pub tls: Elf64Thread,
+    fronts: fronts64::Fronts,
+    workers: fronts64::Workers,
+    saves: Option<fronts64::Saves>,
+    threads: Vec<ThreadSlot64>,
+    current: usize,
+    live: Rc<Cell<usize>>,
+    wake: WakeEvent,
+    shared_data: adv_nt::kuser::SharedData64,
+    wall_anchor: Option<(Instant, u64)>,
+    exit: adv_cpu::GuestVa,
+    dispatcher: adv_cpu::GuestVa,
+    finished: Option<u32>,
+    failed: Option<String>,
+    callbacks: Vec<u64>,
+    reschedule: bool,
+    /// Whether the host's own events end a run, as they do once it has started.
+    interruptible: bool,
+    /// The frame whose presentation ends the run.
+    pause_at: Option<u64>,
+    host: Host64,
+    shared: Shared,
+    mixed: Option<Mixed>,
+    family_slice: bool,
+    suspended: bool,
+    time_skip: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
+    held_input: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    idle_until: Option<Option<u64>>,
+    /// The polling round of its threads (PROC-CLOCK-7).
+    round: polling64::Round,
+    image_observer: Option<ImageObserver64>,
+    text: probes64::Text,
+    pub processes_spawned: u32,
+    root: Option<Box<NativeRoot>>,
+}
+
+struct NativeRoot {
+    settings: Settings,
+    fonts: fonts::Fonts,
+    system: locale::SystemState,
+    _lease: host::Lease,
+}
+
+impl Drop for Session64 {
+    fn drop(&mut self) {
+        if let Some(root) = &mut self.root {
+            // The last native thread already closed its Wine channel. Restore
+            // both sets of registry values over the host's temporary connection.
+            root.system.saved.append(&mut root.fonts.saved);
+            if let Err(error) = root
+                .system
+                .restore(&self.shared, &mut self.host.services.clock)
+            {
+                eprintln!("{error}");
+            }
+        }
+    }
+}
+
+fn service_env(owner: &mut Machine<Cpu>, context: u32) -> adv_machine::Env<'_> {
+    adv_machine::Env {
+        context,
+        cpu: &mut owner.cpu,
+        sys: &mut owner.sys,
+        ext: &mut owner.ext,
+        thunk: 0,
+    }
+}
+
+/// The host services of an AMD64 thread's system calls.
+fn nt(owner: &mut Host64, context: u32) -> NtCtx<'_> {
+    NtCtx {
+        context,
+        services: &mut owner.services,
+        ext: &mut owner.ext,
+    }
+}
+
+enum FrameExit64 {
+    Returned,
+    Terminated(u32),
+    Paused,
+}
+
+impl Session64 {
+    pub fn missing_dotnet_runtime(&self, exit_code: Option<u32>) -> bool {
+        let counts = self
+            .host
+            .ext
+            .get::<Rc<RefCell<adv_nt::unix::WineLogCounts>>>();
+        has_missing_dotnet_log(&counts.borrow())
+            || (matches!(exit_code, Some(u32::MAX | 0xc000_0135))
+                && self
+                    .process
+                    .images
+                    .view(self.process.image_base)
+                    .is_some_and(|v| v.il_only)
+                && !self
+                    .host
+                    .ext
+                    .get::<adv_nt::file::volume::Mounts>()
+                    .mono_runtime()
+                    .is_some_and(|root| root.join("bin/libmono-2.0-x86_64.dll").is_file()))
+    }
+
+    pub fn observed_entries(&mut self) -> Vec<(u64, u32)> {
+        self.machine.observed_entries()
+    }
+
+    pub fn warm_entries(&mut self, entries: &[u64]) -> usize {
+        self.machine.warm_entries(entries)
+    }
+
+    fn refresh_time_at(&mut self, at: Instant) -> Result<(), String> {
+        let clock = &mut self.host.services.clock;
+        let now = if clock.is_virtual() {
+            Time::now(clock)
+        } else {
+            let unix = match self.wall_anchor {
+                Some((anchor_at, anchor_unix))
+                    if at
+                        .checked_duration_since(anchor_at)
+                        .is_some_and(|d| d.as_millis() < 50) =>
+                {
+                    anchor_unix + at.duration_since(anchor_at).as_micros() as u64 * 10
+                }
+                _ => {
+                    let unix = clock.system_time() - adv_machine::clock::UNIX_EPOCH_SYSTEM_TIME;
+                    self.wall_anchor = Some((at, unix));
+                    unix
+                }
+            };
+            Time {
+                monotonic: clock.now_us() * 10,
+                unix,
+            }
+        };
+        self.shared_data
+            .refresh(&mut self.machine.vm, now)
+            .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.machine
+            .execution_budget()
+            .and_then(|budget| Instant::now().checked_add(budget))
+    }
+
+    fn terminate(&mut self, code: u32) -> Result<(), String> {
+        let mut request = adv_nt::protocol::TerminateProcessRequest {
+            handle: u32::MAX,
+            exit_code: code as i32,
+            ..Default::default()
+        };
+        let mut env = nt(&mut self.host, self.current as u32);
+        adv_nt::server::set_time(&mut env);
+        let (reply, _) = adv_nt::server::request(&mut env, &mut request, &[], &mut [])
+            .map_err(|e| format!("terminate_process: {e:?}"))?;
+        if reply.header.error != 0 {
+            return Err(format!("terminate_process: {:#x}", reply.header.error));
+        }
+        self.finish_process(code)
+    }
+
+    /// Run until the next presented frame at the latest.
+    pub fn run_ui(&mut self) -> Stop {
+        self.pause_at = Some(self.frames_presented() + 1);
+        let stop = self.run();
+        self.pause_at = None;
+        stop
+    }
+
+    pub fn run(&mut self) -> Stop {
+        let deadline = self.deadline();
+        let stop = if self.mixed.is_some() {
+            self.run_mixed(deadline)
+        } else {
+            let result = self.run_one(deadline);
+            if !self.host.ext.get::<process::Children>().pending.is_empty() {
+                self.run_mixed(deadline)
+            } else {
+                result
+            }
+        };
+        self.checkpoint_saves();
+        stop
+    }
+
+    fn run_one(&mut self, deadline: Option<Instant>) -> Stop {
+        if let Some(error) = &self.failed {
+            return Stop::Failed(error.clone());
+        }
+        if let Some(code) = self.finished {
+            return Stop::Exited(code);
+        }
+        self.wake.take_interrupt();
+        let result = self.run_frame(deadline);
+        let code = match result {
+            Ok(FrameExit64::Returned) => self.machine.state.regs[0] as u32,
+            Ok(FrameExit64::Terminated(code)) => return Stop::Exited(code),
+            Ok(FrameExit64::Paused) => return Stop::Paused,
+            Err(error) => return self.fail_process(error),
+        };
+        match self.terminate(code) {
+            Ok(()) => Stop::Exited(code),
+            Err(error) => self.fail_process(error),
+        }
+    }
+}
+
+/// The journal's writes, unless its caller has them all from the `last` revision.
+fn clone_journal(
+    journal: &adv_nt::journal::SharedJournal,
+    context: &saves::SaveTrackingContext,
+    last: &Cell<u64>,
+) -> Option<saves::PendingSaves> {
+    let journal = journal.borrow();
+    let mapped = journal.mapped_candidates.iter().any(|c| c.mapped_rw);
+    if journal.revision == 0 || (!mapped && journal.revision == last.get()) {
+        return None;
+    }
+    last.set(journal.revision);
+    Some(saves::PendingSaves {
+        journal: journal.clone(),
+        context: context.clone(),
+    })
+}
+
+/// Take the latest presented frame of `machine` into its presenter.
+fn capture(machine: &mut Machine<Cpu>) -> Result<(), String> {
+    #[cfg(feature = "gpu")]
+    {
+        capture_ext(&mut machine.ext)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let memory = crate::graphics::guest_memory(&mut machine.cpu);
+        machine
+            .ext
+            .get_mut::<SurfaceStore>()
+            .capture_latest(&memory)
+            .map(|_| ())
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn capture_ext(ext: &mut adv_machine::Ext) -> Result<(), String> {
+    if ext.get::<SurfaceStore>().stats.presentations == 0 {
+        return Ok(());
+    }
+    let waker = ext.try_get::<adv_device::frame::Waker>();
+    let receiver = waker.ok_or("the session has no display")?.capture();
+    let frame = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|e| format!("capture: {e}"))??;
+    let surfaces = ext.get_mut::<SurfaceStore>();
+    adv_device::surface::Presenter::present(
+        &mut surfaces.presenter,
+        adv_device::surface::FrameView {
+            width: frame.width,
+            height: frame.height,
+            pitch: frame.width * 4,
+            bgra: &frame.bgra,
+            serial: frame.serial,
+        },
+    )?;
+    Ok(())
+}
+
 /// Host observations of the session's execution and idle waits.
 #[derive(Default)]
 pub struct ControlMetrics {
@@ -213,6 +517,7 @@ impl Foreground {
 
 pub struct Session {
     pub machine: Machine<Cpu>,
+    mixed: Option<Mixed>,
     /// The original guest PID, independent of which window is in front.
     pub main_process: u32,
     pub failed_process: Option<u32>,
@@ -220,6 +525,9 @@ pub struct Session {
     pub stub_gaps: Rc<RefCell<adv_nt::exception::StubGaps>>,
     pub wine_logs: Rc<RefCell<adv_nt::unix::WineLogCounts>>,
     links: Rc<RefCell<adv_nt::unix::Links>>,
+    wide_child: wide::Refused,
+    /// The frames presented when a 64-bit child was first refused.
+    wide_child_at: Option<u64>,
     write_journal: Option<adv_nt::journal::SharedJournal>,
     save_context: Option<saves::SaveTrackingContext>,
     last_snapshot_revision: Cell<u64>,
@@ -235,6 +543,7 @@ pub struct Session {
     system: locale::SystemState,
     finished: Option<u32>,
     idle: BTreeMap<i32, Option<u64>>,
+    standing: Standing,
     foreground: Foreground,
     schedule_cursor: i32,
     next_process: Option<i32>,
@@ -247,6 +556,10 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // A mixed family's root may have disconnected before its children.
+        if self.mixed.is_some() {
+            self.system.saved.append(&mut self.fonts.saved);
+        }
         if let Err(error) = self
             .system
             .restore(&self.shared, &mut self.machine.sys.clock)
@@ -262,6 +575,8 @@ impl Drop for Session {
 }
 
 struct Settings {
+    time_skip: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
+    held_input: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// The started image on the host, when it has one.
     exe: Option<PathBuf>,
     dist: PathBuf,
@@ -285,8 +600,8 @@ struct Resolver(Registry);
 
 impl adv_machine::Resolver for Resolver {
     fn host_fn(&self, module: &str, name: &str) -> Option<HostFn> {
-        adv_unix::Platform
-            .host_fn(module, name)
+        wide::host_fn(module, name)
+            .or_else(|| adv_unix::Platform.host_fn(module, name))
             .or_else(|| adv_drv::codec::host_fn(module, name))
             .or_else(|| self.0.get(module, name))
     }
@@ -311,6 +626,7 @@ struct Driver {
     server: Server,
     clock: GuestClock,
     parked: BTreeMap<i32, Machine<Cpu>>,
+    peers: family::Peers,
     signals: Vec<(i32, i32, i32)>,
     generation: u64,
     deadline: Option<Instant>,
@@ -332,6 +648,7 @@ struct Trace<'a, 'b> {
     active: i32,
     cpu: Option<&'a mut dyn Guest>,
     parked: &'b mut BTreeMap<i32, Machine<Cpu>>,
+    peers: &'b mut family::Peers,
     signals: &'b mut Vec<(i32, i32, i32)>,
     mounts: &'b adv_nt::file::volume::Mounts,
     touched_other: bool,
@@ -352,49 +669,29 @@ impl adv_wineserver::Tracing for Trace<'_, '_> {
         true
     }
     fn read_memory(&mut self, pid: i32, address: u64, bytes: &mut [u8]) -> u32 {
-        let cpu = if pid == self.active {
-            self.cpu.as_deref_mut()
-        } else {
-            self.touched_other = true;
-            self.parked
-                .get_mut(&pid)
-                .map(|m| &mut m.cpu as &mut dyn Guest)
-        };
-        let Some(cpu) = cpu else { return 0xc000_000b };
-        if address > u32::MAX as u64 || bytes.len() > 64 * 1024 * 1024 {
-            return 0xc000_000d;
-        }
-        if cpu.read(address as u32, bytes).is_ok() {
-            0
-        } else {
-            0x8000_000d
-        }
+        self.transfer(pid, address, family::Transfer::Read(bytes))
     }
     fn write_memory(&mut self, pid: i32, address: u64, bytes: &[u8]) -> u32 {
-        let cpu = if pid == self.active {
-            self.cpu.as_deref_mut()
-        } else {
-            self.touched_other = true;
-            self.parked
-                .get_mut(&pid)
-                .map(|m| &mut m.cpu as &mut dyn Guest)
-        };
-        let Some(cpu) = cpu else { return 0xc000_000b };
-        if address > u32::MAX as u64 || bytes.len() > 64 * 1024 * 1024 {
+        self.transfer(pid, address, family::Transfer::Write(bytes))
+    }
+}
+
+impl Trace<'_, '_> {
+    fn transfer(&mut self, pid: i32, address: u64, transfer: family::Transfer<'_>) -> u32 {
+        if transfer.len() > 64 * 1024 * 1024 {
             return 0xc000_000d;
         }
-        if !cpu.accessible(
-            address as u32,
-            bytes.len() as u32,
-            adv_cpu::backend::Prot::WRITE,
-        ) {
-            return 0x8000_000d;
+        if pid == self.active {
+            return match self.cpu.as_deref_mut() {
+                Some(cpu) => transfer.i386(cpu, address),
+                None => 0xc000_000b,
+            };
         }
-        if cpu.write(address as u32, bytes).is_ok() {
-            0
-        } else {
-            0x8000_000d
+        self.touched_other = true;
+        if let Some(machine) = self.parked.get_mut(&pid) {
+            return transfer.i386(&mut machine.cpu, address);
         }
+        self.peers.transfer(pid, address, transfer)
     }
 }
 impl Shared {
@@ -421,6 +718,7 @@ impl Shared {
             server,
             clock,
             parked,
+            peers,
             signals,
             generation,
             deadline,
@@ -434,6 +732,7 @@ impl Shared {
             active: self.id.get(),
             cpu,
             parked,
+            peers,
             signals,
             mounts,
             touched_other: false,
@@ -465,6 +764,24 @@ impl Shared {
     }
 }
 impl Progress for Shared {
+    fn query_memory(
+        &mut self,
+        pid: u32,
+        address: u64,
+    ) -> Option<Result<adv_nt::memory::amd64::BasicInformation64, u32>> {
+        self.driver.borrow_mut().peers.query(pid, address)
+    }
+    fn change_memory(
+        &mut self,
+        pid: u32,
+        change: &mut adv_nt::server::MemoryChange<'_>,
+    ) -> Result<(), u32> {
+        let mut driver = self.driver.borrow_mut();
+        let Some(family::Task::Native(s)) = driver.peers.process(pid) else {
+            return Err(adv_nt::status::NOT_SUPPORTED);
+        };
+        change(&mut s.process, &mut s.machine.vm)
+    }
     fn interrupt_pending(&self) -> bool {
         !self.driver.borrow().signals.is_empty()
     }
@@ -480,25 +797,50 @@ impl Progress for Shared {
 /// `tools/wine/prefix-template.sh`.
 const TEMPLATE: &str = "share/hitode/prefix";
 const MODULES: &str = "lib/wine/i386-windows";
+const MODULES64: &str = "lib/wine/x86_64-windows";
+const NLS: &str = "share/wine/nls";
+const HIVES: [&str; 3] = ["system.reg", "user.reg", "userdef.reg"];
 const NTDLL: &str = "lib/wine/i386-windows/ntdll.dll";
 /// How long wineboot may take.
 const BOOT: Duration = Duration::from_secs(120);
 
-/// Copy the template's files and directories under `from` to `to`.
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
-    let entries = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let target = to.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)
-                .map_err(|e| format!("{}: {e}", target.display()))?;
+fn dist_arch(dist: &Path) -> PrefixArch {
+    if dist.join(MODULES64).join("ntdll.dll").is_file() && dist.join(NTDLL).is_file() {
+        PrefixArch::Win64
+    } else {
+        PrefixArch::Win32
+    }
+}
+
+/// `name` in `dist`. A distribution can link its halves from other folders.
+/// The prefix links the files there, which outlive the combined distribution.
+fn dist_part(dist: &Path, name: &str) -> PathBuf {
+    let path = dist.join(name);
+    match (dist.canonicalize(), path.canonicalize()) {
+        (Ok(root), Ok(real)) if real != root.join(name) => real,
+        _ => path,
+    }
+}
+
+fn prefix_arch(prefix: &Path) -> Result<PrefixArch, String> {
+    use std::io::{BufRead, BufReader};
+    let path = prefix.join("system.reg");
+    let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("#arch=") {
+            return match value {
+                "win64" => Ok(PrefixArch::Win64),
+                "win32" => Ok(PrefixArch::Win32),
+                _ => Err(format!("unknown Wine prefix architecture {value}")),
+            };
         }
     }
-    Ok(())
+    // Wine treats an unmarked existing system hive as win32.
+    Ok(PrefixArch::Win32)
 }
 
 /// Link `target` to `source`, retaining an existing matching link. A stale
@@ -539,8 +881,28 @@ fn ensure_user_temp(drive: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Create or refresh the prefix; returns it and drive C:.
-fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
+// Wine's server and POSIX byte-range locks are process-wide. Serialize
+// startup with migration here and hold the directory lock until the server
+// has acquired its own lock, including the gap after prefix provisioning.
+static PREFIX_ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct PrefixLock {
+    directory: std::fs::File,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for PrefixLock {
+    fn drop(&mut self) {
+        // A child another thread is spawning holds a copy of the descriptor
+        // until it execs, which would keep the lock past the close.
+        let _ = self.directory.unlock();
+    }
+}
+
+fn prefix(
+    config: &Config<'_>,
+    owns_server: bool,
+) -> Result<(PathBuf, PathBuf, PrefixLock), String> {
     let prefix = config.prefix.to_owned();
     let drive = config
         .drive
@@ -552,36 +914,49 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
             config.dist.display()
         ));
     }
-    if !prefix.join("system.reg").exists() {
-        for file in ["system.reg", "user.reg", "userdef.reg"] {
-            std::fs::create_dir_all(&prefix).map_err(|e| format!("{}: {e}", prefix.display()))?;
-            std::fs::copy(template.join(file), prefix.join(file))
-                .map_err(|e| format!("{}: {e}", prefix.join(file).display()))?;
+    if !owns_server {
+        migration::upgrade(&prefix, config.drive, config.dist)?;
+    }
+    let process = PREFIX_ACCESS.lock().map_err(|e| e.to_string())?;
+    // A different host may have started the server while we waited. Keep
+    // the exclusion check and all prefix mutations under the same lock.
+    if !owns_server && adv_wineserver::started() {
+        return Err(adv_wineserver::Error::AlreadyStarted.to_string());
+    }
+    std::fs::create_dir_all(&prefix).map_err(|e| format!("{}: {e}", prefix.display()))?;
+    let directory = std::fs::File::open(&prefix).map_err(|e| e.to_string())?;
+    directory
+        .try_lock()
+        .map_err(|e| format!("{}: {e}", prefix.display()))?;
+    let lock = PrefixLock {
+        directory,
+        _process: process,
+    };
+    // Hold Wine's first byte through provisioning. Closing any descriptor
+    // for this file would drop our process's server lock, so never open it
+    // for an existing binding. The directory stays locked through startup.
+    let _server = if owns_server {
+        None
+    } else {
+        Some(
+            migration::server_lock(&prefix, &lock.directory)
+                .map_err(|e| format!("{}: Wine server lock: {e}", prefix.display()))?,
+        )
+    };
+    if prefix.join("system.reg").exists() {
+        if prefix_arch(&prefix)? != PrefixArch::Win64 {
+            return Err("expected a #arch=win64 Wine prefix".into());
         }
+    } else {
+        migration::create_hives(&template, &prefix)?;
     }
     std::fs::create_dir_all(&drive).map_err(|e| format!("{}: {e}", drive.display()))?;
-    let template_drive = template.join("drive_c");
-    if template_drive.is_dir() {
-        let entries = std::fs::read_dir(&template_drive)
-            .map_err(|e| format!("{}: {e}", template_drive.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let target = drive.join(entry.file_name());
-            if target.exists() {
-                continue;
-            }
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                copy_tree(&entry.path(), &target)?;
-            } else {
-                std::fs::copy(entry.path(), &target)
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
-            }
-        }
-    }
+    install_template(&template.join("drive_c"), &drive)?;
     ensure_user_temp(&drive)?;
     let windows = drive.join("windows");
     for directory in [
         windows.join("system32"),
+        windows.join("syswow64"),
         windows.join("globalization/sorting"),
         prefix.join("dosdevices"),
     ] {
@@ -591,50 +966,309 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
         Some(drive) => link(drive, &prefix.join("dosdevices/c:"))?,
         None => link(Path::new("../drive_c"), &prefix.join("dosdevices/c:"))?,
     }
-    for directory in [MODULES, "share/wine/nls"] {
-        let entries = std::fs::read_dir(config.dist.join(directory))
-            .map_err(|e| format!("{}: {e}", config.dist.join(directory).display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry.file_name();
-            if directory == MODULES
-                && !cfg!(feature = "gpu")
-                && name.eq_ignore_ascii_case("dxgi.dll")
-            {
-                let target = windows.join("system32").join(&name);
-                if target
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    adv_wineserver::names_changed();
-                    std::fs::remove_file(&target)
-                        .map_err(|e| format!("{}: {e}", target.display()))?;
-                }
-                continue;
-            }
-            let target = if name == "sortdefault.nls" {
-                windows.join("globalization/sorting").join(name)
-            } else {
-                windows.join("system32").join(name)
-            };
-            link(&entry.path(), &target)?;
-        }
-    }
+    link_modules(config.dist, &windows)?;
     // The modules wine.inf installs as copies elsewhere in drive_c.
     let links = template.join("links.tsv");
     let links = std::fs::read_to_string(&links).map_err(|e| format!("{}: {e}", links.display()))?;
-    for line in links.lines() {
-        let (path, module) = line
-            .split_once('\t')
-            .ok_or_else(|| format!("links.tsv: {line}"))?;
-        let path = path
-            .strip_prefix("drive_c/")
-            .ok_or_else(|| format!("links.tsv: {line}"))?;
-        link(&config.dist.join(MODULES).join(module), &drive.join(path))?;
-    }
+    let linked = link_template(config.dist, &drive, &links)?;
+    retire_links(&prefix.join(TEMPLATE_LINKS), &drive, &linked)?;
     ensure_documents(&drive)?;
     super::dmsynth::ensure_gm_dls(&drive)?;
-    Ok((prefix, drive))
+    Ok((prefix, drive, lock))
+}
+
+fn remove_module_link(target: &Path) -> Result<(), String> {
+    if target.is_symlink() {
+        adv_wineserver::names_changed();
+        std::fs::remove_file(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    Ok(())
+}
+
+fn link_module(source: &Path, target: &Path) -> Result<(), String> {
+    if !cfg!(feature = "gpu")
+        && [source, target].iter().any(|path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("dxgi.dll"))
+        })
+    {
+        return remove_module_link(target);
+    }
+    // Preserve regular files or directories (e.g. game-installed DLLs or host
+    // builtins); only create or refresh Wine-managed symlinks.
+    if target
+        .symlink_metadata()
+        .is_ok_and(|meta| !meta.file_type().is_symlink())
+    {
+        return Ok(());
+    }
+    link(source, target)
+}
+
+/// Where the drive's 32-bit programs find `path` of a template made for
+/// win32, when that is not where 64-bit ones do.
+fn wow64_path(path: &str) -> Option<String> {
+    let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+    let below = |folder: &str| {
+        Some(if rest.is_empty() {
+            folder.to_owned()
+        } else {
+            format!("{folder}/{rest}")
+        })
+    };
+    if first.eq_ignore_ascii_case("Program Files") {
+        return below(adv_nt::file::volume::PROGRAM_FILES_X86);
+    }
+    let (second, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    if !first.eq_ignore_ascii_case("windows")
+        || !second.eq_ignore_ascii_case("system32")
+        || !adv_nt::file::volume::redirects_system32(&rest.replace('/', r"\"))
+    {
+        return None;
+    }
+    Some(if rest.is_empty() {
+        format!("{first}/syswow64")
+    } else {
+        format!("{first}/syswow64/{rest}")
+    })
+}
+
+/// Copy what the template's drive holds and `drive` does not. Another
+/// distribution's template can add files to a drive that exists already.
+fn install_template(template: &Path, drive: &Path) -> Result<(), String> {
+    // Only a unified template already tells both views apart.
+    let wide = template.join("windows/syswow64").is_dir();
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        let from = template.join(&folder);
+        let Ok(entries) = std::fs::read_dir(&from) else {
+            continue;
+        };
+        let target = (!wide)
+            .then(|| wow64_path(&folder))
+            .flatten()
+            .unwrap_or_else(|| folder.clone());
+        // Match the names Windows matches, on hosts that tell case apart.
+        let mut directory = drive.to_owned();
+        for part in target.split('/').filter(|part| !part.is_empty()) {
+            directory = find_ci_child(&directory, part).unwrap_or_else(|| directory.join(part));
+            if !directory.is_dir() {
+                std::fs::create_dir_all(&directory)
+                    .map_err(|e| format!("{}: {e}", directory.display()))?;
+                adv_wineserver::names_changed();
+            }
+        }
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or("template file name")?;
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                // A profile belongs to the player once it exists.
+                if folder.is_empty()
+                    && name.eq_ignore_ascii_case("users")
+                    && find_ci_child(drive, name).is_some()
+                {
+                    continue;
+                }
+                folders.push(if folder.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{folder}/{name}")
+                });
+            } else if directory.join(name).symlink_metadata().is_err()
+                && find_ci_child(&directory, name).is_none()
+            {
+                let target = directory.join(name);
+                std::fs::copy(entry.path(), &target)
+                    .map_err(|e| format!("{}: {e}", target.display()))?;
+                adv_wineserver::names_changed();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The links of the last template, relative to drive C:, one per line.
+const TEMPLATE_LINKS: &str = ".hitode-links";
+
+/// Remove the links an earlier distribution's template made and the current
+/// one does not, and record the current ones.
+fn retire_links(record: &Path, drive: &Path, linked: &BTreeSet<String>) -> Result<(), String> {
+    let text = linked
+        .iter()
+        .flat_map(|path| [path.as_str(), "\n"])
+        .collect::<String>();
+    let before = std::fs::read_to_string(record).unwrap_or_default();
+    if before == text {
+        return Ok(());
+    }
+    for path in before.lines().filter(|path| !linked.contains(*path)) {
+        if path.split('/').all(|part| !matches!(part, "" | "." | "..")) {
+            remove_module_link(&drive.join(path))?;
+        }
+    }
+    std::fs::write(record, text).map_err(|e| format!("{}: {e}", record.display()))
+}
+
+/// Link the modules `links` names and return where.
+fn link_template(dist: &Path, drive: &Path, links: &str) -> Result<BTreeSet<String>, String> {
+    let (narrow, native) = (dist_part(dist, MODULES), dist_part(dist, MODULES64));
+    let mut linked = BTreeSet::new();
+    let mut place = |source: &Path, path: &str| {
+        let target = drive.join(path);
+        // Preserve a case-insensitive regular file match on case-sensitive FS.
+        if target.symlink_metadata().is_err()
+            && let (Some(parent), Some(name)) =
+                (target.parent(), target.file_name().and_then(|n| n.to_str()))
+            && let Some(existing) = find_ci_child(parent, name)
+            && existing
+                .symlink_metadata()
+                .is_ok_and(|meta| !meta.file_type().is_symlink())
+        {
+            return Ok(());
+        }
+        linked.insert(path.to_owned());
+        link_module(source, &target)
+    };
+    for line in links.lines() {
+        let invalid = || format!("links.tsv: {line}");
+        let (path, module) = line.split_once('\t').ok_or_else(invalid)?;
+        let path = path.strip_prefix("drive_c/").ok_or_else(invalid)?;
+        let (directory, name) = match module.split_once('/') {
+            Some(("x86_64-windows", name)) => (&native, name),
+            Some(("i386-windows", name)) => (&narrow, name),
+            None => (&narrow, module),
+            _ => return Err(invalid()),
+        };
+        if matches!(name, "" | ".")
+            || name.contains("..")
+            || name.contains(['/', '\\', '\t'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(invalid());
+        }
+        let source = directory.join(name);
+        // An unqualified entry comes from a win32 template, whose system and
+        // program folders are those that 32-bit programs see.
+        if module == name
+            && let Some(wow) = wow64_path(path)
+        {
+            place(&source, &wow)?;
+            let native = native.join(name);
+            if native.is_file() {
+                place(&native, path)?;
+            } else {
+                remove_module_link(&drive.join(path))?;
+            }
+        } else {
+            place(&source, path)?;
+        }
+    }
+    Ok(linked)
+}
+
+/// Whether a prefix link leads into the system folders of a distribution.
+fn is_dist_link(target: &Path) -> bool {
+    target.parent().is_some_and(|folder| {
+        [MODULES, MODULES64, NLS]
+            .iter()
+            .any(|name| folder.ends_with(name))
+    })
+}
+
+/// Link both system folders to `dist` and drop the links to modules that it
+/// does not have, such as all 64-bit ones when it has only the i386 half.
+/// Regular (non-symlink) files installed by games or host builtins are left
+/// untouched.
+fn link_modules(dist: &Path, windows: &Path) -> Result<(), String> {
+    let mut wanted = [BTreeSet::new(), BTreeSet::new()];
+    let folders = ["system32", "syswow64"];
+    // Collect existing non-symlink filenames (lowercased) so we never shadow a
+    // game-installed regular DLL with a differently cased Wine symlink.
+    let mut preserved = [
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    ];
+    for (view, folder) in folders.iter().enumerate() {
+        let folder = windows.join(folder);
+        let entries =
+            std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
+                preserved[view].insert(entry.file_name().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+    let mut sources = vec![(MODULES, 1), (NLS, 0), (NLS, 1)];
+    if dist_arch(dist) == PrefixArch::Win64 {
+        sources.push((MODULES64, 0));
+    }
+    for (directory, view) in sources {
+        let directory = dist_part(dist, directory);
+        let entries =
+            std::fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let source = directory.join(&name);
+            if name == "sortdefault.nls" {
+                if view == 0 {
+                    link_module(&source, &windows.join("globalization/sorting").join(name))?;
+                }
+                continue;
+            }
+            if preserved[view].contains(&name.to_string_lossy().to_ascii_lowercase()) {
+                continue;
+            }
+            link_module(&source, &windows.join(folders[view]).join(&name))?;
+            wanted[view].insert(name);
+        }
+    }
+    // The i386 media fronts replace their public DLLs with regular files.
+    // Refresh the links to Wine's originals, including missing links on a
+    // drive where the front is already installed.
+    let i386_modules = dist_part(dist, MODULES);
+    for (original, module) in super::xaudio2::ORIGINALS
+        .into_iter()
+        .zip(adv_dx::xaudio2::MODULES)
+        .chain([(super::video::ORIGINAL_MF, super::video::MF)])
+    {
+        let target = windows.join(folders[1]).join(original);
+        let managed = match std::fs::read_link(&target) {
+            Ok(existing) => is_dist_link(&existing),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && preserved[1].contains(module) => {
+                // A game-installed DLL can have the same name. Only repair
+                // the missing companion of a Wine builtin.
+                use std::os::unix::fs::FileExt;
+                let mut marker = [0; 17];
+                std::fs::File::open(target.with_file_name(module))
+                    .and_then(|file| file.read_exact_at(&mut marker, 0x40))
+                    .is_ok()
+                    && &marker == b"Wine builtin DLL\0"
+            }
+            Err(_) => false,
+        };
+        let source = i386_modules.join(module);
+        if managed && source.is_file() {
+            link_module(&source, &target)?;
+            wanted[1].insert(std::ffi::OsString::from(original));
+        }
+    }
+    for (folder, wanted) in folders.iter().zip(wanted) {
+        let folder = windows.join(folder);
+        let entries =
+            std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !wanted.contains(&entry.file_name())
+                && std::fs::read_link(entry.path()).is_ok_and(|target| is_dist_link(&target))
+            {
+                remove_module_link(&entry.path())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// SHGetFolderPath(CSIDL_PERSONAL) checks that the folder exists. The
@@ -697,6 +1331,59 @@ fn new_machine(
     Ok(machine)
 }
 
+/// Pure 64-bit host state for a Win64 process — allocates zero 32-bit `Cpu`,
+/// zero 32-bit guest RAM, and zero `Machine<Cpu>`.
+fn new_host64(
+    config: &Config<'_>,
+    clock: adv_machine::Clock,
+    wake: &WakeEvent,
+    audio: &adv_device::AudioControl,
+    pid: u32,
+) -> Result<Host64, String> {
+    let mut registry = Registry::default();
+    super::register(&mut registry);
+    let mut services = adv_machine::Services::with_pid(clock, pid);
+    services.poll_wake = Some(wake.clone());
+    let mut ext = adv_machine::Ext::default();
+    adv_drv::codec::install(&mut ext, adv_drv::codec::Mode::Native);
+    ext.insert(audio.clone());
+    adv_drv::media::set_wake(&mut ext, wake.clone());
+    super::install64(&mut services, &mut ext, config.width, config.height)?;
+    super::fonts::install_ext(
+        &mut ext,
+        adv_device::text::Text::with_font_directories(&[]),
+        config.locale,
+        Default::default(),
+    );
+    Ok(Host64 {
+        services,
+        ext,
+        registry,
+        thunks: Default::default(),
+    })
+}
+
+#[cfg(feature = "gpu")]
+fn attach_gpu64(
+    ext: &mut adv_machine::Ext,
+    background: adv_sync::background::LocalSender,
+    gpu: adv_device::gpu::Gpu,
+    wake: WakeEvent,
+) -> Result<(), String> {
+    ext.get_mut::<SurfaceStore>()
+        .set_deferred_presentation(true)?;
+    let modern = gpu.fork_front().map_err(|error| error.to_string())?;
+    adv_dx::d3d9::set_gpu(ext, gpu)?;
+    adv_dx::d3d9::set_background(ext, background, wake.clone());
+    adv_dx::d3d11::configure_gpu_ext(
+        ext,
+        modern,
+        adv_dx::d3d11::caps::Coverage::production(),
+        wake,
+    );
+    Ok(())
+}
+
 /// What every process of the session starts with but its program.
 const ENVIRONMENT: &[(&str, &str)] = &[("SystemDrive", "C:"), ("SystemRoot", r"C:\windows")];
 
@@ -750,7 +1437,7 @@ fn run(
             .server
             .kernel_ready()
         {
-            let _ = machine.visit_context(None, adv_nt::server::run);
+            let _ = machine.visit_context(None, |env| adv_nt::server::run(env));
         }
         if let Err(error) = deliver_signals(machine) {
             return Stop::Failed(error);
@@ -820,7 +1507,7 @@ fn run(
             metrics.idle_waits += 1;
             metrics.wait_time += waited;
         }
-        let _ = machine.visit_context(None, adv_nt::server::run);
+        let _ = machine.visit_context(None, |env| adv_nt::server::run(env));
     }
 }
 
@@ -846,8 +1533,12 @@ struct VideoDeadline(Option<u64>);
 
 /// The earlier of a guest deadline and the next notification.
 fn with_notices(machine: &Machine<Cpu>, deadline: Option<u64>) -> Option<u64> {
-    let notices = machine.ext.try_get::<SoundDeadline>().and_then(|d| d.0);
-    let video = machine.ext.try_get::<VideoDeadline>().and_then(|d| d.0);
+    with_notices_ext(&machine.ext, deadline)
+}
+
+fn with_notices_ext(ext: &adv_machine::Ext, deadline: Option<u64>) -> Option<u64> {
+    let notices = ext.try_get::<SoundDeadline>().and_then(|d| d.0);
+    let video = ext.try_get::<VideoDeadline>().and_then(|d| d.0);
     let deadline = match (deadline, video) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -855,6 +1546,33 @@ fn with_notices(machine: &Machine<Cpu>, deadline: Option<u64>) -> Option<u64> {
     match (deadline, notices) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+/// Take finished host work for a pure 64-bit process.
+fn serve64(
+    vm: &mut adv_machine::amd64::Vm64,
+    host: &mut Host64,
+    context: u32,
+) -> Result<bool, String> {
+    let now = host.services.clock.now_us();
+    host.ext.get::<adv_device::AudioControl>().sync_clock(now);
+    let media = adv_drv::media::pump(&mut host.ext, |event| host.services.set_event(event));
+    let dsound = adv_dx::dsound::pump64(vm, &mut host.services, &mut host.ext, context)?;
+    let midi = adv_drv::audio::midi::native_pump_services(&host.services, &mut host.ext)?;
+    let xaudio = adv_dx::xaudio2::pump64(&mut host.services, &mut host.ext)?;
+    let notices = dsound.into_iter().chain(midi).chain(xaudio).min();
+    host.ext.insert(SoundDeadline(notices));
+    #[cfg(feature = "gpu")]
+    {
+        let modern = adv_dx::d3d11::pump64(vm, &mut host.services, &mut host.ext, context)?;
+        let d3d9 = adv_dx::d3d9::pump64(vm, &mut host.services, &mut host.ext, context)?;
+        Ok(d3d9 || modern || media)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (vm, context);
+        Ok(media)
     }
 }
 
@@ -882,7 +1600,7 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
     machine.ext.insert(SoundDeadline(notices));
     let video = adv_dx::dshow::pump_video(machine)?;
     machine.ext.insert(VideoDeadline(video));
-    let media = adv_drv::media::pump(machine)?;
+    let media = adv_drv::media::pump(&mut machine.ext, |event| machine.sys.set_event(event));
     let woke = machine.sys.released_waits() != released;
     #[cfg(feature = "gpu")]
     {
@@ -895,6 +1613,26 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
 
 fn any_ready(machine: &Machine<Cpu>) -> bool {
     machine.sys.any_ready()
+}
+
+fn set_records(machine: &mut Machine<Cpu>, enabled: bool) {
+    if !enabled {
+        if super::text_records::lines_only(&machine.ext) {
+            machine.before_run = None;
+            if let Some(provider) = machine.ext.try_get_mut::<probes::Provider>() {
+                *provider = Default::default();
+            }
+        }
+        probes::set(machine, Vec::new());
+    }
+    super::text_records::set(&mut machine.sys, &mut machine.ext, enabled);
+    if !enabled {
+        machine
+            .ext
+            .get_mut::<super::fonts::Fonts>()
+            .recorded
+            .clear();
+    }
 }
 
 impl Session {
@@ -959,7 +1697,7 @@ impl Session {
             std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
         let (ntdll, apisets) = (module("ntdll.dll")?, module("apisetschema.dll")?);
-        let (prefix, drive) = host.prefix(&config)?;
+        let (prefix, drive, lock) = host.prefix(&config)?;
         let prepared = files::prepare(&config, options, &prefix)?;
         let process_config = Config {
             fonts: "",
@@ -968,7 +1706,7 @@ impl Session {
 
         let mut clock = adv_machine::Clock::real();
         clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
-        let shared = host.connect(&config, &mut clock, &wake, prepared.mounts.clone())?;
+        let shared = host.connect(&config, &mut clock, &wake, prepared.mounts.clone(), lock)?;
         let lease = host::Lease(shared.clone());
         let socket = shared
             .driver
@@ -1004,6 +1742,8 @@ impl Session {
         machine.ext.insert(wine_logs.clone());
         let links = Rc::new(RefCell::new(adv_nt::unix::Links::default()));
         machine.ext.insert(links.clone());
+        let wide_child = wide::Refused::default();
+        machine.ext.insert(wide_child.clone());
         let milestones = std::sync::Arc::new(adv_device::Milestones::default());
         audio.set_milestones(milestones.clone());
         machine.ext.insert(milestones.clone());
@@ -1042,6 +1782,7 @@ impl Session {
             &mut machine.ext,
             &prefix.join("dosdevices"),
             startup.image,
+            false,
         );
         let started = process::start_connected(
             &mut machine,
@@ -1067,24 +1808,32 @@ impl Session {
         }
         adv_nt::identity::note_ntdll(&mut machine, &config.dist.join(NTDLL), &ntdll);
         shared.id.set(started.thread.unix_pid);
-        machine.ext.insert(process::Children::default());
+        machine
+            .ext
+            .insert(if dist_arch(config.dist) == PrefixArch::Win64 {
+                process::Children::unified()
+            } else {
+                process::Children::default()
+            });
         machine.ext.insert(shared.clone());
         // Attach the write journal AFTER startup, font setup and COM activation
         // so Hitode's own prefix preparations never enter the session log (WINE-SES-16).
         let (write_journal, save_context) = if config.exe.is_some() && !prepared.script {
             let journal: adv_nt::journal::SharedJournal = Rc::default();
             machine.ext.insert(journal.clone());
-            let context = saves::SaveTrackingContext::new(
+            let mut context = saves::SaveTrackingContext::new(
                 prepared.game_dir,
                 drive.clone(),
                 options.install_dir.clone(),
                 prepared.replaced_files,
             );
+            context.arch = prefix_arch(config.prefix)?;
             (Some(journal), Some(context))
         } else {
             (None, None)
         };
         Ok(Session {
+            mixed: None,
             main_process: machine.sys.pid,
             machine,
             failed_process: None,
@@ -1092,6 +1841,8 @@ impl Session {
             stub_gaps,
             wine_logs,
             links,
+            wide_child,
+            wide_child_at: None,
             write_journal,
             save_context,
             last_snapshot_revision: Cell::new(0),
@@ -1115,7 +1866,10 @@ impl Session {
             shared,
             finished: None,
             idle: BTreeMap::new(),
+            standing: Standing::default(),
             settings: Settings {
+                time_skip: None,
+                held_input: None,
                 exe: prepared.host_image,
                 dist: config.dist.to_owned(),
                 prefix: prefix.clone(),
@@ -1144,6 +1898,9 @@ impl Session {
 
     /// Stop the host audio callback before suspending the family's clocks and PCM.
     pub fn set_suspended(&mut self, suspended: bool) {
+        if let Some(mixed) = &mut self.mixed {
+            mixed.suspended(suspended);
+        }
         let set = |machine: &mut Machine<Cpu>| {
             if suspended {
                 machine.sys.clock.pause();
@@ -1166,9 +1923,39 @@ impl Session {
         {
             return Stop::Failed(error);
         }
-        let result = self.run_family_inner(until, stop_frame);
+        let front = self.foreground.id();
+        let mut result = if self.mixed.is_some() {
+            self.run_mixed(until, stop_frame)
+        } else {
+            self.run_family_inner(until, stop_frame)
+        };
+        // A moved line reader reattaches before the new child can move it
+        // again. The child stays pending and starts on the next run.
+        let moved = matches!(result, Stop::Paused)
+            && self.foreground.id() != front
+            && self.has_line_reader();
+        if self.mixed.is_none()
+            && !moved
+            && self
+                .machine
+                .ext
+                .get::<process::Children>()
+                .pending
+                .iter()
+                .any(|child| child.machine != adv_nt::server::MACHINE_I386)
+        {
+            result = self.run_mixed(until, stop_frame);
+        }
+        if self.wide_child_at.is_none() && self.wide_child.get() {
+            self.wide_child_at = Some(self.presented_frames());
+        }
         if matches!(result, Stop::Failed(_)) {
-            self.failed_process = Some(self.machine.sys.pid);
+            self.failed_process = Some(
+                self.mixed
+                    .as_ref()
+                    .and_then(Mixed::failed_pid)
+                    .unwrap_or(self.machine.sys.pid),
+            );
         }
         let current = self.shared.id.get();
         let foreground = self.foreground.id();
@@ -1202,11 +1989,22 @@ impl Session {
             {
                 return Stop::Failed(error);
             }
+            if !self
+                .machine
+                .ext
+                .get::<process::Children>()
+                .pending
+                .is_empty()
+            {
+                return Stop::Paused;
+            }
             // Kernel readiness wakes the session even while guest threads stay
             // ready; step the server now so ready descriptors are neither
             // delayed nor left undrained across slices (SRV-EVENT-2).
             if self.shared.driver.borrow().server.kernel_ready() {
-                let _ = self.machine.visit_context(None, adv_nt::server::run);
+                let _ = self
+                    .machine
+                    .visit_context(None, |env| adv_nt::server::run(env));
                 check_delivery = true;
             }
             if std::mem::replace(&mut check_delivery, true)
@@ -1221,6 +2019,7 @@ impl Session {
                 return Stop::Failed(error);
             }
             let started = Instant::now();
+            let activity = self.machine.sys.clock.activity();
             let result =
                 if let Some(code) = self.machine.sys.process_identity.completion.exit_code() {
                     SliceResult::Complete(RunResult::Exited(code))
@@ -1309,10 +2108,12 @@ impl Session {
                         drop(retired);
                         self.idle.remove(&id);
                         // Closing the exited process's channels signals waiters in the server.
-                        let _ = self.machine.visit_context(None, adv_nt::server::run);
+                        let _ = self
+                            .machine
+                            .visit_context(None, |env| adv_nt::server::run(env));
                         if self
                             .machine
-                            .visit_context(None, adv_nt::server::deliver)
+                            .visit_context(None, |env| adv_nt::server::deliver(env))
                             .unwrap_or(false)
                         {
                             self.idle.remove(&next);
@@ -1338,11 +2139,13 @@ impl Session {
                     self.idle.remove(&id);
                 }
             }
+            if self.shared.id.get() == id {
+                let worked = self.machine.sys.clock.activity() != activity;
+                self.standing.after_slice(&mut self.idle, id, worked);
+            }
             // Let the live reader reattach before another process can take
             // the foreground again in this run.
-            if self.foreground.id() != foreground
-                && super::text_records::lines_only(&self.machine.ext)
-            {
+            if self.foreground.id() != foreground && self.has_line_reader() {
                 return Stop::Paused;
             }
             if matches!(result, SliceResult::Complete(RunResult::HostRequest))
@@ -1364,6 +2167,15 @@ impl Session {
             {
                 return Stop::Failed(error);
             }
+            if !self
+                .machine
+                .ext
+                .get::<process::Children>()
+                .pending
+                .is_empty()
+            {
+                return Stop::Paused;
+            }
             // Server pipes wake waiting clients; parked clients do no guest work.
             let ids: Vec<_> = {
                 let driver = self.shared.driver.borrow();
@@ -1376,7 +2188,7 @@ impl Session {
             for pid in &ids {
                 let mut machine = self.shared.driver.borrow_mut().parked.remove(pid).unwrap();
                 if machine
-                    .visit_context(None, adv_nt::server::deliver)
+                    .visit_context(None, |env| adv_nt::server::deliver(env))
                     .unwrap_or(false)
                 {
                     self.idle.remove(pid);
@@ -1437,7 +2249,9 @@ impl Session {
             if let Some(budget) = &mut sys.stats.frame_budget {
                 budget.wait(Some(wait), waited, !signaled);
             }
-            let _ = self.machine.visit_context(None, adv_nt::server::run);
+            let _ = self
+                .machine
+                .visit_context(None, |env| adv_nt::server::run(env));
             // Only the execution owner steps the server. A settled delivery
             // pass can carry through to the next slice.
             check_delivery = match self.deliver() {
@@ -1489,6 +2303,19 @@ impl Session {
             self.shared.driver.borrow_mut().parked.insert(pid, machine);
         }
         Ok(true)
+    }
+
+    // The old process may still own the current slice while the reader has
+    // already moved to the parked foreground process.
+    fn has_line_reader(&self) -> bool {
+        super::text_records::lines_only(&self.machine.ext)
+            || self
+                .shared
+                .driver
+                .borrow()
+                .parked
+                .values()
+                .any(|m| super::text_records::lines_only(&m.ext))
     }
 
     fn set_foreground(&mut self, next: Foreground) -> Result<(), String> {
@@ -1545,136 +2372,9 @@ impl Session {
         Ok(())
     }
 
-    fn spawn_children(&mut self) -> Result<(), String> {
-        let pending = &mut self.machine.ext.get_mut::<process::Children>().pending;
-        if pending.is_empty() {
-            return Ok(());
-        }
-        for child in std::mem::take(pending) {
-            self.processes_spawned = self.processes_spawned.saturating_add(1);
-            // spec: PROC-CLOCK-2
-            // This family stays in real time even after its children exit.
-            self.machine.set_time_skip_source(None);
-            for machine in self.shared.driver.borrow_mut().parked.values_mut() {
-                machine.set_time_skip_source(None);
-            }
-            let shared = self.shared.process();
-            let c = &self.settings;
-            let config = Config {
-                dist: &c.dist,
-                prefix: &c.prefix,
-                drive: None,
-                locale: c.locale,
-                fonts: &c.fonts,
-                exe: Some(Path::new(&child.image)),
-                width: c.width,
-                height: c.height,
-                jit: c.jit,
-                debug: &c.debug,
-                stdout: None,
-            };
-            let (connection, registered) = Connection::from_socket(
-                child.socket,
-                &mut shared.clone(),
-                Time::now(&mut self.machine.sys.clock),
-            )
-            .map_err(|e| e.to_string())?;
-            shared.id.set(registered.unix_pid);
-            let mut machine = new_machine(
-                &config,
-                &c.drive,
-                self.machine.sys.clock.clone(),
-                &self.wake,
-                &self.audio,
-                registered.pid,
-            )?;
-            self.fonts.configure(&mut machine)?;
-            adv_drv::codec::install(&mut machine.ext, adv_drv::codec::mode(&self.machine.ext));
-            machine.inherit_policy(&self.machine);
-            if self.machine.cpu.executor().tier1_only() {
-                machine.cpu.executor_mut().use_tier1_only();
-            }
-            if let Some(vsync) = self
-                .machine
-                .ext
-                .try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
-            {
-                machine.ext.insert(vsync.clone());
-            }
-            machine
-                .ext
-                .insert(self.shared.driver.borrow().mounts.clone());
-            machine
-                .cpu
-                .set_background_sender(self.machine.cpu.background_sender()?)
-                .map_err(|e| e.to_string())?;
-            #[cfg(feature = "gpu")]
-            {
-                adv_dx::d3d9::fork_host_state(&self.machine.ext, &mut machine.ext)?;
-                adv_dx::d3d11::fork_gpu(&self.machine.ext, &mut machine, self.wake.clone())?;
-            }
-            // Captures read the foreground machine's frames through the host GPU.
-            #[cfg(feature = "gpu")]
-            if let Some(waker) = self.machine.ext.try_get::<adv_device::frame::Waker>() {
-                machine.ext.insert(waker.clone());
-            }
-            // Until foreground handoff, a child queues frames for the session's
-            // consumer; Snapshot cannot present native GPU frames directly.
-            machine
-                .ext
-                .get_mut::<SurfaceStore>()
-                .set_deferred_presentation(true)?;
-            machine.ext.insert(self.milestones.clone());
-            machine.ext.get_mut::<SurfaceStore>().milestones = Some(self.milestones.clone());
-            machine.ext.insert(c.hotpatch.clone());
-            let startup = Startup {
-                image: &child.image,
-                command_line: "",
-                directory: "",
-                environment: &[],
-                locale: c.locale,
-                profile: &c.profile,
-                debug: &c.debug,
-                stdin: None,
-                stdout: None,
-                stderr: None,
-                graphics_driver: super::GRAPHICS_DRIVER,
-                fonts: &c.fonts,
-            };
-            adv_drv::codec::vorbisfile::prepare(
-                &mut machine.ext,
-                &c.prefix.join("dosdevices"),
-                startup.image,
-            );
-            process::start_connected(
-                &mut machine,
-                &c.ntdll,
-                &c.apisets,
-                &startup,
-                &c.prefix,
-                Box::new(shared.clone()),
-                (connection, registered),
-            )
-            .map_err(|e| e.to_string())?;
-            self.system.apply_process(&mut machine, startup.image)?;
-            adv_nt::identity::note_ntdll(&mut machine, &c.dist.join(NTDLL), &c.ntdll);
-            machine
-                .ext
-                .insert(self.machine.ext.get::<process::Children>().fork());
-            machine.ext.insert(shared.clone());
-            machine.ext.insert(self.stub_gaps.clone());
-            machine.ext.insert(self.wine_logs.clone());
-            machine.ext.insert(self.links.clone());
-            if let Some(journal) = &self.write_journal {
-                machine.ext.insert(journal.clone());
-            }
-            self.shared
-                .driver
-                .borrow_mut()
-                .parked
-                .insert(shared.id.get(), machine);
-        }
-        Ok(())
+    /// Interpreter fallbacks of AMD64 processes in this family.
+    pub fn interpreter_fallbacks(&self) -> u64 {
+        self.mixed.as_ref().map_or(0, Mixed::fallbacks)
     }
 
     pub fn control_metrics(&self) -> &ControlMetrics {
@@ -1698,20 +2398,11 @@ impl Session {
     /// filesystem I/O so pause/background checkpoints can settle off the
     /// execution thread.
     pub fn clone_save_journal(&self) -> Option<saves::PendingSaves> {
-        let journal = self.write_journal.as_ref()?;
-        let context = self.save_context.as_ref()?;
-        let borrowed = journal.borrow();
-        let has_rw_mmap = borrowed.mapped_candidates.iter().any(|c| c.mapped_rw);
-        if borrowed.revision == 0
-            || (!has_rw_mmap && borrowed.revision == self.last_snapshot_revision.get())
-        {
-            return None;
-        }
-        self.last_snapshot_revision.set(borrowed.revision);
-        Some(saves::PendingSaves {
-            journal: borrowed.clone(),
-            context: context.clone(),
-        })
+        clone_journal(
+            self.write_journal.as_ref()?,
+            self.save_context.as_ref()?,
+            &self.last_snapshot_revision,
+        )
     }
 
     /// Produces a non-destructive snapshot of save locations observed so far
@@ -1722,10 +2413,24 @@ impl Session {
         (!observation.is_empty()).then_some(observation)
     }
 
+    fn text_machine(&self) -> &Machine<Cpu> {
+        match self.mixed.as_ref().and_then(Mixed::front) {
+            Some(family::Member::I386(machine)) => machine,
+            _ => &self.machine,
+        }
+    }
+
+    fn text_machine_mut(&mut self) -> &mut Machine<Cpu> {
+        match self.mixed.as_mut().and_then(Mixed::front_mut) {
+            Some(family::Member::I386(machine)) => machine,
+            _ => &mut self.machine,
+        }
+    }
+
     /// Read the presented process's guest address space.
     pub fn inspect_memory(&self, address: u32, len: u32) -> Result<Vec<u8>, String> {
         let mut bytes = vec![0; len as usize];
-        self.machine
+        self.text_machine()
             .cpu
             .read(address, &mut bytes)
             .map_err(|error| error.to_string())?;
@@ -1745,207 +2450,13 @@ impl Session {
         }
     }
 
-    /// Post input in coordinates of the last presented frame on the guest's
-    /// screen, as [`Self::input_at`] does.
-    pub fn input(&mut self, message: u32, wparam: u32, lparam: u32) -> Result<(), String> {
-        self.input_at(crate::Pointer::Screen, message, wparam, lparam)
-    }
-
-    /// Post host input, its mouse points relative to `pointer`, and wake the
-    /// guest through Wine's queue fd, including when every thread waits. A
-    /// press, or the host window's restore, brings back a window the guest
-    /// minimized, as its taskbar button would.
-    pub fn input_at(
-        &mut self,
-        pointer: crate::Pointer,
-        message: u32,
-        wparam: u32,
-        lparam: u32,
-    ) -> Result<(), String> {
-        self.input_at_queued(pointer, message, wparam, lparam)
-            .map(|_| ())
-    }
-
-    /// Like [`Self::input_at`], returning `true` when an input event was
-    /// actually queued into `adv_drv` for `ProcessEvents`.
-    pub fn input_at_queued(
-        &mut self,
-        pointer: crate::Pointer,
-        message: u32,
-        wparam: u32,
-        lparam: u32,
-    ) -> Result<bool, String> {
-        self.interrupt_repeat();
-        self.machine.sys.schedule_trace.event(
-            "input",
-            0,
-            message.into(),
-            wparam.into(),
-            lparam.into(),
-        );
-        if (message, wparam) == (0x104, 0x0d)
-            && lparam & 0x6000_0000 == 0x2000_0000
-            && let Some(window) = adv_drv::user::input::presented_window(&self.machine.ext)
-            && adv_dx::dxgi::has_swap_chain(&self.machine.ext, window)
-            && self
-                .machine
-                .visit_context(None, |env| adv_dx::dxgi::alt_enter(env, window))?
-        {
-            self.poke()?;
-            return Ok(false);
-        }
-        let restoring = matches!((message, wparam), (5, 0) | (0x201 | 0x204, _));
-        let queued = if !(restoring && project::restore(&mut self.machine.ext)) {
-            adv_drv::user::input::post_queued(
-                &mut self.machine.ext,
-                pointer,
-                message,
-                wparam,
-                lparam,
-            )?
-        } else {
-            false
-        };
-        self.poke()?;
-        Ok(queued)
-    }
-
-    /// Whether a queued `WM_MOUSEMOVE` has not yet been drained by `ProcessEvents`.
-    pub fn mouse_move_pending(&self) -> bool {
-        adv_drv::user::input::mouse_move_pending(&self.machine.ext)
-    }
-
-    /// Whether a queued mouse-button input has not yet been drained by `ProcessEvents`.
-    pub fn mouse_button_pending(&self) -> bool {
-        adv_drv::user::input::mouse_button_pending(&self.machine.ext)
-    }
-
-    fn interrupt_repeat(&mut self) {
-        #[cfg(feature = "gpu")]
-        adv_dx::d3d9::interrupt_repeat(&mut self.machine.sys, &mut self.machine.ext);
-    }
-
-    /// Wake the guest for what the driver queued.
-    fn poke(&mut self) -> Result<(), String> {
-        self.machine.visit_context(None, adv_nt::server::run)?;
-        self.wake.signal();
-        Ok(())
-    }
-
-    fn queued(&mut self, queued: bool) -> bool {
-        queued && self.poke().is_ok()
-    }
-
-    /// Committed IME text for the presented window; returns the characters
-    /// queued.
-    pub fn text(&mut self, text: &str) -> usize {
-        self.interrupt_repeat();
-        let typed = adv_drv::user::input::text(&mut self.machine.ext, text);
-        if self.poke().is_ok() { typed } else { 0 }
-    }
-
-    /// Release what the host holds down, as when its window loses focus.
-    pub fn release_input(&mut self) -> usize {
-        self.interrupt_repeat();
-        let released = adv_drv::user::input::release(&mut self.machine.ext);
-        if self.poke().is_ok() { released } else { 0 }
-    }
-
-    /// Deliver releases consumed by the host popup before answering it.
-    pub fn release_mouse_buttons(&mut self, popup: u32, pressed: u32) -> Result<(), String> {
-        if adv_drv::user::input::release_mouse_buttons(&mut self.machine.ext, popup, pressed)? {
-            self.poke()?;
-        }
-        Ok(())
-    }
-
-    /// Ask the presented window to close.
-    pub fn close(&mut self) -> bool {
-        let queued = project::close(&mut self.machine.ext);
-        self.queued(queued)
-    }
-
-    /// The host application gained or lost activation.
-    pub fn activate(&mut self, active: bool) -> bool {
-        #[cfg(feature = "gpu")]
-        if let Some(draw) = self
-            .machine
-            .ext
-            .try_get_mut::<adv_dx::ddraw::front::State>()
-        {
-            draw.set_application_active(active);
-        }
-        let queued = project::activate(&mut self.machine.ext, active);
-        self.queued(queued)
-    }
-
-    /// Puts the disc in `image` in drive `letter`, as a player swaps discs
-    /// (WINE-SES-13). Paths opened from then on read the new disc; files
-    /// already open keep the one they were opened on.
-    pub fn change_disc(&mut self, letter: char, image: &Path) -> Result<(), String> {
-        let letter = letter.to_ascii_uppercase();
-        let volume = files::disc(letter, image, files::codepage(self.settings.locale))?;
-        let root = self
-            .shared
-            .driver
-            .borrow()
-            .mounts
-            .change(letter, volume)
-            .map_err(|e| e.to_string())?;
-        let device = self
-            .settings
-            .prefix
-            .join("dosdevices")
-            .join(format!("{}:", letter.to_ascii_lowercase()));
-        link(&root, &device)
-    }
-
-    /// Read the guest's windows again for the native views below.
-    pub fn refresh_ui(&mut self) {
-        let queued = project::refresh(&mut self.machine.ext);
-        self.queued(queued);
-    }
-
-    pub fn dialogs(&self) -> crate::DialogSet {
-        project::dialogs(&self.machine.ext)
-    }
-
-    pub fn dialog_event(&mut self, event: crate::DialogEvent) -> bool {
-        self.interrupt_repeat();
-        let queued = project::dialog_event(&mut self.machine.ext, event);
-        self.queued(queued)
-    }
-
-    pub fn menu_bar(&self) -> crate::MenuBar {
-        project::menu_bar(&self.machine.ext)
-    }
-
-    pub fn menu_event(&mut self, event: crate::MenuEvent) -> bool {
-        self.interrupt_repeat();
-        let queued = project::menu_event(&mut self.machine.ext, event);
-        self.queued(queued)
-    }
-
-    pub fn input_view(&self) -> crate::InputView {
-        project::view(&self.machine.ext)
-    }
-
-    pub fn window_at(&self, x: i32, y: i32) -> Option<crate::WindowView> {
-        project::window_at(&self.machine.ext, x, y)
-    }
-
-    /// Whether the guest minimized the presented window.
-    pub fn minimized(&self) -> bool {
-        project::minimized(&self.machine.ext)
-    }
-
     /// The first module in the program's static import closure that neither
     /// its directory nor system32 holds: why its process would end with
     /// `STATUS_DLL_NOT_FOUND`.
     pub fn missing_import(&self) -> Option<String> {
         missing_import(
             self.settings.exe.as_deref()?,
-            &self.settings.drive.join("windows/system32"),
+            &adv_unix::builtin::system_directory(&self.settings.drive),
         )
     }
 
@@ -1956,11 +2467,25 @@ impl Session {
             return true;
         }
         exit_code == Some(u32::MAX)
+            && !self
+                .machine
+                .ext
+                .get::<adv_nt::file::volume::Mounts>()
+                .mono_runtime()
+                .is_some_and(|root| root.join("bin/libmono-2.0-x86.dll").is_file())
             && self
                 .settings
                 .exe
                 .as_deref()
                 .is_some_and(imports_dotnet_entry)
+    }
+
+    /// The frames presented since a program of this session tried to start a
+    /// 64-bit one, which its Win32 prefix cannot run (PROC-CREATE-6); None when
+    /// none did.
+    pub fn frames_since_refused_child(&self) -> Option<u64> {
+        self.wide_child_at
+            .map(|at| self.presented_frames().saturating_sub(at))
     }
 
     /// Web and mail addresses the guest asked to open since the last call.
@@ -1971,40 +2496,13 @@ impl Session {
     /// Starts or stops keeping text records (WINE-UNIX-8). Stopping discards
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
-        if !enabled {
-            if super::text_records::lines_only(&self.machine.ext) {
-                self.machine.before_run = None;
-                if let Some(provider) = self.machine.ext.try_get_mut::<probes::Provider>() {
-                    *provider = Default::default();
-                }
-            }
-            probes::set(&mut self.machine, Vec::new());
-        }
-        let machine = &mut self.machine;
-        super::text_records::set(&mut machine.sys, &mut machine.ext, enabled);
-        if !enabled {
-            machine
-                .ext
-                .get_mut::<super::fonts::Fonts>()
-                .recorded
-                .clear();
-        }
-    }
-
-    /// Collect drawn lines and probes for this session's foreground process.
-    pub fn set_text_lines(&mut self, enabled: bool) {
-        if !enabled || super::text_records::lines_only(&self.machine.ext) {
-            self.set_text_records(false);
-        }
-        if enabled {
-            super::text_records::start_lines(&mut self.machine.ext);
-        }
+        set_records(self.text_machine_mut(), enabled);
     }
 
     /// The characters glyph index `glyph` stands for in a text record's
     /// font, from the font's cmap; empty for an unknown font or glyph.
     pub fn glyph_characters(&mut self, font: u32, glyph: u32) -> Vec<u32> {
-        super::fonts::glyph_characters(&mut self.machine.ext, font, glyph)
+        super::fonts::glyph_characters(&mut self.text_machine_mut().ext, font, glyph)
     }
 
     /// Installs `probes` in place of the text probes (EXEC-PROBE-1), each
@@ -2012,22 +2510,22 @@ impl Session {
     /// records, which must be on. When the mapped images change, they are
     /// bound again before the next slice runs.
     pub fn set_text_probes(&mut self, probes: Vec<TextProbe>) -> Vec<adv_machine::probes::Binding> {
-        probes::set(&mut self.machine, probes)
+        probes::set(self.text_machine_mut(), probes)
     }
 
     /// Text records kept since the last call; empty while records are off.
     pub fn take_text_records(&mut self) -> super::text_records::TextBatch {
-        super::text_records::take(&mut self.machine.ext)
+        super::text_records::take(&mut self.text_machine_mut().ext)
     }
 
     /// The window surfaces text records can land in, by their pixels' address.
     pub fn window_planes(&self) -> Vec<WindowPlane> {
-        adv_drv::user::window_planes(&self.machine.ext)
+        self.with_ext(adv_drv::user::window_planes)
     }
 
     /// Frames presented so far.
     pub fn presented_frames(&self) -> u64 {
-        self.machine.ext.get::<SurfaceStore>().stats.presentations
+        self.with_ext(|ext| ext.get::<SurfaceStore>().stats.presentations)
     }
 
     pub fn audio_stream(&self) -> adv_device::AudioStream {
@@ -2042,39 +2540,17 @@ impl Session {
     /// Take the latest presented frame into [`Session::frame`], reading a
     /// native one back from the GPU.
     pub fn capture(&mut self) -> Result<(), String> {
-        #[cfg(feature = "gpu")]
-        {
-            if self.presented_frames() == 0 {
-                return Ok(());
-            }
-            let receiver = self.machine.ext.get::<adv_device::frame::Waker>().capture();
-            let frame = receiver
-                .recv_timeout(Duration::from_secs(10))
-                .map_err(|e| format!("capture: {e}"))??;
-            let surfaces = self.machine.ext.get_mut::<SurfaceStore>();
-            adv_device::surface::Presenter::present(
-                &mut surfaces.presenter,
-                adv_device::surface::FrameView {
-                    width: frame.width,
-                    height: frame.height,
-                    pitch: frame.width * 4,
-                    bgra: &frame.bgra,
-                    serial: frame.serial,
-                },
-            )?;
-            Ok(())
+        if let Some(front) = self.mixed.as_mut().and_then(Mixed::front_mut) {
+            let out = &mut self.machine.ext.get_mut::<SurfaceStore>().presenter;
+            return front.capture(|frame| {
+                out.width = frame.width;
+                out.height = frame.height;
+                out.frames = frame.frames;
+                out.bgra.clone_from(&frame.bgra);
+                out.damage.clone_from(&frame.damage);
+            });
         }
-        #[cfg(not(feature = "gpu"))]
-        self.capture_surface()
-    }
-    #[cfg(not(feature = "gpu"))]
-    fn capture_surface(&mut self) -> Result<(), String> {
-        let memory = crate::graphics::guest_memory(&mut self.machine.cpu);
-        self.machine
-            .ext
-            .get_mut::<SurfaceStore>()
-            .capture_latest(&memory)
-            .map(|_| ())
+        capture(&mut self.machine)
     }
 
     /// Attach the shared GPU to the Direct3D fronts. Call from the
@@ -2109,6 +2585,89 @@ mod server_quiet;
 
 #[cfg(test)]
 mod link_tests {
+    // spec: WINE-SES-1, WINE-SES-3
+    #[test]
+    fn qualified_and_bare_template_modules_use_the_recorded_source() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("adv-links-{}", std::process::id()));
+        let drive = root.join("drive_c");
+        let dist = root.join("dist");
+        for directory in [super::MODULES, super::MODULES64] {
+            let modules = dist.join(directory);
+            fs::create_dir_all(&modules).unwrap();
+            for name in ["a.dll", "dxgi.dll", "dxgi_v6.dll"] {
+                fs::write(modules.join(name), directory).unwrap();
+            }
+        }
+        let entries = [
+            (
+                "windows/system32/wbem/a.dll",
+                "x86_64-windows/a.dll",
+                super::MODULES64,
+            ),
+            (
+                "windows/syswow64/wbem/a.dll",
+                "i386-windows/a.dll",
+                super::MODULES,
+            ),
+            ("windows/command/a.dll", "a.dll", super::MODULES),
+        ];
+        for (path, module, directory) in entries {
+            super::link_template(&dist, &drive, &format!("drive_c/{path}\t{module}\n")).unwrap();
+            assert_eq!(
+                fs::read_link(drive.join(path)).unwrap(),
+                dist.join(directory).join("a.dll")
+            );
+        }
+        let bare = "drive_c/windows/system32/wbem/b.dll\ta.dll";
+        let native = drive.join("windows/system32/wbem/b.dll");
+        let wow = drive.join("windows/syswow64/wbem/b.dll");
+        super::link_template(&dist, &drive, bare).unwrap();
+        assert_eq!(fs::read_to_string(&native).unwrap(), super::MODULES64);
+        assert_eq!(fs::read_to_string(&wow).unwrap(), super::MODULES);
+        fs::remove_file(dist.join(super::MODULES64).join("a.dll")).unwrap();
+        super::link_template(&dist, &drive, bare).unwrap();
+        assert!(!native.is_symlink());
+        assert_eq!(fs::read_to_string(&wow).unwrap(), super::MODULES);
+
+        let dxgi = "drive_c/windows/system32/wbem/dxgi.dll\tdxgi.dll\n\
+                    drive_c/windows/syswow64/wbem/dxgi.dll\ti386-windows/dxgi.dll\n\
+                    drive_c/windows/system32/DxGi.DLL\tx86_64-windows/dxgi_v6.dll\n\
+                    drive_c/windows/syswow64/alias.dll\ti386-windows/dxgi.dll";
+        let targets = [
+            (native.with_file_name("dxgi.dll"), super::MODULES64),
+            (wow.with_file_name("dxgi.dll"), super::MODULES),
+            (drive.join("windows/system32/DxGi.DLL"), super::MODULES64),
+            (drive.join("windows/syswow64/alias.dll"), super::MODULES),
+        ];
+        for (target, _) in &targets {
+            std::os::unix::fs::symlink("stale", target).unwrap();
+        }
+        super::link_template(&dist, &drive, dxgi).unwrap();
+        for (target, directory) in targets {
+            if cfg!(feature = "gpu") {
+                assert_eq!(fs::read_to_string(target).unwrap(), directory);
+            } else {
+                assert!(!target.is_symlink());
+            }
+        }
+        for module in [
+            "arm/a.dll",
+            "i386-windows/../a.dll",
+            "x86_64-windows/a/b.dll",
+            r"i386-windows/a\b.dll",
+            "..",
+            "i386-windows/",
+        ] {
+            assert!(
+                super::link_template(&dist, &drive, &format!("drive_c/windows/a.dll\t{module}"),)
+                    .unwrap_err()
+                    .contains("links.tsv")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // spec: WINE-SES-3, WINE-SYS-15
     #[test]
     fn user_temp_survives_partial_templates_and_existing_profiles() {
@@ -2244,10 +2803,10 @@ mod link_tests {
             debug: "",
             stdout: None,
         };
-        let (_, drive) = super::prefix(&config).unwrap();
+        let (_, drive, _) = super::prefix(&config, false).unwrap();
         assert!(drive.join("users/Player/AppData/Local/Temp").is_dir());
         assert!(drive.join("users/Player/Documents").is_dir());
-        let system32 = drive.join("windows/system32");
+        let system32 = drive.join("windows/syswow64");
         assert!(system32.join("ntdll.dll").symlink_metadata().is_ok());
         let dxgi = system32.join("dxgi.dll");
         let check_dxgi = || {
@@ -2263,12 +2822,12 @@ mod link_tests {
             std::fs::remove_file(&dxgi).unwrap();
         }
         std::os::unix::fs::symlink(root.join("removed-bundle/dxgi.dll"), &dxgi).unwrap();
-        super::prefix(&config).unwrap();
+        super::prefix(&config, false).unwrap();
         check_dxgi();
 
         if !cfg!(feature = "gpu") {
             std::fs::write(&dxgi, b"native").unwrap();
-            super::prefix(&config).unwrap();
+            super::prefix(&config, false).unwrap();
             assert_eq!(std::fs::read(&dxgi).unwrap(), b"native");
         }
 
@@ -2290,6 +2849,143 @@ mod link_tests {
         std::fs::write(&gm, b"custom-dls").unwrap();
         super::super::dmsynth::ensure_gm_dls(&drive).unwrap();
         assert_eq!(std::fs::read(&gm).unwrap(), b"custom-dls");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // spec: WINE-SES-1, WINE-SES-10
+    #[test]
+    fn link_modules_and_template_preserve_regular_game_dlls_across_hot_switch() {
+        let root =
+            std::env::temp_dir().join(format!("adv-preserve-regular-dll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dist_i386 = root.join("dist-i386");
+        let dist_unified = root.join("dist-unified");
+        let drive = root.join("drive_c");
+        let windows = drive.join("windows");
+        std::fs::create_dir_all(windows.join("system32")).unwrap();
+        std::fs::create_dir_all(windows.join("syswow64")).unwrap();
+        std::fs::create_dir_all(windows.join("globalization/sorting")).unwrap();
+        std::fs::create_dir_all(drive.join("Program Files/Common")).unwrap();
+
+        for (dist, wide) in [(&dist_i386, false), (&dist_unified, true)] {
+            std::fs::create_dir_all(dist.join(super::MODULES)).unwrap();
+            std::fs::create_dir_all(dist.join(super::NLS)).unwrap();
+            std::fs::write(dist.join(super::MODULES).join("ntdll.dll"), b"wine32-ntdll").unwrap();
+            std::fs::write(dist.join(super::MODULES).join("mfc42.dll"), b"wine32-mfc42").unwrap();
+            std::fs::write(dist.join(super::MODULES).join("mf.dll"), b"wine32-mf").unwrap();
+            std::fs::write(
+                dist.join(super::MODULES).join("xaudio2_7.dll"),
+                if wide {
+                    &b"unified-xa2"[..]
+                } else {
+                    &b"i386-xa2"[..]
+                },
+            )
+            .unwrap();
+            std::fs::write(dist.join(super::NLS).join("l_intl.nls"), b"nls").unwrap();
+            if wide {
+                std::fs::create_dir_all(dist.join(super::MODULES64)).unwrap();
+                std::fs::write(
+                    dist.join(super::MODULES64).join("ntdll.dll"),
+                    b"wine64-ntdll",
+                )
+                .unwrap();
+                std::fs::write(
+                    dist.join(super::MODULES64).join("custom64.dll"),
+                    b"wine64-custom",
+                )
+                .unwrap();
+            }
+        }
+
+        // Game-installed regular DLLs sharing names with Wine modules and template links.
+        let sys32_custom = windows.join("system32/custom64.dll");
+        let wow_mfc = windows.join("syswow64/mfc42.dll");
+        let wow_xa2 = windows.join("syswow64/xaudio2_7.dll");
+        let wow_mf = windows.join("syswow64/mf.dll");
+        let mf_orig = windows.join("syswow64/winemf.dll");
+        std::fs::write(&wow_mf, b"game-mf").unwrap();
+        let tpl_regular = drive.join("Program Files/Common/mfc42.dll");
+        std::fs::write(&sys32_custom, b"game-regular-64").unwrap();
+        std::fs::write(&wow_mfc, b"game-regular-32").unwrap();
+        std::fs::write(&wow_xa2, b"builtin-xaudio2").unwrap();
+        std::fs::write(&tpl_regular, b"game-regular-tpl").unwrap();
+        // Retained XAudio2 original symlink pointing at old dist.
+        let xa2_orig = windows.join("syswow64/hitode_xaudio2_7.dll");
+        std::os::unix::fs::symlink(
+            dist_i386.join(super::MODULES).join("xaudio2_7.dll"),
+            &xa2_orig,
+        )
+        .unwrap();
+
+        let links_tsv = "drive_c/Program Files/Common/mfc42.dll\ti386-windows/mfc42.dll\n";
+
+        super::link_modules(&dist_i386, &windows).unwrap();
+        assert!(!mf_orig.is_symlink());
+        assert_eq!(std::fs::read(&wow_mf).unwrap(), b"game-mf");
+        let mut builtin = [0; 0x51];
+        builtin[0x40..].copy_from_slice(b"Wine builtin DLL\0");
+        std::fs::write(&wow_mf, builtin).unwrap();
+
+        // Hot-switch to unified (Win64 + WoW64).
+        super::link_modules(&dist_unified, &windows).unwrap();
+        super::link_template(&dist_unified, &drive, links_tsv).unwrap();
+
+        // Regular files must remain regular files with untouched contents.
+        for (path, expected) in [
+            (&sys32_custom, &b"game-regular-64"[..]),
+            (&wow_mfc, &b"game-regular-32"[..]),
+            (&wow_xa2, &b"builtin-xaudio2"[..]),
+            (&wow_mf, &builtin[..]),
+            (&tpl_regular, &b"game-regular-tpl"[..]),
+        ] {
+            assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(path).unwrap(), expected);
+        }
+        // Wine-managed symlinks and retained xaudio2 original must update.
+        assert_eq!(
+            std::fs::read_link(windows.join("system32/ntdll.dll")).unwrap(),
+            dist_unified.join(super::MODULES64).join("ntdll.dll")
+        );
+        assert_eq!(
+            std::fs::read_link(windows.join("syswow64/ntdll.dll")).unwrap(),
+            dist_unified.join(super::MODULES).join("ntdll.dll")
+        );
+        assert_eq!(
+            std::fs::read_link(&xa2_orig).unwrap(),
+            dist_unified.join(super::MODULES).join("xaudio2_7.dll")
+        );
+        assert_eq!(
+            std::fs::read_link(&mf_orig).unwrap(),
+            dist_unified.join(super::MODULES).join("mf.dll")
+        );
+
+        // Hot-switch back to i386-only: 64-bit Wine symlinks go, regular files stay.
+        super::link_modules(&dist_i386, &windows).unwrap();
+        assert!(
+            windows
+                .join("system32/ntdll.dll")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert!(
+            !sys32_custom
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&sys32_custom).unwrap(), b"game-regular-64");
+        assert_eq!(std::fs::read(&wow_mfc).unwrap(), b"game-regular-32");
+        assert_eq!(
+            std::fs::read_link(&xa2_orig).unwrap(),
+            dist_i386.join(super::MODULES).join("xaudio2_7.dll")
+        );
+        assert_eq!(
+            std::fs::read_link(&mf_orig).unwrap(),
+            dist_i386.join(super::MODULES).join("mf.dll")
+        );
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
@@ -2471,6 +3167,30 @@ mod import_tests {
     }
 }
 
+/// The members of a process family whose last slice only found that nothing
+/// but a delivery can help them.
+#[derive(Default)]
+struct Standing(BTreeSet<i32>);
+
+impl Standing {
+    /// Member `id` ran a slice, after which `idle` holds its deadline if it
+    /// waits. Another that waits for a delivery alone may poll memory or an
+    /// object that this slice changed, and no wake reports that. So those look
+    /// again, unless the slice did nothing but find `id` standing once more.
+    fn after_slice(&mut self, idle: &mut BTreeMap<i32, Option<u64>>, id: i32, worked: bool) {
+        let stands = idle.get(&id) == Some(&None);
+        let stood = if stands {
+            !self.0.insert(id)
+        } else {
+            self.0.remove(&id);
+            false
+        };
+        if worked || !stood {
+            idle.retain(|&pid, deadline| pid == id || deadline.is_some());
+        }
+    }
+}
+
 /// Select the next ready parked process in round-robin order after `cursor`,
 /// wrapping around to the lowest ready PID when none strictly exceed `cursor`.
 fn next_ready_pid(
@@ -2493,7 +3213,7 @@ fn next_ready_pid(
 
 #[cfg(test)]
 mod scheduler_tests {
-    use super::{Foreground, next_ready_pid};
+    use super::{Foreground, Standing, next_ready_pid};
     use std::collections::{BTreeMap, BTreeSet};
 
     // spec: WINE-UI-7 WINE-SES-12
@@ -2532,6 +3252,29 @@ mod scheduler_tests {
         }
 
         assert_eq!(scheduled, vec![10, 20, 30, 10, 20, 30, 10, 20, 30]);
+    }
+
+    // spec: PROC-CLOCK-6
+    #[test]
+    fn a_member_that_may_have_stored_makes_the_standing_ones_look_again() {
+        let mut idle = BTreeMap::new();
+        let mut standing = Standing::default();
+        let mut slice = |idle: &mut BTreeMap<_, _>, id, deadline, worked| {
+            idle.insert(id, deadline);
+            standing.after_slice(idle, id, worked);
+            idle.keys().copied().collect::<Vec<i32>>()
+        };
+        // 20 may have stored what 10 polls for in the slice that ends in its
+        // own first stand, and the other way round.
+        assert_eq!(slice(&mut idle, 10, None, true), [10]);
+        assert_eq!(slice(&mut idle, 20, None, false), [20]);
+        // Looking again in vain wakes nobody, so both come to rest.
+        assert_eq!(slice(&mut idle, 10, None, false), [10, 20]);
+        assert_eq!(slice(&mut idle, 20, None, false), [10, 20]);
+        // Work does, and members with a deadline keep it.
+        assert_eq!(slice(&mut idle, 30, Some(500), false), [30]);
+        assert_eq!(slice(&mut idle, 10, None, true), [10, 30]);
+        assert_eq!(slice(&mut idle, 20, None, false), [10, 20, 30]);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 // accessors use aligned AtomicU32, even single-byte callbacks and edge stores:
 // overlapping mixed-width atomic reads/writes would be undefined behavior.
 // Edges extract bytes or update masked lanes with a word RMW, preserving their
-// neighbours. Four-byte relaxed loads support read-only mappings; no ordinary
+// neighbours. Release stores publish prior writes to an acquiring reader. No
 // Rust reference to shared bytes is formed. Guest machine code and external
 // mappings follow the OS shared-memory contract, outside Rust's access model.
 #[inline]
@@ -19,7 +19,7 @@ pub(crate) unsafe fn atomic_copy(mut source: *const u8, mut out: &mut [u8]) {
     if edge != 0 && !out.is_empty() {
         let count = (4 - edge).min(out.len());
         // SAFETY: caller supplies the live, padded mapping described above.
-        let value = unsafe { (&*source.sub(edge).cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let value = unsafe { (&*source.sub(edge).cast::<AtomicU32>()).load(Ordering::Acquire) };
         copy_edge(value, edge, &mut out[..count]);
         source = unsafe { source.add(count) };
         out = &mut out[count..];
@@ -27,7 +27,7 @@ pub(crate) unsafe fn atomic_copy(mut source: *const u8, mut out: &mut [u8]) {
     while out.len() >= 4 {
         // SAFETY: aligned shared word; caller output is ordinary, disjoint memory.
         unsafe {
-            let value = (&*source.cast::<AtomicU32>()).load(Ordering::Relaxed);
+            let value = (&*source.cast::<AtomicU32>()).load(Ordering::Acquire);
             out.as_mut_ptr().cast::<u32>().write_unaligned(value);
             source = source.add(4);
         }
@@ -35,9 +35,44 @@ pub(crate) unsafe fn atomic_copy(mut source: *const u8, mut out: &mut [u8]) {
     }
     if !out.is_empty() {
         // SAFETY: the final aligned word lies in the mapping's host-page padding.
-        let value = unsafe { (&*source.cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let value = unsafe { (&*source.cast::<AtomicU32>()).load(Ordering::Acquire) };
         copy_edge(value, 0, out);
     }
+}
+
+#[inline]
+pub(crate) unsafe fn atomic_equals(mut source: *const u8, mut expected: &[u8]) -> bool {
+    let edge = source as usize % 4;
+    if edge != 0 && !expected.is_empty() {
+        let count = (4 - edge).min(expected.len());
+        // SAFETY: caller supplies the live, padded mapping described above.
+        let value = unsafe { (&*source.sub(edge).cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let bytes = value.to_ne_bytes();
+        if bytes[edge..edge + count] != expected[..count] {
+            return false;
+        }
+        source = unsafe { source.add(count) };
+        expected = &expected[count..];
+    }
+    while expected.len() >= 4 {
+        // SAFETY: aligned shared word; caller slice is ordinary, disjoint memory.
+        let value = unsafe { (&*source.cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let want = u32::from_ne_bytes(expected[..4].try_into().unwrap());
+        if value != want {
+            return false;
+        }
+        source = unsafe { source.add(4) };
+        expected = &expected[4..];
+    }
+    if !expected.is_empty() {
+        // SAFETY: the final aligned word lies in the mapping's host-page padding.
+        let value = unsafe { (&*source.cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let bytes = value.to_ne_bytes();
+        if bytes[..expected.len()] != *expected {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]
@@ -61,10 +96,10 @@ pub(crate) unsafe fn atomic_store(mut destination: *mut u8, mut input: &[u8]) {
         if count == 4 {
             atom.store(
                 u32::from_ne_bytes(input[..4].try_into().unwrap()),
-                Ordering::Relaxed,
+                Ordering::Release,
             );
         } else {
-            let _ = atom.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            let _ = atom.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 let mut bytes = old.to_ne_bytes();
                 bytes[edge..edge + count].copy_from_slice(&input[..count]);
                 Some(u32::from_ne_bytes(bytes))
@@ -214,6 +249,12 @@ impl SharedAllocation {
         self.writable
     }
 
+    /// Guest machine code accesses this OS mapping without forming Rust
+    /// references. Mapped pages retain the allocation throughout execution.
+    pub(crate) fn native_ptr(&self) -> *mut u8 {
+        self.mapping.write.as_ptr()
+    }
+
     pub(crate) fn update_word(&self, offset: usize, width: usize, update: impl FnMut(u32) -> u32) {
         // SAFETY: Memory supplies a checked, writable span in one shared word.
         unsafe { atomic_update(self.mapping.write.as_ptr().add(offset), width, update) };
@@ -260,6 +301,23 @@ impl SharedAllocation {
         );
         // SAFETY: checked logical range in the writable, padded OS view.
         unsafe { atomic_store(self.mapping.write.as_ptr().add(offset), input) };
+    }
+
+    /// Compare `expected` against the live read-only view without copying.
+    pub fn equals_bytes(&self, offset: usize, expected: &[u8]) -> bool {
+        if !offset
+            .checked_add(expected.len())
+            .is_some_and(|end| end <= self.len)
+        {
+            return false;
+        }
+        if expected.is_empty() {
+            return true;
+        }
+        // SAFETY: checked logical range in the live, padded read-only OS view.
+        let equal = unsafe { atomic_equals(self.mapping.read.as_ptr().add(offset), expected) };
+        std::sync::atomic::fence(Ordering::Acquire);
+        equal
     }
 }
 

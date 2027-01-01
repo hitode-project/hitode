@@ -16,7 +16,7 @@ mod credentials;
 mod ctrl_lock;
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 mod dictionary;
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[cfg(not(windows))]
 mod distribution;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod drive;
@@ -389,8 +389,11 @@ pub fn run() {
                 drive::clean_wine_environment,
                 drive::cancel_wine_reset,
                 drive::restart_launcher,
+                redist::runtime_component_installed,
                 redist::install_runtime_component,
+                redist::cancel_runtime_component,
                 redist::import_runtime_component,
+                redist::remove_runtime_component,
                 library::reveal_path,
                 gamepad::gamepad_get_state,
                 gamepad::gamepad_low_battery,
@@ -1035,8 +1038,11 @@ pub fn run() {
         drive::wine_environment_status,
         drive::clean_wine_environment,
         drive::cancel_wine_reset,
+        redist::runtime_component_installed,
         redist::install_runtime_component,
+        redist::cancel_runtime_component,
         redist::import_runtime_component,
+        redist::remove_runtime_component,
         library::reveal_path,
         gamepad::gamepad_get_state,
         gamepad::gamepad_low_battery,
@@ -1291,8 +1297,11 @@ pub fn run() {
         drive::wine_environment_status,
         drive::clean_wine_environment,
         drive::cancel_wine_reset,
+        redist::runtime_component_installed,
         redist::install_runtime_component,
+        redist::cancel_runtime_component,
         redist::import_runtime_component,
+        redist::remove_runtime_component,
         library::reveal_path,
         gamepad::gamepad_get_state,
         gamepad::gamepad_low_battery,

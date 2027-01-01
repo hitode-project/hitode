@@ -213,9 +213,10 @@ fn direct_calls_reach_host_services_and_frame_budget() {
             .contains("\"fixture.dll\",\"leaf\",1,")
     );
     // Close the API row through the usual frame accounting boundary.
+    let total = machine.sys.stats.total;
     let budget = machine.sys.stats.frame_budget.as_mut().unwrap();
     budget.mark_frame(1);
-    budget.finish(machine.sys.stats.total, None);
+    budget.finish(total, None);
     assert!(budget.json().contains("\"api\":\"fixture.dll!leaf\""));
 }
 
@@ -991,7 +992,7 @@ fn direct_body_clock_read_does_not_mask_following_host_call() {
     for _ in 0..8 {
         machine.sys.contexts[current].services.clock_read.set(true);
         run(&mut machine);
-        machine.sys.contexts[current].progress.yielded(CODE);
+        machine.sys.contexts[current].progress.yielded(CODE.into());
     }
 
     let ctx = &machine.sys.contexts[current];

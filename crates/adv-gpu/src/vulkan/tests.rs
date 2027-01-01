@@ -1696,6 +1696,7 @@ fn compact_storage_length_tracks_the_bound_slice() {
     }
 }
 
+// spec: GFX-CAP-4
 #[test]
 fn bindless_storage_offsets_index_by_array_stride() {
     let (device, mut queue) = gpu!(Modern::empty());
@@ -1707,7 +1708,9 @@ fn bindless_storage_offsets_index_by_array_stride() {
             source: Source::Wgsl(
                 "
         @group(3) @binding(0) var<storage,read_write> values:array<array<u32,3>>;
-        @compute @workgroup_size(1) fn main() {values[0][0]=7u;}
+        @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3u) {
+            values[i32(id.x)][0] = 7u;
+        }
     ",
             ),
             identity: 113,

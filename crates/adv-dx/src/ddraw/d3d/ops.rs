@@ -504,7 +504,7 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
         let slots = signature::com_signatures()
             .iter()
             .filter(|sig| sig.module == face.name());
-        let mut memory = (state.provider.memory)(&mut machine.cpu);
+        let mut memory = crate::win32_surface_memory(&mut machine.cpu);
         let table = store.alloc(slots.clone().count() as u32 * 4, &mut memory)?;
         d3d.tables.insert(face, table);
         for sig in slots {
@@ -517,7 +517,7 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
                     &format!("{}::{}", face.name(), sig.name),
                 )
                 .map_err(|e| e.to_string())?;
-            let mut memory = (state.provider.memory)(&mut machine.cpu);
+            let mut memory = crate::win32_surface_memory(&mut machine.cpu);
             memory.put_u32(table + u32::from(sig.com_slot.unwrap()) * 4, entry)?;
         }
     }
@@ -531,8 +531,36 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
     Ok(())
 }
 
+/// Install DirectDraw display modes and D3D host state for a pure 64-bit process.
+pub fn install64(ext: &mut adv_machine::Ext) -> Result<(), String> {
+    if std::env::var_os("ADV_DDRAW_LEGACY").is_some_and(|value| value == "1") {
+        return Ok(());
+    }
+    let (state, store) = ext.get2_installed_mut::<front::State, SurfaceStore>();
+    let d3d = State {
+        tables: Default::default(),
+        devices: Vec::new(),
+        gpu: store.fork_gpu().map_err(|e| e.to_string())?,
+        queue: Default::default(),
+        depths: Default::default(),
+        programs: Default::default(),
+        written: Default::default(),
+        versions: Default::default(),
+        mips: Default::default(),
+        counters: Default::default(),
+    };
+    let desktop = front::modes::current(store);
+    state.draw.display = Some(front::modes::DisplayModes {
+        desktop,
+        requested: desktop,
+        suspended: false,
+    });
+    state.draw.d3d = Some(d3d);
+    Ok(())
+}
+
 fn dispatch(env: &mut Env<'_>) -> Outcome {
-    if let Err(error) = front::State::sync_activation(env) {
+    if let Err(error) = env.with_service_env(front::State::sync_activation) {
         return error.outcome(env);
     }
     let binding = env.sys.thunks.get(env.thunk).f;
@@ -552,7 +580,7 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
     let recording = crate::text::on(env);
     let (result, mut moves) = {
         let (state, store) = env.ext.get2_installed_mut::<front::State, SurfaceStore>();
-        let mut memory = (state.provider.memory)(env.cpu);
+        let mut memory = crate::win32_surface_memory(env.cpu);
         state.draw.text.begin(recording);
         let result = Calls {
             draw: &mut state.draw,
@@ -717,7 +745,7 @@ impl Calls<'_> {
                 let Some(com) = self.draw.com else {
                     return Ok(INVALID);
                 };
-                let Some(value) = com.get_mut::<Object>(self.objects, this) else {
+                let Some(value) = com.get_mut::<Object>(self.objects, this.into()) else {
                     return Ok(INVALID);
                 };
                 let words: &mut [u32] = match value {
@@ -775,7 +803,7 @@ impl Calls<'_> {
             return Ok(INVALID);
         };
         if !com
-            .get::<crate::ddraw::ComState>(self.objects, parent)
+            .get::<crate::ddraw::ComState>(self.objects, parent.into())
             .is_some_and(|object| matches!(object.kind, crate::ddraw::Kind::Device))
         {
             return Ok(INVALID);
@@ -1035,7 +1063,7 @@ impl Calls<'_> {
             return Ok(INVALID);
         };
         if !com
-            .get::<crate::ddraw::ComState>(self.objects, args[0])
+            .get::<crate::ddraw::ComState>(self.objects, args[0].into())
             .is_some_and(|object| matches!(object.kind, crate::ddraw::Kind::Device))
         {
             return Ok(INVALID);
@@ -1100,13 +1128,13 @@ impl Calls<'_> {
         };
         let material = matches!(face, Face::Material1 | Face::Material2 | Face::Material3);
         let pointer = if material {
-            com.identity::<Object>(self.objects, this)
+            com.identity::<Object>(self.objects, this.into())
                 .and_then(|id| com.canonical(self.objects, id))
         } else {
-            com.identity::<crate::ddraw::ComState>(self.objects, this)
+            com.identity::<crate::ddraw::ComState>(self.objects, this.into())
                 .and_then(|id| com.canonical(self.objects, id))
         };
-        let Some(pointer) = pointer else {
+        let Some(pointer) = pointer.map(|p| p as u32) else {
             return Ok(INVALID);
         };
         let Some(device) = super::device_mut(self.draw, self.objects, args[1]) else {

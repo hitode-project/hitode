@@ -291,12 +291,14 @@ fn create(env: &mut Env<'_>, version: u32) -> GuestPtr<()> {
     if !matches!(version, 120 | 220) {
         return GuestPtr::new(0);
     }
-    let factory = object(
-        env,
-        "IDirect3D9",
-        IID_FACTORY,
-        Payload::Factory(Dialect::D3D8),
-    );
+    let factory = env.with_service_env(|env| {
+        object(
+            env,
+            "IDirect3D9",
+            IID_FACTORY,
+            Payload::Factory(Dialect::D3D8),
+        )
+    });
     GuestPtr::new(factory.map_or(0, |(pointer, _)| pointer))
 }
 
@@ -404,7 +406,7 @@ struct Scratch<T> {
 impl<T: bytemuck::Pod> Scratch<T> {
     fn new(env: &mut Env<'_>) -> Option<Self> {
         Some(Self {
-            pointer: alloc(env, std::mem::size_of::<T>() as u32)?,
+            pointer: env.with_service_env(|env| alloc(env, std::mem::size_of::<T>() as u32))?,
             kind: std::marker::PhantomData,
         })
     }
@@ -412,7 +414,7 @@ impl<T: bytemuck::Pod> Scratch<T> {
         GuestPtr::new(self.pointer)
     }
     fn release(self, env: &mut Env<'_>) {
-        free(env, self.pointer);
+        env.with_service_env(|env| free(env, self.pointer));
     }
     /// Release the scratch, converting its value into `output` on success.
     fn finish<U: bytemuck::Pod>(

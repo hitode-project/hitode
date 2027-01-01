@@ -1,11 +1,19 @@
 //! Direct submission of recorded modern commands.
+mod damage;
+mod observer;
+
+use self::observer::{Allocation, Entry, Observer};
+pub(super) use self::{
+    damage::{Placement, Sampled},
+    observer::{DEPTH, STENCIL, Version},
+};
 use crate::record;
 pub use crate::record::ResourceKey;
 use adv_device::{gpu::Image, surface::Region};
 use adv_device::{
     gpu::{
-        Dispatch, DispatchArguments, Error, Expand, Gpu, ModernDraw, ModernTransfer, QuerySlot,
-        SlotBindings,
+        BufferWindow, Dispatch, DispatchArguments, Error, Expand, Gpu, ModernDraw, ModernTransfer,
+        QuerySlot, SlotBindings,
     },
     surface::Rect,
 };
@@ -14,6 +22,10 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+
+/// A frame that exceeds either limit is submitted in parts.
+const COMMANDS: usize = 4096;
+const BYTES: usize = 64 * 1024 * 1024;
 
 pub enum Command {
     Draw(Box<Draw>),
@@ -34,6 +46,7 @@ pub struct Draw {
     pub vertex: SlotBindings,
     pub fragment: SlotBindings,
     pub statistics: Option<QuerySlot>,
+    pub placement: Option<Placement>,
 }
 
 pub struct Compute {
@@ -49,23 +62,16 @@ pub enum Boundary {
     Flush,
 }
 
-struct Front;
-
-impl record::Front for Front {
-    type Payload = Command;
-    type Sink<'a> = Gpu;
-    type Completion = ();
-    type Error = Error;
-    type Boundary = Boundary;
-
-    fn encode(gpu: &mut Gpu, command: &Command) -> Result<(), Error> {
-        match command {
-            Command::Draw(command) => {
+impl Command {
+    fn encode(&self, gpu: &mut Gpu) -> Result<(), Error> {
+        match self {
+            Self::Draw(command) => {
                 let Draw {
                     draw,
                     vertex,
                     fragment,
                     statistics,
+                    placement: _,
                 } = &**command;
                 match statistics {
                     Some(statistics) => gpu.draw_modern_statistics(
@@ -77,26 +83,18 @@ impl record::Front for Front {
                     None => gpu.draw_modern(draw.clone(), vertex, fragment),
                 }
             }
-            Command::Expand(expansion) => gpu.expand((**expansion).clone()),
-            Command::Dispatch(compute) => gpu.dispatch(
+            Self::Expand(expansion) => gpu.expand((**expansion).clone()),
+            Self::Dispatch(compute) => gpu.dispatch(
                 &compute.pipeline,
                 &compute.bindings,
                 compute.arguments.clone(),
             ),
-            Command::Resolve {
+            Self::Resolve {
                 source,
                 destination,
             } => gpu.resolve(source.clone(), destination.clone()),
-            Command::GenerateMips(view) => gpu.generate_mips(view.clone()),
-            Command::Transfer(transfer) => gpu.transfer(transfer.clone()),
-        }
-    }
-
-    fn reason(boundary: Boundary) -> record::Reason {
-        match boundary {
-            Boundary::Map => record::Reason::Map,
-            Boundary::Query => record::Reason::Query,
-            Boundary::Flush => record::Reason::Barrier,
+            Self::GenerateMips(view) => gpu.generate_mips(view.clone()),
+            Self::Transfer(transfer) => gpu.transfer(transfer.clone()),
         }
     }
 }
@@ -104,20 +102,35 @@ impl record::Front for Front {
 /// Capture has already resolved the resource identities and byte ranges
 /// needed by the shaders when it submits these effects.
 pub struct Effects<'a> {
-    pub extent: Rect,
     pub bounds: Rect,
-    pub key: u128,
     pub reads: &'a [ResourceKey],
+    /// Written subresources, and whether the command replaces the contents
+    /// of the whole allocation.
     pub writes: &'a [(ResourceKey, bool)],
     pub retained_bytes: usize,
 }
 
 #[derive(Default)]
 pub struct Recording {
-    inner: record::Recording<Command>,
+    /// Commands not yet submitted, after those `observer` keeps.
+    commands: Vec<Entry>,
+    submitted: usize,
+    /// Commands whose execution is decided. A submission that found the GPU
+    /// busy resumes here.
+    decided: usize,
+    bytes: usize,
+    observer: Observer,
     damage: Option<(ResourceKey, Region, Option<Rect>)>,
     verification: Option<Arc<Verification>>,
     verification_serial: u64,
+    /// Commands given to the GPU owner.
+    #[cfg(test)]
+    pub(super) executed: usize,
+    #[cfg(test)]
+    pub(super) clipped: usize,
+    /// Presents that showed a frame.
+    #[cfg(test)]
+    pub(super) presented: usize,
     #[cfg(feature = "d3d9-counters")]
     pub(super) counters: record::Counters,
 }
@@ -139,6 +152,13 @@ struct VerificationProgress {
 }
 
 impl Recording {
+    /// Frame verification executes commands that would only repeat.
+    pub(super) fn new(verify: bool) -> Self {
+        let mut recording = Self::default();
+        recording.observer.verify = verify;
+        recording
+    }
+
     #[cfg(feature = "d3d9-counters")]
     pub fn count_indirect_readback(&mut self, bytes: u64) {
         self.counters.readback_bytes += bytes;
@@ -156,68 +176,105 @@ impl Recording {
         command: Command,
         effects: Effects<'_>,
     ) -> Result<(), Error> {
-        let op = |payload| {
-            let kind = match &payload {
-                Command::Draw(_) | Command::Expand(_) => record::Kind::Draw,
-                Command::Resolve { .. } => record::Kind::Copy,
-                Command::Dispatch(_) | Command::GenerateMips(_) | Command::Transfer(_) => {
-                    record::Kind::Upload
-                }
-            };
-            record::Op {
-                payload,
-                effects: record::damage::Input {
-                    kind,
-                    view: effects.extent,
-                    attachment: None,
-                    color_shape: 0,
-                    slot: 0,
-                    bounds: effects.bounds,
-                    key: effects.key,
-                    reads: effects.reads,
-                    samples: &[],
-                    writes: effects.writes,
-                    ignores_sampled_color: false,
-                    clear_keys: [None; 3],
-                },
-                bytes: effects.retained_bytes + size_of::<Command>(),
-                fresh: false,
-                reuse: None,
-                trace: None,
-            }
-        };
-        let admitted = self.inner.admit(op(command));
-        if admitted.at_limit() {
-            let command = self.inner.reject(admitted);
-            self.submit(gpu)?;
-            self.inner.admit(op(command));
+        if let Command::Transfer(ModernTransfer::CopyBufferWindow {
+            destination: BufferWindow::Uniform(window),
+            ..
+        }) = &command
+        {
+            window.mark_gpu_written();
         }
-        for &(key, _) in effects.writes {
-            self.written(key, effects.bounds);
+        // An upload keeps its bytes for as long as the command.
+        let uploaded = match &command {
+            Command::Transfer(ModernTransfer::CopyBufferWindow { source, .. }) => {
+                source.bytes().map_or(0, <[u8]>::len)
+            }
+            _ => 0,
+        };
+        let bytes = effects.retained_bytes + uploaded + size_of::<Command>();
+        if self.commands.len() + 1 >= COMMANDS || self.bytes + bytes >= BYTES {
+            self.submit(gpu)?;
+            self.commands.clear();
+            (self.submitted, self.decided, self.bytes) = (0, 0, 0);
+            self.observer.rest();
+        }
+        let entry = self.observer.admit(
+            self.commands.len(),
+            command,
+            effects.bounds,
+            effects.reads,
+            effects.writes,
+        );
+        self.commands.push(entry);
+        self.bytes += bytes;
+        if self.observer.resting() {
+            for &(key, _) in effects.writes {
+                self.written(key, effects.bounds);
+            }
         }
         Ok(())
     }
 
+    /// Whether commands are compared, so their placement can matter.
+    pub(super) fn observes(&self) -> bool {
+        !self.observer.resting()
+    }
+
     #[cfg(test)]
     pub(super) fn tracked(&self) -> usize {
-        self.inner.damage.histories()
+        self.observer.versions.len()
     }
 
     /// Drops the history of a destroyed allocation; identities are never reused.
-    pub(super) fn forget(&mut self, allocation: (u64, u64)) {
-        self.inner.forget(allocation);
+    pub(super) fn forget(&mut self, allocation: Allocation) {
+        self.observer.forget(allocation);
+    }
+
+    /// The contents changed in submission order, outside recorded commands.
+    pub(super) fn replaced(&mut self, allocation: Allocation) {
+        debug_assert_eq!(self.submitted, self.commands.len());
+        self.observer.replaced(allocation);
+    }
+
+    /// Names the contents the recorded commands leave in an allocation. Equal
+    /// versions name equal contents. `None` while contents are not followed.
+    pub(super) fn version(&mut self, allocation: Allocation) -> Option<Version> {
+        self.observer.version(allocation)
     }
 
     pub fn flush(&mut self, gpu: &mut Gpu, boundary: Boundary) -> Result<(), Error> {
-        use record::Front as _;
         self.submit(gpu)?;
-        if matches!(Front::reason(boundary), record::Reason::Barrier) {
+        if matches!(boundary, Boundary::Flush) {
             gpu.flush()?;
         }
         Ok(())
     }
 
-    pub(super) fn damage(&self, key: ResourceKey, size: (u32, u32)) -> Option<Region> {
+    /// What changed in the presented image since the last presentation.
+    pub(super) fn damage(
+        &mut self,
+        gpu: &Gpu,
+        key: ResourceKey,
+        size: (u32, u32),
+    ) -> Option<Region> {
+        self.decide(gpu);
+        // A busy GPU left commands that were decided before these.
+        if self.observes() {
+            for n in self.decided..self.commands.len() {
+                let (bounds, writes) = (self.commands[n].bounds, &self.commands[n].writes);
+                if writes.iter().any(|write| write.part.0 == key.0) {
+                    self.written(key, bounds);
+                }
+            }
+        }
+        let (shown, now) = (self.observer.shown, self.observer.recorded((key.0, false)));
+        if shown.is_some()
+            && shown == now
+            && let Some((old, damage, _)) = &self.damage
+            && *old == key
+            && damage.size() == size
+        {
+            return None;
+        }
         match &self.damage {
             Some((old, damage, _)) if *old == key && damage.size() == size => {
                 (!damage.is_empty()).then(|| damage.clone())
@@ -295,11 +352,12 @@ impl Recording {
         &mut self,
         key: ResourceKey,
         size: (u32, u32),
-        serial: u64,
         _pixels: u64,
         _submitted: bool,
     ) {
-        self.inner.finish(0, Some(serial));
+        debug_assert_eq!(self.submitted, self.commands.len());
+        self.observer.presented(key.0, &mut self.commands);
+        (self.submitted, self.decided, self.bytes) = (0, 0, 0);
         match &mut self.damage {
             Some((old, damage, last)) if damage.size() == size => {
                 *old = key;
@@ -333,25 +391,65 @@ impl Recording {
         }
     }
 
-    pub(super) fn submit(&mut self, gpu: &mut Gpu) -> Result<bool, Error> {
-        use record::Front as _;
-        // Modern commands keep their original attachment and scissor state.
-        // Only the presentation copy uses the conservative write regions.
-        let plan = self.inner.unclipped_plan();
-        let mut cursor = self.inner.cursor;
-        let pending = cursor.ops < self.inner.commands.len();
-        while cursor.ops < self.inner.commands.len() {
-            if let Some(command) = plan.at(&self.inner, cursor.ops)
-                && let Err(error) = Front::encode(gpu, command.payload)
-            {
-                self.inner.retire(&plan, cursor);
-                return Err(error);
-            }
-            cursor.ops += 1;
+    /// Find what the pending commands have to change.
+    fn decide(&mut self, gpu: &Gpu) {
+        if self.submitted != self.decided || self.decided == self.commands.len() {
+            return;
         }
-        self.inner.retire(&plan, cursor);
-        self.inner.end(Some(plan));
-        Ok(pending)
+        self.decided = self.commands.len();
+        let changed = self.observer.decide(
+            &mut self.commands[self.submitted..],
+            (self.damage.as_ref()).map(|(key, damage, _)| (key.0, damage.size())),
+            gpu.device().caps().limits.render_area_granularity,
+        );
+        if let (Some(changed), Some((_, damage, last))) = (changed, &mut self.damage) {
+            damage.union(&changed);
+            *last = None;
+        }
+    }
+
+    /// Executes the recorded commands, except those whose results the GPU
+    /// already holds. Returns whether any command was executed.
+    pub(super) fn submit(&mut self, gpu: &mut Gpu) -> Result<bool, Error> {
+        let mut executed = false;
+        while self.submitted < self.commands.len() {
+            self.decide(gpu);
+            while self.submitted < self.decided {
+                let entry = &mut self.commands[self.submitted];
+                if entry.needed {
+                    let command = entry.command.as_ref().unwrap();
+                    if entry.clips.is_empty() {
+                        command.encode(gpu)?;
+                    }
+                    // A clip that ran is not repeated if the next one finds
+                    // the GPU busy.
+                    while let Some(&clip) = entry.clips.last() {
+                        command.encode_within(gpu, clip)?;
+                        #[cfg(test)]
+                        {
+                            self.clipped += 1;
+                        }
+                        entry.clips.pop();
+                    }
+                    executed = true;
+                    #[cfg(test)]
+                    {
+                        self.executed += 1;
+                    }
+                    if !entry.repeatable {
+                        entry.command = None;
+                    }
+                }
+                self.submitted += 1;
+            }
+            self.observer.executed();
+        }
+        if self.observer.resting() {
+            self.commands.clear();
+            (self.submitted, self.decided, self.bytes) = (0, 0, 0);
+        }
+        self.observer.settle(&mut self.commands);
+        Ok(executed)
     }
 }
 

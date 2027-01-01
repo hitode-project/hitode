@@ -1,6 +1,9 @@
 //! Maps a PE image into the guest the way NT maps an image section: the
 //! headers read-only, each section with the protection its flags ask for.
 
+#[path = "image64.rs"]
+pub mod amd64;
+
 use adv_cpu::backend::{Guest, MemFault, Prot};
 use adv_machine::Vm;
 use adv_machine::layout::PAGE;

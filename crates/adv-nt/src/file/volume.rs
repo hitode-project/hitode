@@ -103,9 +103,11 @@ impl Identity {
 
 /// The host folder behind `C:\Program Files`. A folder the player chose
 /// also holds the folders setups make at the root of drive C:, which a
-/// record in it names for later sessions (WINE-SES-15).
+/// record in it names for later sessions (WINE-SES-15). 32-bit programs on a
+/// Win64 prefix have [`PROGRAM_FILES_X86`] instead, a folder inside it.
 pub struct Install {
     folder: PathBuf,
+    win64: bool,
     /// Names at the root of the prefix's drive C:, which stay there.
     kept: Vec<String>,
     /// Root folders of drive C: that lie in the chosen folder.
@@ -113,13 +115,14 @@ pub struct Install {
 }
 /// Lists, one per line, the root folders of drive C: a chosen folder holds.
 const RECORD: &str = ".hitode-drive-c";
+pub const PROGRAM_FILES_X86: &str = "Program Files (x86)";
 /// Wine's own folders at the root of drive C:, before wineboot makes them.
 const SYSTEM: [&str; 5] = [
     "windows",
     "users",
     "ProgramData",
     "Program Files",
-    "Program Files (x86)",
+    PROGRAM_FILES_X86,
 ];
 
 /// `component` names `long` itself or its short name.
@@ -131,8 +134,9 @@ fn names(component: &str, long: &str) -> bool {
 }
 
 impl Install {
-    /// The folder the player chose, over the prefix's drive C: at `drive_c`.
-    pub fn chosen(folder: PathBuf, drive_c: &Path) -> Self {
+    /// The folder the player chose, over drive C: at `drive_c` of a prefix that
+    /// is `win64` or not.
+    pub fn chosen(folder: PathBuf, drive_c: &Path, win64: bool) -> Self {
         let mut kept: Vec<String> = SYSTEM.iter().map(|name| (*name).to_owned()).collect();
         kept.extend(
             std::fs::read_dir(drive_c)
@@ -149,6 +153,7 @@ impl Install {
             .collect();
         Self {
             folder,
+            win64,
             kept,
             moved: RefCell::new(moved),
         }
@@ -158,7 +163,24 @@ impl Install {
     }
     /// The root folder of drive C: named `first` lies in the chosen folder.
     pub fn holds_root(&self, first: &str) -> bool {
-        self.moved.borrow().iter().any(|moved| names(first, moved))
+        self.holds_x86(first) || self.moved.borrow().iter().any(|moved| names(first, moved))
+    }
+    fn holds_x86(&self, first: &str) -> bool {
+        self.win64 && names(first, PROGRAM_FILES_X86)
+    }
+    /// Read-only host folder for `C:\{first}` when this chosen folder owns it,
+    /// without creating directories or updating `.hitode-drive-c`.
+    pub fn existing_root(&self, first: &str) -> Option<PathBuf> {
+        if names(first, "Program Files") {
+            return Some(self.folder.clone());
+        }
+        if self.holds_x86(first) {
+            return Some(self.folder.join(PROGRAM_FILES_X86));
+        }
+        if self.moved.borrow().iter().any(|moved| names(first, moved)) {
+            return Some(self.folder.join(first));
+        }
+        None
     }
     /// The host path of `C:\{first}\{tail}` when this folder holds it. A
     /// new root folder is recorded before it is made; a name the folder holds
@@ -166,6 +188,14 @@ impl Install {
     fn host(&self, first: &str, tail: &str) -> Option<PathBuf> {
         if names(first, "Program Files") {
             return Some(self.folder.join(tail));
+        }
+        if self.holds_x86(first) {
+            let folder = self.folder.join(PROGRAM_FILES_X86);
+            // Programs expect it to be there, as they do its 64-bit namesake.
+            if !folder.is_dir() {
+                let _ = std::fs::create_dir_all(&folder);
+            }
+            return Some(folder.join(tail));
         }
         if first.is_empty() || self.kept.iter().any(|kept| names(first, kept)) {
             return None;
@@ -209,11 +239,14 @@ impl Install {
 
 /// A family shares its mount namespace and immutable file identities.
 #[derive(Clone, Default)]
-pub struct Mounts(Rc<Namespace>);
+pub struct Mounts(Rc<Namespace>, bool);
 #[derive(Default)]
 struct Namespace {
     registered: Cell<bool>,
     install: Option<Install>,
+    mono: Option<PathBuf>,
+    fonts: RefCell<HashMap<String, PathBuf>>,
+    font_names: RefCell<HashMap<PathBuf, String>>,
     game: Option<GameDrive>,
     root: Option<PathBuf>,
     /// A drive's medium changes in place (WINE-SES-13); open files keep theirs.
@@ -270,20 +303,94 @@ impl Drop for Namespace {
         }
     }
 }
+
+/// Whole system32 subtrees shared by native and WoW64 processes.
+/// Within drivers, only the etc subdirectory is shared.
+pub const WOW64_SHARED_DIRECTORIES: &[&str] = &["spool", "catroot", "catroot2", "logfiles"];
+
+/// Whether 32-bit programs find `path` of system32 in syswow64.
+pub fn redirects_system32(path: &str) -> bool {
+    redirected_system("system32", path).is_some()
+}
+
+fn redirected_system(system: &str, suffix: &str) -> Option<&'static str> {
+    if system.eq_ignore_ascii_case("sysnative") {
+        return Some("system32");
+    }
+    if !system.eq_ignore_ascii_case("system32") {
+        return None;
+    }
+    let mut parts = suffix.split('\\').filter(|s| !s.is_empty());
+    let first = parts.next().unwrap_or_default();
+    if WOW64_SHARED_DIRECTORIES
+        .iter()
+        .any(|s| first.eq_ignore_ascii_case(s))
+        || (first.eq_ignore_ascii_case("drivers")
+            && parts.next().is_some_and(|s| s.eq_ignore_ascii_case("etc")))
+    {
+        return None;
+    }
+    Some("syswow64")
+}
+
 impl Mounts {
     pub fn new(install: Option<Install>, root: Option<PathBuf>) -> Self {
-        Self(Rc::new(Namespace {
-            registered: Cell::new(false),
-            install,
-            game: None,
-            root,
-            volumes: RefCell::new(BTreeMap::new()),
-            removed: RefCell::new(Vec::new()),
-            identities: RefCell::new(HashMap::new()),
-            replaced: Vec::new(),
-            network: None,
-        }))
+        Self(
+            Rc::new(Namespace {
+                registered: Cell::new(false),
+                install,
+                mono: None,
+                fonts: RefCell::default(),
+                font_names: RefCell::default(),
+                game: None,
+                root,
+                volumes: RefCell::new(BTreeMap::new()),
+                removed: RefCell::new(Vec::new()),
+                identities: RefCell::new(HashMap::new()),
+                replaced: Vec::new(),
+                network: None,
+            }),
+            false,
+        )
     }
+    /// Only this process's handle is redirected. Other processes can share
+    /// the same mounts while opening native system32 files.
+    pub fn enable_wow64(&mut self) {
+        self.1 = true;
+    }
+
+    /// Both mscoree builds look for the same runtime below the Windows directory.
+    pub fn attach_mono(&mut self, folder: PathBuf) {
+        Rc::get_mut(&mut self.0)
+            .expect("mounts precede process startup")
+            .mono = Some(folder);
+    }
+
+    pub fn mono_runtime(&self) -> Option<&Path> {
+        self.0.mono.as_deref()
+    }
+
+    /// WPF turns DirectWrite file names into URIs. A host font outside all
+    /// drives needs a DOS name, since the Unix device is not a URI authority.
+    pub fn font_path(&self, devices: &Path, file: &Path) -> String {
+        let nt = self.nt_name(devices, file);
+        if !nt.starts_with(r"\??\unix\") {
+            return nt.trim_start_matches(r"\??\").to_owned();
+        }
+        let mut fonts = self.0.fonts.borrow_mut();
+        let ext = file.extension().unwrap_or_default().to_string_lossy();
+        let name = format!(
+            r"windows\fonts\hitode\{}.{}",
+            fonts.len(),
+            ext.to_ascii_lowercase()
+        );
+        let path = path::resolve(file);
+        fonts.insert(name.clone(), path.clone());
+        let dos = format!(r"C:\{name}");
+        self.0.font_names.borrow_mut().insert(path, dos.clone());
+        dos
+    }
+
     /// Publish this namespace once, shared by wineboot, the game and its children.
     pub(crate) fn begin_registration(&self) -> bool {
         !self.0.registered.replace(true)
@@ -441,6 +548,40 @@ impl Mounts {
             return None;
         }
         let letter = drive.as_bytes()[0].to_ascii_uppercase() as char;
+        if letter == 'C'
+            && let Some((windows, tail)) = rest.trim_start_matches('\\').split_once('\\')
+            && windows.eq_ignore_ascii_case("windows")
+        {
+            if tail
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case(r"fonts\"))
+                && let Some(file) = self.0.fonts.borrow().get(&rest.to_ascii_lowercase())
+            {
+                return Some(Ok(Lookup::Found(file.clone())));
+            }
+            if let Some(mono) = &self.0.mono {
+                let mut parts = tail.splitn(3, '\\');
+                if parts.next()?.eq_ignore_ascii_case("mono")
+                    && parts.next()?.eq_ignore_ascii_case("mono-2.0")
+                {
+                    return Some(path::lookup_under(
+                        mono.clone(),
+                        parts.next().unwrap_or_default(),
+                        false,
+                    ));
+                }
+            }
+            if !self.1 {
+                return None;
+            }
+            let (system, suffix) = tail.split_at(tail.find('\\').unwrap_or(tail.len()));
+            let target = redirected_system(system, suffix)?;
+            return Some(path::lookup_under(
+                devices.join("c:"),
+                &format!(r"windows\{target}{suffix}"),
+                false,
+            ));
+        }
         if let Some(game) = &self.0.game
             && letter == game.letter
         {
@@ -578,6 +719,12 @@ impl Mounts {
             .game
             .as_ref()
             .is_some_and(|game| host.starts_with(&game.root))
+            || self.0.font_names.borrow().contains_key(host)
+            || self
+                .0
+                .mono
+                .as_ref()
+                .is_some_and(|root| host.starts_with(root))
             || self
                 .0
                 .volumes
@@ -599,6 +746,15 @@ impl Mounts {
             return format!(r"\??\{dos}");
         }
         let resolved = path::resolve(host);
+        if let Some(name) = self.0.font_names.borrow().get(&resolved) {
+            return format!(r"\??\{name}");
+        }
+        if let Some(mono) = &self.0.mono
+            && let Ok(relative) = resolved.strip_prefix(mono)
+        {
+            let tail = relative.to_string_lossy().replace('/', "\\");
+            return format!(r"\??\C:\windows\mono\mono-2.0\{tail}");
+        }
         if let Some(name) = self.disc_name(&resolved) {
             return name;
         }
@@ -686,8 +842,8 @@ impl Mounts {
 }
 
 pub const WRITE_PROTECTED: u32 = 0xc000_00a2;
-pub fn mounts(env: &adv_machine::Env<'_>) -> Mounts {
-    env.ext.try_get::<Mounts>().cloned().unwrap_or_default()
+pub fn mounts(env: &impl crate::host::Caller) -> Mounts {
+    env.ext().try_get::<Mounts>().cloned().unwrap_or_default()
 }
 
 /// FILE_FS_* information from the same immutable volume identity as its files.
@@ -785,7 +941,7 @@ mod tests {
         let (drive_c, folder) = (root.join("drive_c"), root.join("chosen"));
         std::fs::create_dir_all(drive_c.join("Old")).unwrap();
         std::fs::create_dir_all(folder.join("Vendor")).unwrap();
-        let install = Install::chosen(folder.clone(), &drive_c);
+        let install = Install::chosen(folder.clone(), &drive_c, false);
         // Program Files, by its long or short name.
         let short = String::from_utf16_lossy(&path::short_name(
             &"Program Files".encode_utf16().collect::<Vec<_>>(),
@@ -795,7 +951,7 @@ mod tests {
         }
         // Wine's folders, the prefix's own root names and Program Files'
         // folders stay where they are.
-        for kept in ["windows", "old", "vendor", ""] {
+        for kept in ["windows", "old", "vendor", PROGRAM_FILES_X86, ""] {
             assert_eq!(install.host(kept, "x"), None, "{kept}");
         }
         assert_eq!(
@@ -808,7 +964,7 @@ mod tests {
         );
         std::fs::create_dir_all(folder.join("Studio")).unwrap();
         // A later session names both folders as their setups did.
-        let later = Install::chosen(folder.clone(), &drive_c);
+        let later = Install::chosen(folder.clone(), &drive_c, false);
         assert_eq!(later.host("STUDIO", "b"), Some(folder.join("STUDIO/b")));
         assert_eq!(
             later.dos(&folder.join("Studio/a.txt")).as_deref(),
@@ -819,7 +975,62 @@ mod tests {
             Some(r"C:\Program Files\Vendor\game.exe")
         );
         assert_eq!(later.dos(&folder).as_deref(), Some(r"C:\Program Files"));
+
+        // 32-bit programs of a Win64 prefix keep apart from 64-bit ones.
+        std::fs::create_dir_all(drive_c.join(PROGRAM_FILES_X86)).unwrap();
+        let wide = Install::chosen(folder.clone(), &drive_c, true);
+        let narrow = folder.join(PROGRAM_FILES_X86);
+        let short = String::from_utf16_lossy(&path::short_name(
+            &PROGRAM_FILES_X86.encode_utf16().collect::<Vec<_>>(),
+        ));
+        for name in ["program files (X86)", short.as_str()] {
+            assert_eq!(wide.host(name, "Vendor"), Some(narrow.join("Vendor")));
+        }
+        assert!(narrow.is_dir());
+        assert_eq!(
+            wide.host("Program Files", "Vendor"),
+            Some(folder.join("Vendor"))
+        );
+        for (host, dos) in [
+            (narrow.clone(), r"C:\Program Files (x86)"),
+            (
+                narrow.join("Vendor/game.exe"),
+                r"C:\Program Files (x86)\Vendor\game.exe",
+            ),
+        ] {
+            assert_eq!(wide.dos(&host).as_deref(), Some(dos));
+        }
+        assert_eq!(
+            std::fs::read_to_string(folder.join(RECORD)).unwrap(),
+            "Studio\n"
+        );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // spec: WINE-SES-8
+    #[test]
+    fn host_fonts_keep_one_read_only_dos_path_across_processes() {
+        let root = std::env::temp_dir().join(format!("adv-font-path-{}", std::process::id()));
+        let devices = root.join("dosdevices");
+        std::fs::create_dir_all(&devices).unwrap();
+        let font = root.join("test.ttc");
+        std::fs::write(&font, []).unwrap();
+        let mounts = Mounts::default();
+        let dos = mounts.font_path(&devices, &font);
+        assert!(dos.starts_with(r"C:\windows\fonts\"));
+        let mut child = mounts.clone();
+        child.enable_wow64();
+        assert_eq!(child.font_path(&devices, &font), dos);
+        let nt = format!(r"\??\{dos}")
+            .to_uppercase()
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let Some(Ok(Lookup::Found(path))) = child.lookup(&devices, &nt) else {
+            panic!("font is not visible to the child");
+        };
+        assert_eq!(path, font.canonicalize().unwrap());
+        assert!(child.read_only(&path));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // spec: NT-FILE-5
@@ -986,4 +1197,31 @@ mod tests {
         drop(mounts);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+// spec: WINE-SES-1
+#[test]
+fn wow64_system_directory_exclusions_match_whole_components() {
+    for path in [
+        r"\drivers\etc",
+        r"\DRIVERS\Etc\hosts",
+        r"\spool",
+        r"\catroot\file",
+        r"\catroot2",
+        r"\LogFiles\log",
+    ] {
+        assert_eq!(redirected_system("System32", path), None);
+    }
+    for path in [
+        r"\drivers\etcetera",
+        r"\spooler",
+        r"\catroot21",
+        r"\ntdll.dll",
+    ] {
+        assert_eq!(redirected_system("system32", path), Some("syswow64"));
+    }
+    assert_eq!(
+        redirected_system("SysNative", r"\ntdll.dll"),
+        Some("system32")
+    );
 }

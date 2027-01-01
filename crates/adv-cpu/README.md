@@ -1,6 +1,6 @@
-# adv-cpu: the x86-32 execution base
+# adv-cpu: guest execution
 
-The runtime executes guest code on AArch64 hosts with the Tier 0 predecoding interpreter and the a64 translator. They share `CpuState` and guest memory. Decoding uses iced-x86, and floating point uses Berkeley SoftFloat 3e (BSD-3-Clause). Unicorn is a dev-dependency used only as a differential reference; production `adv-run` never links it.
+The runtime executes x86-32 guest code on AArch64 hosts with the Tier 0 predecoding interpreter and the a64 translator. They share `CpuState` and guest memory. Decoding uses iced-x86, and floating point uses Berkeley SoftFloat 3e (BSD-3-Clause). Unicorn is a dev-dependency used only as a differential reference; production `adv-run` never links it.
 
 The rules are in [execution.md](../../docs/spec/execution.md) and [a64.md](../../docs/spec/a64.md). This page describes the design behind them.
 
@@ -10,7 +10,11 @@ The rules are in [execution.md](../../docs/spec/execution.md) and [a64.md](../..
 - `adv-cpu-a64` holds the AArch64 translator.
 - `adv-cpu` re-exports the AArch64 engine and holds the integration tests and examples.
 
-## State and execution
+## AMD64
+
+[`amd64::Amd64Cpu`](../adv-cpu-a64/src/cpu/amd64.rs) implements the separate [`Guest64` and `Backend64` interfaces](../adv-cpu-core/src/architecture/amd64/backend.rs). Its Tier 0 executor caches decoded instructions by RIP and watches both pages of a split instruction. Sparse memory checks guest permissions inside and outside the guarded native aperture. Snapshots include the ABI and segment bases. On AArch64, eligible entries translate on first use into linked superblocks with resident integer and SIMD registers. Background workers compile hot loops with balanced stack offsets into Tier-2 regions. Proved independent iterations can run on persistent helpers alongside the owner. Time and interrupt checks run between ordinary native slices of up to 65,536 instructions or REP elements, split rounds of up to 512,000 instructions, and interpreter steps, including after trap handlers return. Single steps retain one-instruction precision. `observed_entries` reports current entry hits across the three tiers. `warm_entries` validates executable bytes and predecodes them without running guest code. `prepare_entries` translates entries of an earlier run on a worker between slices. See [AMD64 execution](../../docs/spec/a64.md#amd64-execution).
+
+## x86-32 state and execution
 
 - `CpuState` holds the GPRs, EFLAGS, EIP, FS base, segment selectors and GDTR, the raw 80-bit x87 registers with tag, TOP, control and status, MXCSR, XMM and the deferred MMX alias writes. `ExecutionContext` copies this state plus restartable executor progress. It holds no memory, devices or host continuations.
 - AArch64 fuel counts guest instructions and completed REP elements. It bounds execution work; the machine owns wall-clock deadlines and guest time.

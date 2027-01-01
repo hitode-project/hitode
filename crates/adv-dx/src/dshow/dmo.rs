@@ -1661,7 +1661,7 @@ pub(super) fn release_method(env: &mut Env<'_>, this: u32) -> Option<Outcome> {
     let mut calls = VecDeque::new();
     if let Obj::DmoBuffer { sample, .. } = payload(env, this)? {
         let com = env.ext.get::<State>().com;
-        let id = com.identity::<Obj>(&env.sys.objects, this)?;
+        let id = com.identity::<Obj>(&env.sys.objects, this.into())?;
         if com.references(&env.sys.objects, id) != Some(1) {
             return None;
         }

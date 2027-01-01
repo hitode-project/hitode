@@ -7,7 +7,9 @@
 //! `LdrInitializeThunk` with the CONTEXT that `NtContinue` later resumes at
 //! `RtlUserThreadStart`, as in Wine.
 
-mod creation;
+#[path = "arch/amd64/process.rs"]
+pub mod amd64;
+pub(crate) mod creation;
 mod desktop_tls;
 pub use desktop_tls::init_desktop_tls;
 pub mod signals;
@@ -18,7 +20,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use adv_cpu::backend::{ArchitecturalState, Backend, Guest, GuestExt, MemFault};
-use adv_cpu::{PROCESSOR_MASK, PROCESSORS};
+use adv_cpu::{GuestMem, GuestMemExt, PROCESSOR_MASK, PROCESSORS};
 use adv_machine::layout::{DEFAULT_STACK, PAGE, teb};
 use adv_machine::{CtxId, Env, Machine, Sys};
 use adv_pe::{ExportTarget, Pe, PeError};
@@ -33,6 +35,9 @@ use crate::server::{self, Connection, FirstThread, Link, Progress};
 use crate::{
     context, debug, dispatch, exception, image, kuser, nls, registry, status, system, win32k,
 };
+
+/// An i386 process with a paired native PEB on a Win64 server.
+pub(crate) struct Wow64;
 
 /// TEB.WOW32Reserved: stubs that cannot reach the dispatcher pointer call
 /// through this field.
@@ -129,6 +134,87 @@ pub fn module_base(cpu: &dyn Guest, peb: u32, name: &str) -> Option<u32> {
         entry = cpu.read_u32(entry).ok()?;
     }
     fallback
+}
+
+/// Architecture-neutral 32-bit [`module_base`] over [`GuestMem`].
+pub fn module_base_mem(mem: &dyn GuestMem, peb: u32, name: &str) -> Option<u32> {
+    let head = mem
+        .read_u32(u64::from(peb) + u64::from(peb::LDR))
+        .ok()?
+        .checked_add(ldr::IN_LOAD_ORDER)?;
+    let mut entry = mem.read_u32(u64::from(head)).ok()?;
+    let mut fallback = None;
+    for _ in 0..65536 {
+        if entry == head {
+            break;
+        }
+        if read_unicode_string_mem(mem, entry.checked_add(ldr::BASE_DLL_NAME)?)?
+            .eq_ignore_ascii_case(name)
+        {
+            let base = mem
+                .read_u32(u64::from(entry.checked_add(ldr::DLL_BASE)?))
+                .ok()?;
+            if read_unicode_string_mem(mem, entry.checked_add(ldr::FULL_DLL_NAME)?)
+                .is_some_and(|full| is_system_module_path(&full, name))
+            {
+                return Some(base);
+            }
+            fallback.get_or_insert(base);
+        }
+        entry = mem.read_u32(u64::from(entry)).ok()?;
+    }
+    fallback
+}
+
+/// Architecture-neutral 32-bit [`module_export`] over [`GuestMem`].
+pub fn module_export_mem(mem: &dyn GuestMem, base: u32, name: &str) -> Option<u32> {
+    let nt = base.checked_add(mem.read_u32(u64::from(base) + 0x3c).ok()?)?;
+    let (rva, size) = (
+        mem.read_u32(u64::from(nt) + 0x78).ok()?,
+        mem.read_u32(u64::from(nt) + 0x7c).ok()?,
+    );
+    let directory = base.checked_add(rva)?;
+    let count = mem.read_u32(u64::from(directory) + 0x18).ok()?;
+    let [functions, names, ordinals] = [0x1c, 0x20, 0x24].map(|at| {
+        mem.read_u32(u64::from(directory) + at)
+            .map_or(0, |rva| base.wrapping_add(rva))
+    });
+    let mut wanted = name.as_bytes().to_vec();
+    wanted.push(0);
+    let mut text = vec![0; wanted.len()];
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let index = low + (high - low) / 2;
+        let name_rva = mem.read_u32(u64::from(names) + 4 * u64::from(index)).ok()?;
+        mem.read(u64::from(base) + u64::from(name_rva), &mut text)
+            .ok()?;
+        match text.as_slice().cmp(&wanted) {
+            std::cmp::Ordering::Less => low = index + 1,
+            std::cmp::Ordering::Greater => high = index,
+            std::cmp::Ordering::Equal => {
+                let ordinal = u32::from(
+                    mem.read_u16(u64::from(ordinals) + 2 * u64::from(index))
+                        .ok()?,
+                );
+                let target = mem
+                    .read_u32(u64::from(functions) + 4 * u64::from(ordinal))
+                    .ok()?;
+                return (!(rva..rva.checked_add(size)?).contains(&target))
+                    .then_some(base.wrapping_add(target));
+            }
+        }
+    }
+    None
+}
+
+fn read_unicode_string_mem(mem: &dyn GuestMem, at: u32) -> Option<String> {
+    let length = usize::from(mem.read_u16(u64::from(at)).ok()?);
+    let buffer = mem.read_u32(u64::from(at) + 4).ok()?;
+    let mut bytes = vec![0; length];
+    mem.read(u64::from(buffer), &mut bytes).ok()?;
+    let (units, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// A PE image in Wine's loader-owned load-order list.
@@ -338,11 +424,14 @@ impl ApiSetHost {
 /// it.
 /// apisetschema.dll's `.apiset` section, when it holds a version 6 map.
 fn api_set_map(dll: &[u8]) -> Result<&[u8], Error> {
-    let invalid = || Error::Context("apisetschema.dll holds no API set map".into());
     let pe =
         Pe::parse(dll).map_err(|error| Error::Context(format!("apisetschema.dll: {error}")))?;
-    let section = pe
-        .sections
+    api_set_section(dll, &pe.sections)
+}
+
+fn api_set_section<'a>(dll: &'a [u8], sections: &[adv_pe::Section]) -> Result<&'a [u8], Error> {
+    let invalid = || Error::Context("apisetschema.dll holds no API set map".into());
+    let section = sections
         .iter()
         .find(|section| section.name == ".apiset")
         .ok_or_else(invalid)?;
@@ -357,24 +446,15 @@ fn api_set_map(dll: &[u8]) -> Result<&[u8], Error> {
     Ok(map)
 }
 
-/// Maps the main image as Wine's `load_main_exe` does: through a section of
-/// the file, so the server knows the process's image. `hold` is the image's
-/// preferred range, held until the view is placed so that nothing opening
-/// the file allocates there first.
-fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<View, Error> {
+fn main_section(env: &mut impl crate::host::Caller, image: &str) -> Result<u32, status::Error> {
     let name: Vec<u16> = format!(r"\??\{image}").encode_utf16().collect();
-    let failed = |what: &str, error: status::Error| match error {
-        status::Error::Status(code) => Error::Status("main image", code),
-        status::Error::Unsupported(reason) => Error::Context(format!("{what}: {reason}")),
-    };
     let file = file::open_path(
         env,
         name,
         GENERIC_READ | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-    )
-    .map_err(|error| failed("main image", error))?;
+    )?;
     let mapping = section::create_mapping(
         env,
         SECTION_ACCESS,
@@ -384,12 +464,27 @@ fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<
         SEC_IMAGE,
         file,
     );
-    server::close(env, file).map_err(|error| failed("main image", error))?;
-    let (mapping, _) = mapping.map_err(|error| failed("main image section", error))?;
+    server::close(env, file)?;
+    Ok(mapping?.0)
+}
+
+/// Maps the main image as Wine's `load_main_exe` does: through a section of
+/// the file, so the server knows the process's image. `hold` is the image's
+/// preferred range, held until the view is placed so that nothing opening
+/// the file allocates there first.
+fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<View, Error> {
+    let failed = |what: &str, error: status::Error| match error {
+        status::Error::Status(code) => Error::Status("main image", code),
+        status::Error::Unsupported(reason) => Error::Context(format!("{what}: {reason}")),
+    };
+    let mapping = main_section(env, image).map_err(|error| failed("main image section", error))?;
     if let Some(base) = hold {
         env.sys.vm.release_reservation(base);
     }
-    let view = section::map_image(env, mapping);
+    let view = match section::image_machine(env, mapping) {
+        Ok(section::MACHINE_AMD64) => Err(status::INVALID_IMAGE_WIN_64.into()),
+        _ => section::map_image(env, mapping),
+    };
     server::close(env, mapping).map_err(|error| failed("main image", error))?;
     let view = view.map_err(|error| failed("main image view", error))?;
     if view.info.image_charact & IMAGE_FILE_DLL != 0 {
@@ -426,7 +521,7 @@ fn main_image_layout(
     (range, stack)
 }
 
-const DISPLAY_DEVICE: &str = r"\Registry\Machine\System\CurrentControlSet\Control\Video\{00000000-0000-0000-0000-000000000000}\0000";
+pub(crate) const DISPLAY_DEVICE: &str = r"\Registry\Machine\System\CurrentControlSet\Control\Video\{00000000-0000-0000-0000-000000000000}\0000";
 
 pub fn start<B: Backend>(
     machine: &mut Machine<B>,
@@ -462,6 +557,14 @@ pub fn start_connected<B: Backend>(
 ) -> Result<Process, Error> {
     let time = server::Time::now(&mut machine.sys.clock);
     machine.sys.pid = registered.pid;
+    let wow64 = registered.machines.first() == Some(&section::MACHINE_AMD64);
+    if wow64 {
+        machine.ext.insert(Wow64);
+        machine
+            .ext
+            .get_or_default::<file::volume::Mounts>()
+            .enable_wow64();
+    }
     let pe = Pe::parse(ntdll)?;
     let base = pe.image_base;
     let mut memory = Memory::default();
@@ -508,19 +611,21 @@ pub fn start_connected<B: Backend>(
     let image_hold = image_range
         .filter(|&(base, size)| machine.sys.vm.reserve_at(base, size))
         .map(|(base, _)| base);
+    // The server addresses the native PEB and derives PEB32 one page later.
+    let native_page = if wow64 { PAGE } else { 0 };
     let block = memory::allocate_committed(
         &mut machine.cpu,
         &mut machine.sys.vm,
         &mut memory,
-        BLOCK_SIZE,
+        BLOCK_SIZE + native_page,
     )
     .ok_or(Error::AddressSpace)?;
     // Zeroed, the debug channel table is empty and every channel is off.
-    let peb = block;
+    let peb = block + native_page;
     machine.sys.peb = peb;
     let app_name = startup.image.rsplit(['\\', '/']).next().unwrap_or_default();
     machine.cpu.write(
-        block + PAGE,
+        peb + PAGE,
         &debug::table(startup.debug, app_name, PAGE as usize),
     )?;
     let (major, minor, build) = startup.profile.windows.version();
@@ -747,16 +852,26 @@ pub fn start_connected<B: Backend>(
     )?;
     machine.ext.insert(start);
 
+    if wow64 {
+        // Wine's server addresses PEB64 even when i386 initialized the image.
+        for (native, guest) in amd64::PEB_FIELDS {
+            let value = machine.cpu.read_u32(peb + guest)?;
+            machine.cpu.write_u32(block + native, value)?;
+        }
+    }
+
     let mut done = InitProcessDoneRequest {
         teb: u64::from(teb),
-        peb: u64::from(peb),
+        peb: u64::from(block),
         ..Default::default()
     };
-    let (reply, _) =
-        machine
-            .ext
-            .get_mut::<Link>()
-            .call(main, &mut machine.cpu, &mut done, &[], &mut [])?;
+    let (reply, _) = machine.ext.get_mut::<Link>().call(
+        main,
+        Some(&mut machine.cpu),
+        &mut done,
+        &[],
+        &mut [],
+    )?;
     if reply.header.error != 0 {
         return Err(Error::Status("init_process_done", reply.header.error));
     }
@@ -966,8 +1081,8 @@ pub struct Desktop(pub fn(&mut Env<'_>, Started) -> adv_machine::Outcome);
 const PARAMS_IMAGE: u32 = 0x38;
 const PARAMS_COMMAND_LINE: u32 = 0x40;
 
-/// NtCreateUserProcess(*process, *thread, ..., params, ...): a machine runs
-/// one process, so creating another fails as on a system that refuses it.
+/// NtCreateUserProcess starts a child on the session's server. The runtime
+/// creates a separate machine for the child between execution slices.
 /// When win32u starts explorer for its desktop, [`Desktop`] first makes the
 /// desktop here, which win32u's next request then finds.
 pub fn create_user_process(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
@@ -983,18 +1098,21 @@ pub fn create_user_process(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outc
     }
     // Decline Wine's automatic postmortem debugger. Its filter then exits
     // with the original exception status, including the WINE-SRC-6 retry path.
-    if text(PARAMS_IMAGE)
-        .to_ascii_lowercase()
-        .ends_with("\\winedbg.exe")
-        && let Some((_, args)) = text(PARAMS_COMMAND_LINE).rsplit_once(" --auto ")
-        && let [pid, event] = args.split_ascii_whitespace().collect::<Vec<_>>().as_slice()
-        && pid.parse::<u32>() == Ok(env.sys.pid)
-        && event.parse::<i32>().is_ok()
-    {
+    if auto_debugger(&text(PARAMS_IMAGE), &text(PARAMS_COMMAND_LINE), env.sys.pid) {
         crate::exception::postmortem(env);
         return refuse(env);
     }
     creation::create(env, args)
+}
+
+pub(crate) fn auto_debugger(image: &str, command: &str, current: u32) -> bool {
+    image.to_ascii_lowercase().ends_with("\\winedbg.exe")
+        && command.rsplit_once(" --auto ").is_some_and(|(_, args)| {
+            let mut fields = args.split_ascii_whitespace();
+            fields.next().and_then(|s| s.parse::<u32>().ok()) == Some(current)
+                && fields.next().is_some_and(|s| s.parse::<i32>().is_ok())
+                && fields.next().is_none()
+        })
 }
 
 fn read_unicode_string(cpu: &dyn Guest, at: u32) -> Option<String> {

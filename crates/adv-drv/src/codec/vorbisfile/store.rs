@@ -19,11 +19,11 @@ impl Provider {
         self.namespace.map_or(0, |ns| objects.alias_count(ns))
     }
 
-    pub fn identity(&self, objects: &Objects, vf: u32) -> Option<Identity<StreamSlot>> {
+    pub fn identity(&self, objects: &Objects, vf: u64) -> Option<Identity<StreamSlot>> {
         objects.lookup_alias(self.namespace?, vf)
     }
 
-    pub fn insert(&mut self, objects: &mut Objects, vf: u32, stream: Stream) -> bool {
+    pub fn insert(&mut self, objects: &mut Objects, vf: u64, stream: Stream) -> bool {
         if self.namespace.is_none() {
             self.namespace = objects.new_namespace();
         }
@@ -38,11 +38,11 @@ impl Provider {
         })
     }
 
-    pub fn get<'a>(&self, objects: &'a Objects, vf: u32) -> Option<&'a Stream> {
+    pub fn get<'a>(&self, objects: &'a Objects, vf: u64) -> Option<&'a Stream> {
         Self::at(objects, self.identity(objects, vf)?)
     }
 
-    pub fn get_mut<'a>(&self, objects: &'a mut Objects, vf: u32) -> Option<&'a mut Stream> {
+    pub fn get_mut<'a>(&self, objects: &'a mut Objects, vf: u64) -> Option<&'a mut Stream> {
         let identity = self.identity(objects, vf)?;
         Self::at_mut(objects, identity)
     }
@@ -55,7 +55,7 @@ impl Provider {
         objects.owned_mut(identity)?.stream.as_mut()
     }
 
-    pub fn take(&self, objects: &mut Objects, vf: u32) -> Option<(Identity<StreamSlot>, Stream)> {
+    pub fn take(&self, objects: &mut Objects, vf: u64) -> Option<(Identity<StreamSlot>, Stream)> {
         let identity = self.identity(objects, vf)?;
         Some((identity, objects.owned_mut(identity)?.stream.take()?))
     }
@@ -68,7 +68,7 @@ impl Provider {
         slot.stream = Some(stream);
     }
 
-    pub fn remove(&self, objects: &mut Objects, vf: u32) -> Option<Stream> {
+    pub fn remove(&self, objects: &mut Objects, vf: u64) -> Option<Stream> {
         // An empty slot is exclusively borrowed by synchronous host work. It
         // must not be removed, nor have its resource budget lent to another open.
         self.get(objects, vf)?;
@@ -137,15 +137,15 @@ mod tests {
             manual_reset: false,
             signaled: false,
         });
-        assert!(provider.insert(&mut objects, kernel, fixture_stream()));
-        let old = provider.identity(&objects, kernel).unwrap();
+        assert!(provider.insert(&mut objects, kernel.into(), fixture_stream()));
+        let old = provider.identity(&objects, kernel.into()).unwrap();
         assert!(objects.host::<StreamSlot>(kernel).is_none());
         // A numerically equal kernel handle closes only the event namespace.
         assert!(objects.close(kernel).is_some());
         assert!(Provider::at(&objects, old).is_some());
-        provider.remove(&mut objects, kernel).unwrap();
-        assert!(provider.insert(&mut objects, kernel, fixture_stream()));
-        let new = provider.identity(&objects, kernel).unwrap();
+        provider.remove(&mut objects, kernel.into()).unwrap();
+        assert!(provider.insert(&mut objects, kernel.into(), fixture_stream()));
+        let new = provider.identity(&objects, kernel.into()).unwrap();
         assert_ne!(old, new);
         assert!(Provider::at(&objects, old).is_none());
         assert!(Provider::at_mut(&mut objects, old).is_none());

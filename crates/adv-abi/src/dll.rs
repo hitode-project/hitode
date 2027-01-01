@@ -279,7 +279,18 @@ impl Import {
         module: &str,
         name: &str,
     ) -> Option<Self> {
-        let imports = env.ext.try_get::<Entries>()?.images.get(image)?;
+        Self::bind_in_ext(env.ext, image, base, module, name)
+    }
+
+    /// Bind in the built image `image` using only [`adv_machine::Ext`].
+    pub fn bind_in_ext(
+        ext: &adv_machine::Ext,
+        image: &str,
+        base: u32,
+        module: &str,
+        name: &str,
+    ) -> Option<Self> {
+        let imports = ext.try_get::<Entries>()?.images.get(image)?;
         Self::find(imports, base, module, name)
     }
 
@@ -309,6 +320,26 @@ impl Import {
         match env.cpu.read_u32(self.slot) {
             Ok(target) => Outcome::call(target, args, then),
             Err(error) => Outcome::Fail(format!("DLL import: {error}")),
+        }
+    }
+
+    /// Architecture-neutral version of [`Self::call`] over [`adv_machine::ServiceEnv`].
+    pub fn call_service(
+        self,
+        env: &mut adv_machine::ServiceEnv<'_>,
+        args: impl Into<Vec<u64>>,
+        then: impl FnOnce(&mut adv_machine::ServiceEnv<'_>, Resume) -> adv_machine::ServiceOutcome
+        + 'static,
+    ) -> adv_machine::ServiceOutcome {
+        let mut raw = [0u8; 4];
+        match env.vm.mem().read(u64::from(self.slot), &mut raw) {
+            Ok(()) => adv_machine::ServiceOutcome::call(
+                u64::from(u32::from_le_bytes(raw)),
+                adv_machine::CallAbi::Windows,
+                args,
+                then,
+            ),
+            Err(error) => adv_machine::ServiceOutcome::Fail(format!("DLL import: {error:?}")),
         }
     }
 }

@@ -102,22 +102,7 @@ pub(super) fn analyze(
         if inst.effects.writes != crate::translate::front::flags::FlagSet::NONE {
             m.flags = None;
         }
-        m.step(unit, &uses[i], &offsets[i], i)?;
-        if matches!(inst.op, decode::Op::Call(_)) {
-            m.write(
-                Part::Mem(Mem {
-                    base: Some(ESP),
-                    index: None,
-                    scale: 1,
-                    address_bits: 32,
-                    disp: (-4i32) as u32,
-                    fs: false,
-                }),
-                4,
-                Some(inst.next_pc),
-                &offsets[i],
-            );
-        }
+        m.run(unit, &uses[i], &offsets[i], i)?;
         if write_through {
             m.dirty = Default::default();
         }
@@ -218,7 +203,79 @@ fn merge_c1(a: C1, b: C1) -> C1 {
     }
 }
 
+impl Analysis {
+    /// Adds the frame bytes that wait for an exit to what `analyze` found
+    /// with every write through. Nothing else in the models depends on them.
+    pub fn find_dirty(
+        &mut self,
+        unit: &Unit,
+        uses: &[Option<Vec<Use>>],
+        offsets: &[[Option<i32>; 8]],
+        kept: &[Option<BTreeSet<i32>>],
+    ) -> Result<(), Reject> {
+        let mut seen = vec![false; self.models.len()];
+        seen[0] = true;
+        let mut work = vec![0];
+        while let Some(i) = work.pop() {
+            let mut m = self.models[i].clone();
+            m.run(unit, &uses[i], &offsets[i], i)?;
+            let inst = &unit.trace.insts[i];
+            let fall = match inst.next {
+                Next::Fall => Some(Edge::Internal(i + 1)),
+                Next::Edge(e) => Some(e),
+                Next::Dynamic => None,
+            };
+            for (edge, taken) in [(fall, false), (inst.taken, true)] {
+                let Some(Edge::Internal(to)) = edge else {
+                    continue;
+                };
+                if self.branch[i].is_some_and(|b| b != taken) {
+                    continue;
+                }
+                let mut dirty = m.dirty.clone();
+                if let Some(Some(kept)) = kept.get(to) {
+                    retain(&mut dirty, |b| kept.contains(b));
+                }
+                let old = &mut self.models[to].dirty;
+                let before = old.len();
+                extend(old, &dirty);
+                if old.len() != before || !std::mem::replace(&mut seen[to], true) {
+                    work.push(to);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Model {
+    /// The state after instruction `i`, with the return address of a call.
+    fn run(
+        &mut self,
+        unit: &Unit,
+        uses: &Option<Vec<Use>>,
+        offsets: &[Option<i32>; 8],
+        i: usize,
+    ) -> Result<(), Reject> {
+        self.step(unit, uses, offsets, i)?;
+        let inst = &unit.trace.insts[i];
+        if matches!(inst.op, decode::Op::Call(_)) {
+            self.write(
+                Part::Mem(Mem {
+                    base: Some(ESP),
+                    index: None,
+                    scale: 1,
+                    address_bits: 32,
+                    disp: (-4i32) as u32,
+                    fs: false,
+                }),
+                4,
+                Some(inst.next_pc),
+                offsets,
+            );
+        }
+        Ok(())
+    }
     /// Whether an inlined `ret` is known to go where its call came from.
     pub(super) fn returns(&self, mode: Mode, offsets: &[Option<i32>; 8]) -> bool {
         let Mode::Inline(expected) = mode else {

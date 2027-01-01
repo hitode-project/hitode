@@ -519,16 +519,28 @@ struct LiveRegistryIo<'a> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+struct LiveRegistryHold {
+    _components: std::sync::RwLockReadGuard<'static, ()>,
+    _env: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 impl<'a> LiveRegistryIo<'a> {
-    fn options(&self) -> Result<adv_shell::Options, String> {
+    /// What the session needs, and the hold on its installation and prefix
+    /// until it ends.
+    fn options(&self) -> Result<(adv_shell::Options, LiveRegistryHold), String> {
+        let hold = LiveRegistryHold {
+            _components: crate::redist::components::hold(),
+            _env: crate::drive::hold_wine_env(),
+        };
         let exe = self.game.folder.join(&self.game.exe);
         let mut options = adv_shell::Options::new(exe, self.game_data_dir.clone());
         options.codepage = Some(self.game.codepage);
         options.install_dir = self.game.program_files.clone();
         crate::drive::apply(self.app, &mut options)?;
         let app_data = self.app.path().app_data_dir().map_err(|e| e.to_string())?;
-        crate::distribution::prepare_in(&app_data)?;
-        Ok(options)
+        crate::drive::prepare_wine(&app_data, None, None)?;
+        Ok((options, hold))
     }
 }
 
@@ -541,7 +553,7 @@ impl RegistryIo for LiveRegistryIo<'_> {
         if logical_keys.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let options = self.options()?;
+        let (options, _hold) = self.options()?;
         let exported = self
             .app
             .state::<adv_shell::Execution>()
@@ -572,7 +584,7 @@ impl RegistryIo for LiveRegistryIo<'_> {
         if managed_roots.is_empty() && trees.is_empty() {
             return Ok(0);
         }
-        let options = self.options()?;
+        let (options, _hold) = self.options()?;
         let mut native_trees: BTreeMap<String, adv_shell::RegistryTree> = BTreeMap::new();
         for (root, tree) in trees {
             let mut sub_map = BTreeMap::new();
@@ -595,7 +607,7 @@ impl RegistryIo for LiveRegistryIo<'_> {
     }
 
     fn import_reg_file(&self, reg_path: &Path) -> Result<usize, String> {
-        let options = self.options()?;
+        let (options, _hold) = self.options()?;
         let report = self
             .app
             .state::<adv_shell::Execution>()

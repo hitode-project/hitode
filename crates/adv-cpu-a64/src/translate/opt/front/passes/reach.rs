@@ -9,8 +9,8 @@ use std::collections::BinaryHeap;
 use std::collections::btree_map::{BTreeMap, Entry};
 
 use super::super::super::ir::{
-    Block, DomainGuardKind, Func, Head, Held, IntOp, MAX_DOMAIN_GUARDS, Op, SliceCheck, Source,
-    Type, Value,
+    Block, DomainGuardKind, Func, Head, Held, IntOp, MAX_DOMAIN_GUARDS, Op, RecordId, SliceCheck,
+    Source, Type, Value,
 };
 use super::{ESP, definitions, entry_register};
 use crate::policy::worker::COMPUTATION_SLICE;
@@ -109,6 +109,11 @@ struct Reaches<'a> {
 
 impl<'a> Reaches<'a> {
     fn new(func: &'a Func) -> Self {
+        Self::over(func, 1 + i64::from(nested(func)))
+    }
+
+    /// As `new`, for arrivals at the entry at most `slices` slices apart.
+    fn over(func: &'a Func, slices: i64) -> Self {
         let mut params = BTreeMap::new();
         for (b, block) in func.blocks.iter().enumerate().skip(1) {
             for &p in &block.params {
@@ -131,8 +136,7 @@ impl<'a> Reaches<'a> {
             params,
             known: BTreeMap::new(),
             // A slice ends at the first charged edge past it.
-            retired: (i64::from(COMPUTATION_SLICE) + instructions as i64)
-                * (1 + i64::from(nested(func))),
+            retired: (i64::from(COMPUTATION_SLICE) + instructions as i64) * slices,
         }
     }
 
@@ -210,7 +214,9 @@ impl<'a> Reaches<'a> {
                     hi: 0,
                 }
             } else {
-                return None;
+                let last = super::byte_offset(&self.defs, v, times)?;
+                sum.hi = sum.hi.saturating_add(i64::from(last));
+                continue;
             };
             sum.add(&term, times);
         }
@@ -435,9 +441,37 @@ pub(super) fn number_last(func: &mut Func, ids: &[u32]) {
     }
 }
 
+/// The frame, from `lo` to `hi` past `esp`.
+fn frame_span(esp: Value, (lo, hi): (i32, i32)) -> Span {
+    Span {
+        terms: Terms::from([(esp, 1)]),
+        lo: lo.into(),
+        hi: hi.into(),
+    }
+}
+
+/// Whether `keep_off_frame` could succeed if slices ended at the form's own
+/// head alone, without the stores `own`, which write the frame through. A
+/// longer slice or a span of several accesses only covers more bytes.
+pub(super) fn may_keep_off_frame(func: &Func, frame: Option<(i32, i32)>, own: &[RecordId]) -> bool {
+    let Some((esp, frame)) = entry_register(func, ESP).zip(frame) else {
+        return false;
+    };
+    let frame = frame_span(esp, frame);
+    let mut reaches = Reaches::over(func, 1);
+    let mut insts = func.blocks[1..].iter().flat_map(|b| &b.insts);
+    insts.all(|&(_, op)| match op {
+        Op::Store { after, .. } if own.binary_search(&after).is_ok() => true,
+        Op::Load { addr, width, .. } | Op::Store { addr, width, .. } => reaches
+            .bytes(addr, width)
+            .is_some_and(|bytes| checks(&frame, &[bytes]).is_some()),
+        _ => true,
+    })
+}
+
 /// Guards the entry so that no access of the form can touch the frame, from
 /// `lo` to `hi` past `esp`. Fails if an access may move too far to tell.
-pub(super) fn keep_off_frame(func: &mut Func, esp: Value, (lo, hi): (i32, i32), id: u32) -> bool {
+pub(super) fn keep_off_frame(func: &mut Func, esp: Value, frame: (i32, i32), id: u32) -> bool {
     let mut spans = Vec::new();
     let mut reaches = Reaches::new(func);
     for block in &func.blocks[1..] {
@@ -450,12 +484,7 @@ pub(super) fn keep_off_frame(func: &mut Func, esp: Value, (lo, hi): (i32, i32), 
             }
         }
     }
-    let frame = Span {
-        terms: Terms::from([(esp, 1)]),
-        lo: lo.into(),
-        hi: hi.into(),
-    };
-    match checks(&frame, &spans) {
+    match checks(&frame_span(esp, frame), &spans) {
         Some(checks) if checks.len() <= MAX_DOMAIN_GUARDS => {
             guard(func, checks, id);
             true
@@ -479,15 +508,18 @@ struct Object {
     stores: Vec<Span>,
 }
 
-/// Guards the entry so that no store of the form can write what the loads it
-/// returns read.
-pub(super) fn keep_off_reads(
-    func: &mut Func,
-    repeated: &[Repeated],
-    id: u32,
-) -> std::collections::BTreeSet<Value> {
+/// Whether `keep_off_reads` would return any load.
+pub(super) fn keeps_off_reads(func: &Func, repeated: &[Repeated]) -> bool {
+    !objects(func, repeated).0.is_empty()
+}
+
+/// The loads a guard can keep all stores of the form off, and what they read.
+fn objects(func: &Func, repeated: &[Repeated]) -> (std::collections::BTreeSet<Value>, Vec<Object>) {
     let mut kept = std::collections::BTreeSet::new();
     let mut objects = Vec::<Object>::new();
+    if repeated.is_empty() {
+        return (kept, objects);
+    }
     let mut reaches = Reaches::new(func);
     for read in repeated {
         let Some(bytes) = reaches.bytes(read.addr, read.width) else {
@@ -533,6 +565,17 @@ pub(super) fn keep_off_reads(
             }
         }
     }
+    (kept, objects)
+}
+
+/// Guards the entry so that no store of the form can write what the loads it
+/// returns read.
+pub(super) fn keep_off_reads(
+    func: &mut Func,
+    repeated: &[Repeated],
+    id: u32,
+) -> std::collections::BTreeSet<Value> {
+    let (kept, objects) = objects(func, repeated);
     if !kept.is_empty() {
         let checks = objects
             .iter()

@@ -9,7 +9,7 @@ const FIXED_HALF: f64 = 1.0 / 32.0;
 
 pub(super) fn register(_registry: &mut Registry) {}
 #[derive(Clone, Copy)]
-struct Matrix([f64; 6]);
+pub(super) struct Matrix(pub(super) [f64; 6]);
 impl Matrix {
     fn point(self, x: f64, y: f64) -> [i32; 2] {
         self.rounded_point(x, y, 0.5)
@@ -96,50 +96,7 @@ pub(super) fn render(
     let mut request = font_request_for_dc(env, dc);
     let align = u32::from(env.cpu.read_u16(attr + layout::attr::text_align).unwrap());
     let matrix = matrix(env, dc);
-    let text = &mut env.ext.get_mut::<Fonts>().text;
-    let Ok(metrics) = text.metrics(&request) else {
-        return Outcome::Return(0);
-    };
-    let indices = flags & 0x10 != 0;
-    let codes = codes(units, indices);
-    let escapement = request.baseline_angle.rem_euclid(3600);
-    let angle = f64::from(escapement) / 1800.0 * std::f64::consts::PI;
-    let (sin, cos) = angle.sin_cos();
-    let mut advance = Vec::with_capacity(units.len() + 1);
-    advance.push([0.0, 0.0]);
-    if let Some(dx) = dx {
-        let pdy = flags & 0x2000 != 0;
-        for i in 0..units.len() {
-            let (x, y) = if pdy {
-                (dx[i * 2], dx[i * 2 + 1])
-            } else {
-                (dx[i], 0)
-            };
-            let p = advance[i];
-            advance.push([
-                p[0] + f64::from(x) * cos - f64::from(y) * sin,
-                p[1] - f64::from(x) * sin - f64::from(y) * cos,
-            ]);
-        }
-    } else {
-        let extra = env.cpu.read_u32(attr + layout::attr::char_extra).unwrap() as i32;
-        let justify = env.cpu.read_u32(dc + layout::dc::breakExtra).unwrap() as i32;
-        let rem = env.cpu.read_u32(dc + layout::dc::breakRem).unwrap() as i32;
-        let positions = match driver::positions(env, &request, units, indices, extra, justify, rem)
-        {
-            Ok((p, _)) => p,
-            Err(_) => return Outcome::Return(0),
-        };
-        let mut previous = 0;
-        for (i, &pos) in positions.iter().enumerate() {
-            let x = pos - previous;
-            previous = pos;
-            let p = advance[i];
-            advance.push([p[0] + f64::from(x) * cos, p[1] - f64::from(x) * sin]);
-        }
-    }
-    let total = *advance.last().unwrap();
-    let mut origin = if align & 1 != 0 {
+    let origin = if align & 1 != 0 {
         [
             env.cpu.read_u32(attr + layout::attr::cur_pos).unwrap() as i32,
             env.cpu.read_u32(attr + layout::attr::cur_pos + 4).unwrap() as i32,
@@ -147,46 +104,6 @@ pub(super) fn render(
     } else {
         [x, y]
     };
-    if align & 1 != 0 && align & 6 != 6 {
-        let p = if align & 6 == 2 {
-            [-total[0], -total[1]]
-        } else {
-            total
-        };
-        env.cpu
-            .write_u32(
-                attr + layout::attr::cur_pos,
-                (f64::from(origin[0]) + p[0] + FIXED_HALF).floor() as i32 as u32,
-            )
-            .unwrap();
-        env.cpu
-            .write_u32(
-                attr + layout::attr::cur_pos + 4,
-                (f64::from(origin[1]) + p[1] + FIXED_HALF).floor() as i32 as u32,
-            )
-            .unwrap();
-    }
-    let h = match align & 6 {
-        2 => 1.0,
-        6 => 0.5,
-        _ => 0.0,
-    };
-    let v = match align & 24 {
-        24 => 0.0,
-        8 => -f64::from(metrics.descent),
-        _ => f64::from(metrics.ascent),
-    };
-    let base = [
-        f64::from(origin[0]) - total[0] * h + v * sin,
-        f64::from(origin[1]) - total[1] * h + v * cos,
-    ];
-    let bias = if escapement == 0 {
-        0.5
-    } else {
-        0.5 + FIXED_HALF
-    };
-    let glyph_origin = |x, y| matrix.rounded_point(x, y, bias);
-    origin = glyph_origin(base[0], base[1]);
     let foreground = color(
         env,
         dc,
@@ -199,102 +116,51 @@ pub(super) fn render(
             .read_u32(attr + layout::attr::background_color)
             .unwrap(),
     );
-    let quality = env
-        .ext
-        .get_mut::<Fonts>()
-        .text
-        .font_quality(&request)
-        .unwrap_or(request.quality);
     let target = physdev(env, dc);
     let monochrome = target.is_some_and(|(dev, _)| {
         env.cpu.read_u32(dev).ok() == data(env, |l| l.dib_driver) && palette_dib(env, dev)
     });
-    let mut run = Run {
-        glyphs: Vec::with_capacity(units.len()),
-        fills: Vec::new(),
-        clip: None,
-        foreground,
-        mono: monochrome || quality == Quality::Monochrome,
-    };
-    if let Some(r) = rectangle {
-        let p = matrix.point(f64::from(r[0]), f64::from(r[1]));
-        let q = matrix.point(f64::from(r[2]), f64::from(r[3]));
-        let r = [
-            p[0].min(q[0]),
-            p[1].min(q[1]),
-            p[0].max(q[0]),
-            p[1].max(q[1]),
-        ];
-        if flags & 4 != 0 {
-            run.clip = Some(r)
-        }
-        if flags & 2 != 0 {
-            run.fills.push((
-                [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]],
-                background,
-            ));
-        }
-    }
-    let quad = |top: f64, bottom: f64| {
-        std::array::from_fn(|i| {
-            let p = if i == 1 || i == 2 { total } else { [0.0, 0.0] };
-            let y = if i < 2 { top } else { bottom };
-            matrix.point(base[0] + p[0] + y * sin, base[1] + p[1] + y * cos)
-        })
-    };
-    if env
+    let opaque = env
         .cpu
         .read_u16(attr + layout::attr::background_mode)
         .unwrap()
-        == 2
-        && !units.is_empty()
-    {
-        run.fills.push((
-            quad(-f64::from(metrics.ascent), f64::from(metrics.descent)),
+        == 2;
+    let spacing = if dx.is_none() {
+        let extra = env.cpu.read_u32(attr + layout::attr::char_extra).unwrap() as i32;
+        let justify = env.cpu.read_u32(dc + layout::dc::breakExtra).unwrap() as i32;
+        let rem = env.cpu.read_u32(dc + layout::dc::breakRem).unwrap() as i32;
+        [extra, justify, rem]
+    } else {
+        [0; 3]
+    };
+    let Ok(line) = prepare(
+        env.ext,
+        &mut request,
+        units,
+        dx,
+        Output {
+            matrix,
+            origin,
+            align,
+            flags,
+            rectangle,
+            foreground,
             background,
-        ));
-    }
-    let thickness = f64::from((metrics.height / 16).max(1));
-    if request.underline {
-        run.fills
-            .push((quad(thickness, thickness * 2.0), foreground));
-    }
-    if request.strikeout {
-        let top = -f64::from(metrics.ascent) / 3.0;
-        run.fills.push((quad(top, top + thickness), foreground));
-    }
-    // The cached glyphs include the LOGFONT orientation and DC linear transform.
-    request.underline = false;
-    request.strikeout = false;
-    let mut drawn = Vec::with_capacity(codes.len());
-    for (i, unit) in codes {
-        drawn.push(if indices {
-            Code::Index(unit)
-        } else {
-            Code::Unicode(unit)
-        });
-        let glyph = match env.ext.get_mut::<Fonts>().text.glyph(
-            &request,
-            GlyphRequest {
-                character: if indices {
-                    Character::GlyphIndex(unit)
-                } else {
-                    Character::Unicode(unit)
-                },
-                format: if run.mono {
-                    GlyphFormat::Monochrome
-                } else {
-                    GlyphFormat::Gray8
-                },
-                hinted: true,
-                transform: matrix.glyph(),
-            },
-        ) {
-            Ok(g) => g,
-            Err(_) => return Outcome::Return(0),
-        };
-        let p = glyph_origin(base[0] + advance[i][0], base[1] + advance[i][1]);
-        run.glyphs.push((glyph, p));
+            opaque,
+            monochrome,
+            spacing,
+        },
+        true,
+    ) else {
+        return Outcome::Return(0);
+    };
+    if let Some([x, y]) = line.next {
+        env.cpu
+            .write_u32(attr + layout::attr::cur_pos, x as u32)
+            .unwrap();
+        env.cpu
+            .write_u32(attr + layout::attr::cur_pos + 4, y as u32)
+            .unwrap();
     }
     let Some((dev, function)) = physdev(env, dc) else {
         return Outcome::Return(0);
@@ -306,10 +172,11 @@ pub(super) fn render(
         } else {
             None
         };
-        record_line(env, hdc, &request, plane, &run, &drawn);
+        let thread = text_records::thread(env);
+        line.record(env.ext, thread, hdc, &request, plane);
     }
     if dib {
-        return compose(env, dev, &run);
+        return compose(env, dev, &line.run);
     }
     // Metafile/path/printer drivers receive the positioned glyph run, and obtain
     // contours through our font driver when converting the run into a path.
@@ -321,9 +188,8 @@ pub(super) fn render(
     };
     let mut bytes: Vec<_> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
     let dp = scratch + count * 2;
-    for i in 0..units.len() {
-        let p = glyph_origin(base[0] + advance[i][0], base[1] + advance[i][1]);
-        let q = glyph_origin(base[0] + advance[i + 1][0], base[1] + advance[i + 1][1]);
+    for pair in line.origins.windows(2) {
+        let [p, q] = [pair[0], pair[1]];
         bytes.extend((q[0] - p[0]).to_le_bytes());
         bytes.extend((q[1] - p[1]).to_le_bytes());
     }
@@ -348,8 +214,8 @@ pub(super) fn render(
         function,
         [
             dev,
-            origin[0] as u32,
-            origin[1] as u32,
+            line.origins[0][0] as u32,
+            line.origins[0][1] as u32,
             flags | 0x2000,
             if rectangle.is_some() { rp } else { 0 },
             scratch,
@@ -362,37 +228,265 @@ pub(super) fn render(
         },
     )
 }
-/// One drawn line for text extraction (WINE-UNIX-8), before composition.
-fn record_line(
-    env: &mut Env<'_>,
-    hdc: u32,
-    request: &FontRequest,
-    plane: Option<Plane>,
-    run: &Run,
-    codes: &[Code],
-) {
-    let thread = text_records::thread(env);
-    let font = super::recorded_font(env, request);
-    let mut records = text_records::lines(env.ext).unwrap();
-    let sequence = records.sequence();
-    records.push(TextRecord::Line(DrawnLine {
-        sequence,
-        thread,
-        dc: hdc,
-        plane,
-        font,
-        face: request.face.clone(),
-        height: request.height,
-        clip: run.clip,
-        glyphs: codes
-            .iter()
-            .zip(&run.glyphs)
-            .map(|(&code, (_, origin))| DrawnGlyph {
-                code,
-                origin: *origin,
-            })
-            .collect(),
-    }));
+
+pub(super) struct Output {
+    pub matrix: Matrix,
+    pub origin: [i32; 2],
+    pub align: u32,
+    pub flags: u32,
+    pub rectangle: Option<[i32; 4]>,
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+    pub opaque: bool,
+    pub monochrome: bool,
+    pub spacing: [i32; 3],
+}
+
+pub(super) struct Line {
+    run: Run,
+    origins: Vec<[i32; 2]>,
+    pub next: Option<[i32; 2]>,
+    codes: Vec<(usize, u32)>,
+    indices: bool,
+}
+
+pub(super) fn prepare(
+    ext: &mut adv_machine::Ext,
+    request: &mut FontRequest,
+    units: &[u16],
+    dx: Option<&[i32]>,
+    output: Output,
+    draw: bool,
+) -> Result<Line, TextError> {
+    let Output {
+        matrix,
+        origin,
+        align,
+        flags,
+        rectangle,
+        foreground,
+        background,
+        opaque,
+        monochrome,
+        spacing,
+    } = output;
+    let metrics = ext.get_mut::<Fonts>().text.metrics(request)?;
+    let indices = flags & 0x10 != 0;
+    let codes = codes(units, indices);
+    let escapement = request.baseline_angle.rem_euclid(3600);
+    let angle = f64::from(escapement) / 1800.0 * std::f64::consts::PI;
+    let (sin, cos) = angle.sin_cos();
+    let mut advance = Vec::with_capacity(units.len() + 1);
+    advance.push([0.0, 0.0]);
+    if let Some(dx) = dx {
+        let pdy = flags & 0x2000 != 0;
+        for i in 0..units.len() {
+            let (x, y) = if pdy {
+                (dx[i * 2], dx[i * 2 + 1])
+            } else {
+                (dx[i], 0)
+            };
+            let p = advance[i];
+            advance.push([
+                p[0] + f64::from(x) * cos - f64::from(y) * sin,
+                p[1] - f64::from(x) * sin - f64::from(y) * cos,
+            ]);
+        }
+    } else {
+        let [extra, justify, rem] = spacing;
+        let (positions, _) =
+            driver::positions_ext(ext, request, units, indices, extra, justify, rem)?;
+        let mut previous = 0;
+        for (i, &pos) in positions.iter().enumerate() {
+            let x = pos - previous;
+            previous = pos;
+            let p = advance[i];
+            advance.push([p[0] + f64::from(x) * cos, p[1] - f64::from(x) * sin]);
+        }
+    }
+    let total = *advance.last().unwrap();
+    let next = (align & 1 != 0 && align & 6 != 6).then(|| {
+        let sign = if align & 6 == 2 { -1.0 } else { 1.0 };
+        std::array::from_fn(|i| {
+            (f64::from(origin[i]) + sign * total[i] + FIXED_HALF).floor() as i32
+        })
+    });
+    let h = match align & 6 {
+        2 => 1.0,
+        6 => 0.5,
+        _ => 0.0,
+    };
+    let v = match align & 24 {
+        24 => 0.0,
+        8 => -f64::from(metrics.descent),
+        _ => f64::from(metrics.ascent),
+    };
+    let base = [
+        f64::from(origin[0]) - total[0] * h + v * sin,
+        f64::from(origin[1]) - total[1] * h + v * cos,
+    ];
+    let bias = if escapement == 0 {
+        0.5
+    } else {
+        0.5 + FIXED_HALF
+    };
+    let origins: Vec<_> = advance
+        .into_iter()
+        .map(|p| matrix.rounded_point(base[0] + p[0], base[1] + p[1], bias))
+        .collect();
+    let mut run = Run {
+        glyphs: Vec::with_capacity(if draw { codes.len() } else { 0 }),
+        fills: Vec::new(),
+        clip: None,
+        foreground,
+        mono: monochrome,
+    };
+    if let Some(r) = rectangle {
+        let p = matrix.point(f64::from(r[0]), f64::from(r[1]));
+        let q = matrix.point(f64::from(r[2]), f64::from(r[3]));
+        let r = [
+            p[0].min(q[0]),
+            p[1].min(q[1]),
+            p[0].max(q[0]),
+            p[1].max(q[1]),
+        ];
+        if flags & 4 != 0 {
+            run.clip = Some(r)
+        }
+        if draw && flags & 2 != 0 {
+            run.fills.push((
+                [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]],
+                background,
+            ));
+        }
+    }
+    let mut line = Line {
+        run,
+        origins,
+        next,
+        codes,
+        indices,
+    };
+    // When Wine draws the text, only position the line for the record.
+    if !draw {
+        return Ok(line);
+    }
+    let run = &mut line.run;
+    let quality = ext
+        .get_mut::<Fonts>()
+        .text
+        .font_quality(request)
+        .unwrap_or(request.quality);
+    run.mono |= quality == Quality::Monochrome;
+    let quad = |top: f64, bottom: f64| {
+        std::array::from_fn(|i| {
+            let p = if i == 1 || i == 2 { total } else { [0.0, 0.0] };
+            let y = if i < 2 { top } else { bottom };
+            matrix.point(base[0] + p[0] + y * sin, base[1] + p[1] + y * cos)
+        })
+    };
+    if opaque && !units.is_empty() {
+        run.fills.push((
+            quad(-f64::from(metrics.ascent), f64::from(metrics.descent)),
+            background,
+        ));
+    }
+    let thickness = f64::from((metrics.height / 16).max(1));
+    if request.underline {
+        run.fills
+            .push((quad(thickness, thickness * 2.0), foreground));
+    }
+    if request.strikeout {
+        let top = -f64::from(metrics.ascent) / 3.0;
+        run.fills.push((quad(top, top + thickness), foreground));
+    }
+    // The cached glyphs include the LOGFONT orientation and DC linear transform.
+    request.underline = false;
+    request.strikeout = false;
+    for &(i, unit) in &line.codes {
+        let glyph = ext.get_mut::<Fonts>().text.glyph(
+            request,
+            GlyphRequest {
+                character: if indices {
+                    Character::GlyphIndex(unit)
+                } else {
+                    Character::Unicode(unit)
+                },
+                format: if run.mono {
+                    GlyphFormat::Monochrome
+                } else {
+                    GlyphFormat::Gray8
+                },
+                hinted: true,
+                transform: matrix.glyph(),
+            },
+        )?;
+        run.glyphs.push((glyph, line.origins[i]));
+    }
+    Ok(line)
+}
+
+impl Line {
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    pub(super) fn paint(&self, pixels: text::Pixels<'_>, palette: &[[u8; 3]]) {
+        let w = pixels.bounds.w as i32;
+        let h = pixels.bounds.h as i32;
+        let [l, t, r, b] = self.run.clip.unwrap_or([0, 0, w, h]);
+        let bounds = [l.max(0), t.max(0), r.min(w), b.min(h)];
+        if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+            return;
+        }
+        let pitch = pixels.pitch as usize;
+        let (red, green, blue) = pixels.format.masks();
+        rasterize(
+            &self.run,
+            &mut pixels.bytes[bounds[1] as usize * pitch..],
+            pitch,
+            0,
+            [0; 2],
+            bounds,
+            pixels.format.bits(),
+            [red, green, blue],
+            palette,
+            &Clips::One(bounds),
+        );
+    }
+
+    /// One drawn line for text extraction (WINE-UNIX-8), before composition.
+    pub(super) fn record(
+        &self,
+        ext: &mut adv_machine::Ext,
+        thread: u32,
+        hdc: u32,
+        request: &FontRequest,
+        plane: Option<Plane>,
+    ) {
+        let font = super::recorded_font(ext, request);
+        let mut records = text_records::lines(ext).unwrap();
+        let sequence = records.sequence();
+        records.push(TextRecord::Line(DrawnLine {
+            sequence,
+            thread,
+            dc: hdc,
+            plane,
+            font,
+            face: request.face.clone(),
+            height: request.height,
+            clip: self.run.clip,
+            glyphs: self
+                .codes
+                .iter()
+                .map(|&(i, unit)| DrawnGlyph {
+                    code: if self.indices {
+                        Code::Index(unit)
+                    } else {
+                        Code::Unicode(unit)
+                    },
+                    origin: self.origins[i],
+                })
+                .collect(),
+        }));
+    }
 }
 /// The DIB device a line drawn through `dev` lands in: `dev` itself, or the
 /// one beneath a driver that forwards to it, such as a window surface's.
@@ -1103,9 +1197,62 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
             .read(at, &mut bytes[row * pitch..(row + 1) * pitch])
             .unwrap();
     }
+    rasterize(
+        run,
+        bytes,
+        pitch,
+        first,
+        [origin[0], origin[1]],
+        bounds,
+        bpp,
+        masks,
+        &palette,
+        &clips,
+    );
+    for row in 0..rows {
+        let at = bits.wrapping_add(((origin[1] + bounds[1] + row as i32) * stride) as u32)
+            + first as u32;
+        env.cpu
+            .write(at, &bytes[row * pitch..(row + 1) * pitch])
+            .unwrap();
+    }
+    let tracked_bounds = env.cpu.read_u32(dev + layout::dibdev::bounds).unwrap();
+    if tracked_bounds != 0 {
+        let previous = rect(env, tracked_bounds);
+        let drawn = [
+            previous[0].min(bounds[0] + origin[0]),
+            previous[1].min(bounds[1] + origin[1]),
+            previous[2].max(bounds[2] + origin[0]),
+            previous[3].max(bounds[3] + origin[1]),
+        ];
+        for (i, value) in drawn.into_iter().enumerate() {
+            env.cpu
+                .write_u32(tracked_bounds + i as u32 * 4, value as u32)
+                .unwrap();
+        }
+    }
+    if scratch.capacity() <= MAX_COMPOSE_SCRATCH_BYTES {
+        COMPOSE_SCRATCH.set(scratch);
+    }
+    Outcome::Return(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize(
+    run: &Run,
+    bytes: &mut [u8],
+    pitch: usize,
+    first: usize,
+    origin: [i32; 2],
+    bounds: [i32; 4],
+    bpp: u32,
+    masks: [u32; 3],
+    palette: &[[u8; 3]],
+    clips: &Clips,
+) {
     let mut nearest = if bpp <= 8 {
         let mut n = NEAREST.take();
-        n.adopt(&palette);
+        n.adopt(palette);
         n
     } else {
         Nearest::default()
@@ -1115,13 +1262,13 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
             bytes,
             pitch,
             first,
-            [origin[0], origin[1]],
+            origin,
             bounds,
             bpp,
             masks,
-            &palette,
+            palette,
             &mut nearest,
-            &clips,
+            clips,
             q,
             *color,
         );
@@ -1160,13 +1307,13 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
                         bytes,
                         pitch,
                         first,
-                        [origin[0], origin[1]],
+                        origin,
                         bounds,
                         bpp,
                         masks,
-                        &palette,
+                        palette,
                         &mut nearest,
-                        &clips,
+                        clips,
                         gx0 + x as i32,
                         dy,
                         run.foreground,
@@ -1179,32 +1326,6 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
     if bpp <= 8 {
         NEAREST.set(nearest);
     }
-    for row in 0..rows {
-        let at = bits.wrapping_add(((origin[1] + bounds[1] + row as i32) * stride) as u32)
-            + first as u32;
-        env.cpu
-            .write(at, &bytes[row * pitch..(row + 1) * pitch])
-            .unwrap();
-    }
-    let tracked_bounds = env.cpu.read_u32(dev + layout::dibdev::bounds).unwrap();
-    if tracked_bounds != 0 {
-        let previous = rect(env, tracked_bounds);
-        let drawn = [
-            previous[0].min(bounds[0] + origin[0]),
-            previous[1].min(bounds[1] + origin[1]),
-            previous[2].max(bounds[2] + origin[0]),
-            previous[3].max(bounds[3] + origin[1]),
-        ];
-        for (i, value) in drawn.into_iter().enumerate() {
-            env.cpu
-                .write_u32(tracked_bounds + i as u32 * 4, value as u32)
-                .unwrap();
-        }
-    }
-    if scratch.capacity() <= MAX_COMPOSE_SCRATCH_BYTES {
-        COMPOSE_SCRATCH.set(scratch);
-    }
-    Outcome::Return(1)
 }
 
 /// The palette entry nearest to `rgb` by squared distance, the first on ties.

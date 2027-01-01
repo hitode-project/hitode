@@ -17,10 +17,11 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use adv_cpu::backend::Guest;
-use adv_machine::sched::{Handle, Object};
-use adv_machine::{CtxId, Env, Sys};
+use adv_machine::sched::{Handle, Object, Objects};
+use adv_machine::{CtxId, Env, Services};
 
 use crate::counters::Tally;
+use crate::host::Caller;
 
 use crate::protocol::{
     AllocFileHandleRequest, FIXED_SIZE, GetHandleFdRequest, InitFirstThreadRequest,
@@ -86,13 +87,30 @@ pub const MACHINE_I386: u16 = 0x014c;
 /// it decides that none is coming.
 const PATIENCE: u32 = 4;
 
+/// A synchronous VM operation on a parked AMD64 guest.
+pub type MemoryChange<'a> = dyn FnMut(&mut crate::process::amd64::Process64, &mut adv_machine::amd64::Vm64) -> Result<(), u32>
+    + 'a;
+
 /// Lets the server handle what its clients have sent so far, and the
 /// timeouts that have passed by `time`.
 pub trait Progress {
     fn run_server(&mut self, time: Time);
+    /// A parked process whose address space the execution owner can query
+    /// directly, after the server has resolved the caller's process handle.
+    fn query_memory(
+        &mut self,
+        _pid: u32,
+        _address: u64,
+    ) -> Option<Result<crate::memory::amd64::BasicInformation64, u32>> {
+        None
+    }
+    fn change_memory(&mut self, _pid: u32, _change: &mut MemoryChange<'_>) -> Result<(), u32> {
+        Err(crate::status::NOT_SUPPORTED)
+    }
     fn interrupt_pending(&self) -> bool {
         false
     }
+    /// [`Self::run_server`] on behalf of the i386 process running on `_cpu`.
     fn run_server_for(&mut self, time: Time, _cpu: &mut dyn Guest) {
         self.run_server(time);
     }
@@ -100,11 +118,14 @@ pub trait Progress {
 
 struct Active<'a> {
     progress: &'a mut dyn Progress,
-    cpu: &'a mut dyn Guest,
+    cpu: Option<&'a mut dyn Guest>,
 }
 impl Progress for Active<'_> {
     fn run_server(&mut self, time: Time) {
-        self.progress.run_server_for(time, self.cpu);
+        match &mut self.cpu {
+            Some(cpu) => self.progress.run_server_for(time, *cpu),
+            None => self.progress.run_server(time),
+        }
     }
 }
 
@@ -168,11 +189,23 @@ struct Thread {
 }
 
 impl Thread {
+    /// The event a wake-up of a new thread sets.
+    fn event(objects: &mut Objects) -> Handle {
+        objects.insert(Object::Event {
+            manual_reset: false,
+            signaled: false,
+        })
+    }
+
     /// Drain readable wake-ups from the server pipe into the normal and suspend
     /// slots. Returns `true` when `self.wake` should be signaled for a normal wait.
     fn drain(&mut self) -> Result<bool, Error> {
         let mut signal_wake = false;
-        while let Some(wake_up) = self.channel.wake_up()? {
+        // kill_thread closes the writer immediately after its final wake.
+        // Leave that wake available even if deliver drains before poll_wake.
+        while self.pending.is_none_or(|wake| wake.cookie != 0)
+            && let Some(wake_up) = self.channel.wake_up()?
+        {
             if wake_up.cookie == 0 {
                 if self.suspend_waiting {
                     self.suspend_pending = Some(wake_up);
@@ -224,7 +257,7 @@ impl Link {
         time: Time,
         main: CtxId,
         tid: u32,
-        sys: &mut Sys,
+        services: &mut Services,
     ) -> Link {
         let mut link = Link {
             socket: connection.socket,
@@ -239,15 +272,12 @@ impl Link {
             requests: HashMap::new(),
             diagnostics: false,
         };
-        link.add_thread(main, tid, connection.channel, sys);
+        let wake = Thread::event(&mut services.objects);
+        link.add_thread(main, tid, connection.channel, wake);
         link
     }
 
-    fn add_thread(&mut self, context: CtxId, tid: u32, channel: Channel, sys: &mut Sys) {
-        let wake = sys.objects.insert(Object::Event {
-            manual_reset: false,
-            signaled: false,
-        });
+    fn add_thread(&mut self, context: CtxId, tid: u32, channel: Channel, wake: Handle) {
         #[cfg(any(target_vendor = "apple", target_os = "android"))]
         // SAFETY: the read end unregisters before ready is dropped.
         unsafe {
@@ -285,10 +315,11 @@ impl Link {
     }
 
     /// Sends a request from the thread of `context`; see [`Channel::call`].
+    /// `cpu` is the backend of an i386 caller.
     pub fn call<R: Request>(
         &mut self,
         context: CtxId,
-        cpu: &mut dyn Guest,
+        cpu: Option<&mut dyn Guest>,
         request: &mut R,
         data: &[&[u8]],
         reply_data: &mut [u8],
@@ -329,7 +360,7 @@ impl Link {
         let answer = thread.channel.call(
             &mut Active {
                 progress: &mut *self.progress,
-                cpu,
+                cpu: cpu.map(|cpu| cpu as &mut dyn Guest),
             },
             time,
             request,
@@ -358,7 +389,7 @@ impl Link {
     pub fn call_raw(
         &mut self,
         context: CtxId,
-        cpu: &mut dyn Guest,
+        cpu: Option<&mut dyn Guest>,
         fixed: &mut [u8; FIXED_SIZE],
         data: &[&[u8]],
         reply_data: &mut [u8],
@@ -385,7 +416,7 @@ impl Link {
         let answer = thread.channel.call_raw(
             &mut Active {
                 progress: &mut *self.progress,
-                cpu,
+                cpu: cpu.map(|cpu| cpu as &mut dyn Guest),
             },
             time,
             fixed,
@@ -411,31 +442,33 @@ impl Link {
     }
 }
 
-fn link<'a>(env: &'a mut Env<'_>) -> Result<&'a mut Link, crate::status::Error> {
-    env.ext
+fn link(env: &mut impl Caller) -> Result<&mut Link, crate::status::Error> {
+    env.ext_mut()
         .try_get_mut::<Link>()
         .ok_or_else(|| crate::status::Error::Unsupported("no server connection".into()))
 }
 
 /// Shows the server the guest's clocks as they read now.
-pub fn set_time(env: &mut Env<'_>) {
-    let time = Time::now(&mut env.sys.clock);
+pub fn set_time(env: &mut impl Caller) {
+    let time = Time::now(&mut env.services_mut().clock);
     crate::ntsync::set_time(time);
-    if let Some(link) = env.ext.try_get_mut::<Link>() {
+    let observed = env.observed();
+    if let Some(link) = env.ext_mut().try_get_mut::<Link>() {
         link.time = time;
-        link.diagnostics = env.sys.diagnostics() != 0;
+        link.diagnostics = observed;
     }
 }
 
 /// Wakes the blocked threads whose waits the server ended: their
 /// wake-ups are read now, so a thread that runs later finds its own.
-pub fn deliver(env: &mut Env<'_>) -> bool {
+pub fn deliver(env: &mut impl Caller) -> bool {
     let mut delivered = crate::sync::deliver_inproc(env);
-    let Some(link) = env.ext.try_get_mut::<Link>() else {
+    let Some(link) = env.ext_mut().try_get_mut::<Link>() else {
         return delivered;
     };
     #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
     link.ready.get_mut().extend(link.threads.keys().copied());
+    let mut wakes = Vec::new();
     for context in std::mem::take(link.ready.get_mut()) {
         let Some(thread) = link.threads.get_mut(&context) else {
             continue;
@@ -447,19 +480,43 @@ pub fn deliver(env: &mut Env<'_>) -> bool {
         if let Ok(signal_wake) = thread.drain()
             && signal_wake
         {
-            env.sys.set_event(thread.wake);
-            delivered = true;
+            wakes.push(thread.wake);
         }
+    }
+    for wake in wakes {
+        env.set_event(wake);
+        delivered = true;
     }
     delivered
 }
 
+/// Suspend replies have a separate cookie and do not set the ordinary
+/// wait object. The scheduler must still poll their parked owner.
+pub fn suspend_pending(env: &impl Caller) -> bool {
+    env.ext()
+        .get::<Link>()
+        .threads
+        .values()
+        .any(|thread| thread.suspend_pending.is_some())
+}
+
 /// Run the server for host activity, and deliver the resulting wake-ups.
-pub fn run(env: &mut Env<'_>) {
+pub fn run(env: &mut impl Caller) {
     set_time(env);
-    let link = env.ext.get_mut::<Link>();
-    link.progress.run_server_for(link.time, env.cpu);
+    step(env);
     deliver(env);
+}
+
+/// Lets the server run at the time it was last shown.
+fn step(env: &mut impl Caller) {
+    let (ext, cpu) = env.ext_and_guest();
+    let link = ext.get_mut::<Link>();
+    let time = link.time;
+    Active {
+        progress: &mut *link.progress,
+        cpu,
+    }
+    .run_server(time);
 }
 
 /// What ended a wait the thread started with `select`.
@@ -473,38 +530,38 @@ pub struct WakeUp {
 
 /// Marks the current thread as waiting for a wake-up, and returns the
 /// machine object that is set when one arrives.
-pub fn begin_wait(env: &mut Env<'_>) -> Result<Handle, crate::status::Error> {
-    let context = env.context;
+pub fn begin_wait(env: &mut impl Caller) -> Result<Handle, crate::status::Error> {
+    let context = env.context();
     let thread = link(env)?.thread(context).map_err(broken)?;
     thread.waiting = true;
     // A wake can arrive in the same step as select's reply, before begin_wait.
     let _ = thread.drain().map_err(broken)?;
     let wake = thread.wake;
     if thread.pending.is_some() {
-        env.sys.set_event(wake);
+        env.set_event(wake);
     }
     Ok(wake)
 }
 
 /// Marks the current thread as parked in a `SIGUSR1` suspend wait without
 /// disturbing any active normal `select` wait.
-pub fn begin_suspend_wait(env: &mut Env<'_>) -> Result<(), crate::status::Error> {
-    let context = env.context;
+pub fn begin_suspend_wait(env: &mut impl Caller) -> Result<(), crate::status::Error> {
+    let context = env.context();
     let thread = link(env)?.thread(context).map_err(broken)?;
     thread.suspend_waiting = true;
     let signal_wake = thread.drain().map_err(broken)?;
     let wake = thread.wake;
     if signal_wake {
-        env.sys.set_event(wake);
+        env.set_event(wake);
     }
     Ok(())
 }
 
 /// Takes the wake-up the server sent the current thread, letting the
 /// server run first at the current time if none has arrived.
-pub fn wake_up(env: &mut Env<'_>) -> Result<Option<WakeUp>, crate::status::Error> {
+pub fn wake_up(env: &mut impl Caller) -> Result<Option<WakeUp>, crate::status::Error> {
     set_time(env);
-    let context = env.context;
+    let context = env.context();
     let link = link(env)?;
     let time = link.time;
     let thread = link.thread(context).map_err(broken)?;
@@ -526,9 +583,13 @@ pub fn wake_up(env: &mut Env<'_>) -> Result<Option<WakeUp>, crate::status::Error
 }
 
 /// Take an already delivered signal wait reply without advancing the server.
-pub fn poll_wake(env: &mut Env<'_>) -> Result<Option<WakeUp>, crate::status::Error> {
-    let context = env.context;
-    let thread = env.ext.get_mut::<Link>().thread(context).map_err(broken)?;
+pub fn poll_wake(env: &mut impl Caller) -> Result<Option<WakeUp>, crate::status::Error> {
+    let context = env.context();
+    let thread = env
+        .ext_mut()
+        .get_mut::<Link>()
+        .thread(context)
+        .map_err(broken)?;
     let signal_wake = thread.drain().map_err(broken)?;
     let wake_event = thread.wake;
     let wake = thread.suspend_pending.take();
@@ -536,22 +597,22 @@ pub fn poll_wake(env: &mut Env<'_>) -> Result<Option<WakeUp>, crate::status::Err
         thread.suspend_waiting = false;
     }
     if signal_wake {
-        env.sys.set_event(wake_event);
+        env.set_event(wake_event);
     }
     Ok(wake)
 }
 
 /// The machine context of the thread the server knows as `tid`.
-pub fn context_of(env: &mut Env<'_>, tid: u32) -> Option<CtxId> {
-    let link = env.ext.try_get::<Link>()?;
+pub fn context_of(env: &mut impl Caller, tid: u32) -> Option<CtxId> {
+    let link = env.ext().try_get::<Link>()?;
     link.threads
         .iter()
         .find_map(|(&context, thread)| (thread.tid == tid).then_some(context))
 }
 
 /// The server id of the current thread.
-pub fn current_tid(env: &mut Env<'_>) -> Result<u32, crate::status::Error> {
-    let context = env.context;
+pub fn current_tid(env: &mut impl Caller) -> Result<u32, crate::status::Error> {
+    let context = env.context();
     Ok(link(env)?.thread(context).map_err(broken)?.tid)
 }
 
@@ -580,7 +641,7 @@ fn thread_io_error(error: io::Error) -> crate::status::Error {
 }
 
 /// Allocates all thread pipes before registering a thread with the server.
-pub fn prepare_thread(env: &mut Env<'_>) -> Result<NewThread, crate::status::Error> {
+pub fn prepare_thread(env: &mut impl Caller) -> Result<NewThread, crate::status::Error> {
     let tid = current_tid(env)?;
     let link = link(env)?;
     let (server_request, request) = pipe().map_err(thread_io_error)?;
@@ -606,12 +667,12 @@ pub fn prepare_thread(env: &mut Env<'_>) -> Result<NewThread, crate::status::Err
 /// context `context`, as Wine's `server_init_thread` does. Returns whether
 /// the server holds it suspended.
 pub fn init_thread(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     new: NewThread,
     context: CtxId,
     tid: u32,
-    teb: u32,
-    entry: u32,
+    teb: impl Into<u64>,
+    entry: impl Into<u64>,
 ) -> Result<bool, crate::status::Error> {
     let NewThread {
         channel,
@@ -619,23 +680,24 @@ pub fn init_thread(
         wait_write,
         ..
     } = new;
-    let Env { ext, sys, cpu, .. } = env;
+    let wake = Thread::event(&mut env.services_mut().objects);
+    let (ext, cpu) = env.ext_and_guest();
     let link = ext
         .try_get_mut::<Link>()
         .ok_or_else(|| crate::status::Error::Unsupported("no server connection".into()))?;
     let reply_fd = send_thread_pipe(&link.socket, tid, reply_write)?;
     let wait_fd = send_thread_pipe(&link.socket, tid, wait_write)?;
-    link.add_thread(context, tid, channel, sys);
+    link.add_thread(context, tid, channel, wake);
     let mut init = InitThreadRequest {
         unix_tid: context as i32 + 1,
         reply_fd,
         wait_fd,
-        teb: u64::from(teb),
-        entry: u64::from(entry),
+        teb: teb.into(),
+        entry: entry.into(),
         ..Default::default()
     };
     let (answer, _) = link
-        .call(context, *cpu, &mut init, &[], &mut [])
+        .call(context, cpu, &mut init, &[], &mut [])
         .map_err(broken)?;
     crate::status::check(answer.header.error)?;
     Ok(answer.suspend != 0)
@@ -658,24 +720,38 @@ fn send_thread_pipe(
 pub fn end_thread(env: &mut Env<'_>, context: CtxId) {
     crate::process::signals::forget(env, context);
     crate::process::forget_stack(env, context);
+    disconnect_thread(env, context);
+}
+
+/// Drop a server channel after the architecture owner has retired the stack.
+pub fn disconnect_thread(env: &mut impl Caller, context: CtxId) {
+    crate::sync::cancel_wait(env, context);
     set_time(env);
-    let Some(link) = env.ext.try_get_mut::<Link>() else {
+    let Some(link) = env.ext_mut().try_get_mut::<Link>() else {
         return;
     };
     if let Some(thread) = link.threads.remove(&context) {
-        env.sys.objects.close(thread.wake);
+        env.services_mut().objects.close(thread.wake);
         drop(thread.channel);
-        link.progress.run_server_for(link.time, env.cpu);
+        step(env);
     }
     deliver(env);
 }
 
-fn broken(error: Error) -> crate::status::Error {
+/// An exited process may outlive its threads in a session. Close their
+/// channels now so the server releases the process and wakes its waiters.
+pub fn disconnect_process(env: &mut impl Caller) {
+    while let Some(context) = env.ext().get::<Link>().threads.keys().next().copied() {
+        disconnect_thread(env, context);
+    }
+}
+
+pub(crate) fn broken(error: Error) -> crate::status::Error {
     crate::status::Error::Unsupported(format!("server: {error}"))
 }
 
 /// Sends a descriptor for a subsequent server request.
-pub fn pass_fd(env: &mut Env<'_>, fd: RawFd) -> Result<(), crate::status::Error> {
+pub fn pass_fd(env: &mut impl Caller, fd: RawFd) -> Result<(), crate::status::Error> {
     let tid = current_tid(env)?;
     send_fd(&link(env)?.socket, tid, fd).map_err(|error| broken(error.into()))
 }
@@ -683,7 +759,7 @@ pub fn pass_fd(env: &mut Env<'_>, fd: RawFd) -> Result<(), crate::status::Error>
 /// Makes an inheritable server handle for a host descriptor, as Wine's
 /// `wine_server_fd_to_handle` does.
 pub fn fd_to_handle(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     fd: RawFd,
     access: u32,
 ) -> Result<u32, crate::status::Error> {
@@ -701,9 +777,10 @@ pub fn fd_to_handle(
 }
 
 /// The host descriptor of `handle`, from the cache or the server.
-pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::status::Error> {
-    let context = env.context;
-    let link = env.ext.get_mut::<Link>();
+pub fn handle_fd(env: &mut impl Caller, handle: u32) -> Result<HandleFd, crate::status::Error> {
+    let context = env.context();
+    let (ext, cpu) = env.ext_and_guest();
+    let link = ext.get_mut::<Link>();
     if let Some(cached) = link.fds.get(&handle) {
         return Ok(HandleFd {
             fd: cached.fd.as_raw_fd(),
@@ -715,7 +792,7 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
             state: link.files.get(handle),
         });
     }
-    let (reply, fd) = acquire_fd(link, context, env.cpu, handle)?;
+    let (reply, fd) = acquire_fd(link, context, cpu, handle)?;
     let raw = fd.as_raw_fd();
     let owned = if reply.cacheable != 0 {
         link.fds.insert(
@@ -739,11 +816,11 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
         let position = adv_wineserver::file_position(tid, handle)
             .expect("an admitted file descriptor retains its server fd");
         let immutable = crate::file::volume::mounts(env).file_standard(raw);
-        let link = env.ext.get::<Link>();
+        let link = env.ext().get::<Link>();
         link.files
             .insert(handle, raw, position, immutable, reply.r#type);
     }
-    let state = env.ext.get::<Link>().files.get(handle);
+    let state = env.ext().get::<Link>().files.get(handle);
     let file = state.clone().filter(|file| file.kind == 1);
     deliver(env);
     Ok(HandleFd {
@@ -760,7 +837,7 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
 fn acquire_fd(
     link: &mut Link,
     context: CtxId,
-    cpu: &mut dyn Guest,
+    cpu: Option<&mut dyn Guest>,
     handle: u32,
 ) -> Result<(crate::protocol::GetHandleFdReply, OwnedFd), crate::status::Error> {
     #[cfg(any(target_vendor = "apple", target_os = "android"))]
@@ -797,10 +874,10 @@ fn acquire_fd(
 
 /// Server-only pipes have a Windows position without a Unix descriptor.
 pub(crate) fn pipe_state(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     handle: u32,
 ) -> Result<Option<crate::file::state::Entry>, crate::status::Error> {
-    if let Some(state) = env.ext.get::<Link>().files.get(handle) {
+    if let Some(state) = env.ext().get::<Link>().files.get(handle) {
         return Ok(Some(state));
     }
     #[cfg(any(target_vendor = "apple", target_os = "android"))]
@@ -809,7 +886,7 @@ pub(crate) fn pipe_state(
         if adv_wineserver::file_kind(tid, handle) == 6 {
             let position = adv_wineserver::file_position(tid, handle)
                 .expect("an admitted file descriptor retains its server fd");
-            let states = &env.ext.get::<Link>().files;
+            let states = &env.ext().get::<Link>().files;
             states.insert(handle, -1, position, None, 6);
             return Ok(states.get(handle));
         }
@@ -818,7 +895,7 @@ pub(crate) fn pipe_state(
 }
 
 /// Closes `handle` in the server and forgets its descriptor.
-pub fn close(env: &mut Env<'_>, handle: u32) -> Result<(), crate::status::Error> {
+pub fn close(env: &mut impl Caller, handle: u32) -> Result<(), crate::status::Error> {
     #[cfg(any(target_vendor = "apple", target_os = "android"))]
     {
         // Direct closes bypass Channel::call_raw's handle-retirement invalidation.
@@ -837,23 +914,24 @@ pub fn close(env: &mut Env<'_>, handle: u32) -> Result<(), crate::status::Error>
     link(env)?.files.remove(handle);
     link(env)?.fds.remove(&handle);
     link(env)?.inproc.remove(&handle);
-    crate::sync::forget_timer(env, handle);
+    crate::sync::forget_timer(env.ext_mut(), handle);
     Ok(())
 }
 
 /// Sends a request on behalf of a system call. A status the server
 /// returns is in the reply header; a broken connection stops the machine.
 pub fn request<R: Request>(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     request: &mut R,
     data: &[&[u8]],
     reply_data: &mut [u8],
 ) -> Result<(R::Reply, usize), crate::status::Error> {
-    let context = env.context;
-    let answer = env
-        .ext
-        .get_mut::<Link>()
-        .call(context, env.cpu, request, data, reply_data)
+    let context = env.context();
+    let (ext, cpu) = env.ext_and_guest();
+    let answer = ext
+        .try_get_mut::<Link>()
+        .ok_or_else(|| crate::status::Error::Unsupported("no server connection".into()))?
+        .call(context, cpu, request, data, reply_data)
         .map_err(broken)?;
     deliver(env);
     Ok(answer)
@@ -869,7 +947,7 @@ pub(crate) fn terminate_job(
     match env
         .ext
         .get_mut::<Link>()
-        .call(context, env.cpu, request, &[], &mut [])
+        .call(context, Some(env.cpu), request, &[], &mut [])
     {
         Ok((reply, _)) => {
             deliver(env);
@@ -1398,8 +1476,8 @@ pub(crate) struct InprocFd {
     pub access: u32,
 }
 
-pub(crate) fn inproc_device(env: &mut Env<'_>) -> Option<RawFd> {
-    env.ext
+pub(crate) fn inproc_device(env: &impl Caller) -> Option<RawFd> {
+    env.ext()
         .try_get::<Link>()?
         .inproc_device
         .as_ref()
@@ -1408,10 +1486,10 @@ pub(crate) fn inproc_device(env: &mut Env<'_>) -> Option<RawFd> {
 
 /// Wine's get_inproc_sync_fd and per-thread get_inproc_alert_fd requests.
 pub(crate) fn inproc_fd(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     handle: Option<u32>,
 ) -> Result<InprocFd, crate::status::Error> {
-    let context = env.context;
+    let context = env.context();
     let link = link(env)?;
     if let Some(handle) = handle {
         if let Some(cached) = link.inproc.get(&handle) {
@@ -1437,8 +1515,9 @@ pub(crate) fn inproc_fd(
     let mut fixed = [0u8; FIXED_SIZE];
     fixed[..4].copy_from_slice(&number.to_ne_bytes());
     fixed[12..16].copy_from_slice(&handle.unwrap_or(0).to_ne_bytes());
-    let link = env.ext.get_mut::<Link>();
-    link.call_raw(context, env.cpu, &mut fixed, &[], &mut [])
+    let (ext, cpu) = env.ext_and_guest();
+    let link = ext.get_mut::<Link>();
+    link.call_raw(context, cpu, &mut fixed, &[], &mut [])
         .map_err(broken)?;
     let word = |offset| u32::from_ne_bytes(fixed[offset..offset + 4].try_into().unwrap());
     crate::status::check(word(0))?;
@@ -1546,7 +1625,9 @@ mod wake_tests {
 
         // Case 3: kill wake-up (cookie 0) reaches both active wait slots.
         write_wake(wait_w.as_raw_fd(), 0, 7);
+        drop(wait_w);
         assert!(thread.drain().unwrap());
+        assert!(!thread.drain().unwrap());
         assert_eq!(thread.suspend_pending.take().unwrap().cookie, 0);
         let kill = thread.pending.take().unwrap();
         assert_eq!((kill.cookie, kill.signaled), (0, 7));
@@ -1602,7 +1683,6 @@ mod wake_tests {
             requests: HashMap::new(),
             diagnostics: false,
         };
-        let mut cpu = adv_cpu::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
 
         let thread_handle = 0x10;
         let typed_context = 0x20;
@@ -1627,7 +1707,7 @@ mod wake_tests {
             machine: 0x14c,
             ..Default::default()
         };
-        link.call(0, &mut cpu, &mut initial, &[], &mut []).unwrap();
+        link.call(0, None, &mut initial, &[], &mut []).unwrap();
         assert!(link.inproc.contains_key(&thread_handle));
         assert!(link.inproc.contains_key(&typed_context));
         assert!(link.inproc.contains_key(&raw_context));
@@ -1641,7 +1721,7 @@ mod wake_tests {
             machine: 0x14c,
             ..Default::default()
         };
-        link.call(0, &mut cpu, &mut followup, &[], &mut []).unwrap();
+        link.call(0, None, &mut followup, &[], &mut []).unwrap();
         assert!(link.inproc.contains_key(&thread_handle));
         assert!(!link.inproc.contains_key(&typed_context));
         assert!(link.inproc.contains_key(&raw_context));
@@ -1652,8 +1732,11 @@ mod wake_tests {
         raw[..4].copy_from_slice(&crate::protocol::GetThreadContextRequest::NUMBER.to_ne_bytes());
         raw[12..16].copy_from_slice(&thread_handle.to_ne_bytes());
         raw[16..20].copy_from_slice(&raw_context.to_ne_bytes());
-        link.call_raw(0, &mut cpu, &mut raw, &[], &mut []).unwrap();
+        link.call_raw(0, None, &mut raw, &[], &mut []).unwrap();
         assert!(link.inproc.contains_key(&thread_handle));
         assert!(!link.inproc.contains_key(&raw_context));
     }
 }
+
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+mod wow64;

@@ -17,7 +17,7 @@ use super::{
 use crate::translate::front::tags::ConditionCode;
 use crate::translate::opt::ir::{
     DomainGuardKind, FmaOp, FpOp, FpUnary, MAX_DOMAIN_GUARDS, SINGLE_A, SINGLE_B, SINGLE_C,
-    SINGLE_EXACT, SINGLE_RESULT,
+    SINGLE_EXACT, SINGLE_RESULT, pc32,
 };
 
 const ZERO_Q: i16 = i16::MAX;
@@ -3513,6 +3513,7 @@ pub(super) fn infer_domain_guards(
         .head
         .map(|h| func.records[h.record.0 as usize].eip)
         .unwrap_or_else(|| func.records[0].eip);
+    let guard_id = pc32(guard_id);
     if refused_domain(guard_id) {
         return None;
     }

@@ -137,7 +137,10 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
             "Executable, script or registry",
             &["exe", "bat", "cmd", "reg"],
         ),
-        "component" => picker.add_filter("Runtime installer or DLL", &["exe", "dll", "cab"]),
+        "component" => picker.add_filter(
+            "Runtime installer, archive or DLL",
+            &["exe", "dll", "cab", "xz"],
+        ),
         _ => return Err("unknown file type".into()),
     };
     // A font or SoundFont is copied, so moving or deleting the picked file
@@ -231,7 +234,7 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
         "sound_bank" => (&["sf2", "sf3"], &["sf2", "sf3"]),
         "registry" => (&["reg", "bat", "cmd"], &["reg", "bat", "cmd"]),
         "run" => (&["exe", "bat", "cmd", "reg"], &["exe", "bat", "cmd", "reg"]),
-        "component" => (&["exe", "dll", "cab"], &["exe", "dll", "cab"]),
+        "component" => (&["exe", "dll", "cab", "xz"], &["exe", "dll", "cab", "xz"]),
         _ => return Err("unknown file type".into()),
     };
     let files = app

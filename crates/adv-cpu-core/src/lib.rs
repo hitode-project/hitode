@@ -1,4 +1,4 @@
-//! Engine-neutral x86-32 execution core: architectural state, guest memory,
+//! Engine-neutral x86 execution core: architectural state, guest memory,
 //! the interpreter, exact floating point and the guest CPU interface
 //! ([`backend`]) the machine layer drives. Engines build on these modules;
 //! the hidden ones are engine-facing, not part of the host contract.
@@ -36,9 +36,11 @@ pub mod integer;
 pub mod interpreter;
 #[doc(hidden)]
 pub mod memory;
+pub mod memory_access;
 pub mod native_region;
 #[doc(hidden)]
 pub mod perf_map;
+mod poll_witness;
 pub mod probe;
 pub mod quick;
 #[doc(hidden)]
@@ -55,7 +57,10 @@ pub mod trap;
 #[doc(hidden)]
 pub mod virtual_memory;
 
-pub use architecture::{ArchitecturalState, StateError};
+pub use architecture::{
+    AddressWidth, ArchitecturalState, GuestAbi, GuestMode, GuestVa, OperandWidth, RegisterWidth,
+    Rva, StateError, amd64,
+};
 pub use cliffs::{Cliffs, Count as CliffCount, InterpreterReason, X87Cliff};
 pub use code_image::AotImage;
 pub use cpu_profile::{
@@ -66,6 +71,7 @@ pub mod spin;
 pub use engine::{Engine, EngineCounters, EngineOptions, ProfileSample};
 pub use host_features::HostFeatures;
 pub use memory::{EXEC, Memory, PAGE_SIZE, READ, WRITE};
+pub use memory_access::{Guest32, GuestMem, GuestMemExt, MemFault64};
 pub use state::{IndirectBranch, IndirectBranchKind, X87Pairs, X87Register, X87State};
 pub use timestamp::TSC_FREQ;
 pub use trap::ExecutionTrap;

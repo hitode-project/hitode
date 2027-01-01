@@ -85,7 +85,7 @@ fn restores_reg_and_batch_files_into_the_shared_prefix() {
         stdout: None,
     };
 
-    // 1. Native .reg import (UTF-16LE v5) with WOW6432Node normalization.
+    // 1. Native .reg import (UTF-16LE v5) into the 32-bit view.
     let reg_v5 = game.join("sample_v5.reg");
     let v5_text = concat!(
         "Windows Registry Editor Version 5.00\r\n",
@@ -109,8 +109,8 @@ fn restores_reg_and_batch_files_into_the_shared_prefix() {
     let system_reg = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
     let user_reg = std::fs::read_to_string(prefix.join("user.reg")).unwrap();
     assert!(
-        system_reg.contains(r"[Software\\HitodeRegTest\\V5]"),
-        "normalized 32-bit key missing from system.reg:\n{system_reg}"
+        system_reg.contains(r"[Software\\Wow6432Node\\HitodeRegTest\\V5]"),
+        "32-bit key missing from system.reg:\n{system_reg}"
     );
     assert!(system_reg.contains(r#""InstallPath"="D:\\""#)); // privacy: allow authored guest drive path
     assert!(system_reg.contains(r#""Version"=dword:0000002a"#));
@@ -142,14 +142,14 @@ fn restores_reg_and_batch_files_into_the_shared_prefix() {
     assert!(report.entries >= 2, "expected >=2 entries, got {report:?}");
     assert!(
         report.normalized_wow64 >= 1,
-        "expected WOW6432Node mirror, got {report:?}"
+        "expected a key of the 32-bit view, got {report:?}"
     );
 
     let system_reg = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
     let user_reg = std::fs::read_to_string(prefix.join("user.reg")).unwrap();
     assert!(
-        system_reg.contains(r"[Software\\HitodeRegTest\\BatAdd]"),
-        "mirrored BatAdd key missing from system.reg"
+        system_reg.contains(r"[Software\\Wow6432Node\\HitodeRegTest\\BatAdd]"),
+        "BatAdd key missing from system.reg"
     );
     assert!(
         system_reg.contains(r#""InstallDir"="D:\\Games\\""#), // privacy: allow authored guest drive path
@@ -179,7 +179,7 @@ fn restores_reg_and_batch_files_into_the_shared_prefix() {
     assert!(report.entries >= 1, "expected >=1 entry, got {report:?}");
     assert!(
         report.normalized_wow64 >= 1,
-        "expected WOW6432Node mirror, got {report:?}"
+        "expected a key of the 32-bit view, got {report:?}"
     );
     assert!(
         !game.join("tmp_restore.reg").exists(),
@@ -188,8 +188,8 @@ fn restores_reg_and_batch_files_into_the_shared_prefix() {
 
     let system_reg = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
     assert!(
-        system_reg.contains(r"[Software\\HitodeRegTest\\BatRegedit]"),
-        "mirrored BatRegedit key missing from system.reg"
+        system_reg.contains(r"[Software\\Wow6432Node\\HitodeRegTest\\BatRegedit]"),
+        "BatRegedit key missing from system.reg"
     );
     assert!(
         system_reg.contains(r#""Dir"="D:\\Games""#), // privacy: allow authored guest drive path

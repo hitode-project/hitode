@@ -58,7 +58,8 @@ pub(super) fn access_violation(env: &Env<'_>) -> Outcome {
 }
 
 fn register_layers(env: &mut Env<'_>) -> Outcome {
-    let Ok(layers) = array::<[u32; 4]>(env, env.arg(0), env.arg(1)) else {
+    let (addr, count) = (env.arg(0), env.arg(1));
+    let Ok(layers) = env.with_service_env(|env| array::<[u32; 4]>(env, addr, count)) else {
         return Outcome::Return(E_INVALIDARG);
     };
     let registered = &mut env.ext.get_mut::<State>().layers;
@@ -70,17 +71,20 @@ fn register_layers(env: &mut Env<'_>) -> Outcome {
     Outcome::Return(0)
 }
 
-fn layer_arguments(env: &Env<'_>) -> Option<([u32; 10], [u32; 4], u32)> {
-    if env.arg(1) != 40 {
+fn layer_arguments(env: &mut Env<'_>) -> Option<([u32; 10], [u32; 4], u32)> {
+    let (arg0, arg1) = (env.arg(0), env.arg(1));
+    if arg1 != 40 {
         return None;
     }
-    let mut args = read::<[u32; 10]>(env, env.arg(0)).ok()?;
-    let first = read::<u32>(env, args[2]).ok()?;
-    let index = read::<u32>(env, args[3]).ok()?;
-    let layer = *env.ext.get::<State>().layers.get(index as usize)?;
-    args[2] += 4;
-    args[3] += 4;
-    Some((args, layer, first))
+    env.with_service_env(|env| {
+        let mut args = read::<[u32; 10]>(env, arg0).ok()?;
+        let first = read::<u32>(env, args[2]).ok()?;
+        let index = read::<u32>(env, args[3]).ok()?;
+        let layer = *env.ext.get::<State>().layers.get(index as usize)?;
+        args[2] += 4;
+        args[3] += 4;
+        Some((args, layer, first))
+    })
 }
 
 fn layered_size(env: &mut Env<'_>) -> Outcome {
@@ -88,7 +92,10 @@ fn layered_size(env: &mut Env<'_>) -> Outcome {
         return Outcome::Return(u32::MAX);
     };
     let scratch = env.cpu.reg(Reg::Esp).wrapping_sub(40);
-    if write(env, scratch, args).is_err() {
+    if env
+        .with_service_env(|env| write(env, scratch, args))
+        .is_err()
+    {
         return Outcome::Return(u32::MAX);
     }
     Outcome::call_on_stack(layer[2], [first, scratch, 40], scratch, |_, value| {
@@ -101,14 +108,17 @@ fn layered_create(env: &mut Env<'_>) -> Outcome {
     if out == 0 {
         return Outcome::Return(E_UNEXPECTED);
     }
-    if write(env, out, 0u32).is_err() || iid == 0 {
+    if env.with_service_env(|env| write(env, out, 0u32)).is_err() || iid == 0 {
         return Outcome::Return(E_INVALIDARG);
     }
     let Some((args, layer, first)) = layer_arguments(env) else {
         return Outcome::Return(E_INVALIDARG);
     };
     let scratch = env.cpu.reg(Reg::Esp).wrapping_sub(40);
-    if write(env, scratch, args).is_err() {
+    if env
+        .with_service_env(|env| write(env, scratch, args))
+        .is_err()
+    {
         return Outcome::Return(E_INVALIDARG);
     }
     Outcome::call_on_stack(

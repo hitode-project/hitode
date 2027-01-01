@@ -2,6 +2,7 @@ import { call, preview } from "./bridge";
 import { PREVIEW_IMPORTS } from "./fake";
 import { prefs } from "./prefs.svelte";
 import { DATA_DIR, removeFileFromSetups, setupUsesFile } from "./fake-settings";
+import { removeRuntimeComponent } from "./host";
 import { t } from "./i18n.svelte";
 import { library } from "./library.svelte";
 import { storageSize } from "./storage";
@@ -21,6 +22,13 @@ export interface ImportedFile {
   bytes: number;
 }
 
+/** A runtime component downloaded on demand. */
+export interface InstalledComponent {
+  id: string;
+  version: string;
+  bytes: number;
+}
+
 export interface StorageSummary {
   dataDir: string;
   gameFilesBytes: number;
@@ -29,6 +37,8 @@ export interface StorageSummary {
   /** Every game's screenshots (screenshot.rs). */
   screenshotsBytes: number;
   coverBytes: number;
+  /** `envBytes` includes them. */
+  components: InstalledComponent[];
 }
 
 /** One game's screenshot folder; storage lists only folders that hold one. */
@@ -92,6 +102,9 @@ class GameStorage {
     cacheBytes: 148 * MB,
     screenshotsBytes: 36 * MB,
     coverBytes: 6 * MB,
+    components: [
+      { id: "wine-mono", version: "10.4.1", bytes: 225 * MB },
+    ],
   } : null);
 
   screenshots = $state<ScreenshotFolder[]>(preview ? [
@@ -222,6 +235,18 @@ class GameStorage {
 
   async reveal(gameId: string | null, folder?: GameCopy) {
     await call("reveal_game_files", { gameId, copyId: gameId ? null : folder?.id ?? null }, undefined);
+  }
+
+  async removeComponent(id: string) {
+    if (preview) {
+      if (this.summary) {
+        const components = this.summary.components.filter((component) => component.id !== id);
+        this.summary = { ...this.summary, components };
+      }
+      return;
+    }
+    await removeRuntimeComponent(id);
+    await this.refreshSummary();
   }
 
   async clearCache() {

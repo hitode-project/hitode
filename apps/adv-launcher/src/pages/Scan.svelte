@@ -5,7 +5,8 @@
   import { t } from "../lib/i18n.svelte";
   import ImportFooter from "../components/ImportFooter.svelte";
   import ImportMini from "../components/ImportMini.svelte";
-  import ScanExe from "../components/ScanExe.svelte";
+  import ArchTag from "../components/ArchTag.svelte";
+  import ExeSelect from "../components/ExeSelect.svelte";
   import Icon from "../components/Icon.svelte";
   import { depthLabel, SCAN_DEPTHS, SCAN_ENC_OPTIONS, scanLocked, scanNote, ScanPick } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -71,8 +72,9 @@
             <span class="exe">
               {#if locked}
                 <span class="mono" style="color: var(--fg2); white-space: nowrap">{g.exe}</span>
+                <ArchTag arch={scan.exeOf(g)?.arch} />
               {:else}
-                <ScanExe name={g.name} exes={g.exes} value={scan.exeOf(g)?.path ?? g.exe} onpick={(v) => scan.setExe(g, v)} />
+                <ExeSelect label={t("{0} 的主程序", g.name)} options={g.exes.map((e) => ({ value: e.path, label: e.path, arch: e.arch }))} value={scan.exeOf(g)?.path ?? g.exe} onpick={(v) => scan.setExe(g, v)} />
               {/if}
             </span>
             {#if !locked}
@@ -226,7 +228,9 @@
   }
   .row .exe {
     display: flex;
+    align-items: center;
     justify-content: flex-end;
+    gap: 7px;
     min-width: 0;
     max-width: 240px;
   }
@@ -281,8 +285,12 @@
       row-gap: 6px;
       padding: 10px 14px;
     }
+    /* Below the title, past the checkbox. */
     .row .exe {
-      display: none;
+      grid-area: 2 / 1 / auto / -1;
+      justify-content: flex-start;
+      max-width: none;
+      padding-left: 32px;
     }
   }
 </style>

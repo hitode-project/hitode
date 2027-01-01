@@ -3985,7 +3985,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
                 .all(|p| *p == [0, 0, 255, 255])
         );
         let mut surfaces =
-            crate::surface::Surfaces::new(4, 4, 0, 4096, crate::surface::Snapshot::default())
+            crate::surface::Surfaces::new(4, 4, 16, 4096, crate::surface::Snapshot::default())
                 .unwrap();
         let id = surfaces.insert_native(target).unwrap();
         surfaces.present_native(id, None, &mut gpu).unwrap();

@@ -525,8 +525,8 @@ pub(super) fn get_service(env: &mut Env<'_>, object: u32) -> u32 {
         _ => return MF_E_UNSUPPORTED_SERVICE,
     };
     let com = state(env).com;
-    match com.query::<Obj>(&mut env.sys.objects, provider, requested) {
-        Ok(pointer) => write_word(env, output, pointer),
+    match com.query::<Obj>(&mut env.sys.objects, provider.into(), requested) {
+        Ok(pointer) => write_word(env, output, pointer as u32),
         Err(QueryError::NoInterface) => E_NOINTERFACE,
         Err(QueryError::ReferenceLimit) => E_OUTOFMEMORY,
         Err(QueryError::InvalidObject) => E_POINTER,

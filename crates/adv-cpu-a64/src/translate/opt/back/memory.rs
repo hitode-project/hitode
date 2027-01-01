@@ -1,13 +1,29 @@
 //! Guest and frame accesses of optimized code.
 
 use super::{
-    A, AccessReg, Arr, C, D, Emitter, Extend, Host, Narrow, Op, Part, RT, Reg, T, Type, U, VMem,
-    VReg, VecToInt, W, X, add_ext, affine_disp, guard_band_imm_word, ldr, ldr_narrow, ldr_reg,
-    mem_size, runtime, str, str_narrow, str_reg, vins, vld_interleaved, vld1r, vldr, vldr_reg,
-    vmov, vstr, vstr_reg,
+    A, AccessReg, Arch, Arr, C, D, Emitter, Extend, Host, Lsl, Narrow, Op, Part, RT, Reg, T, Type,
+    U, VMem, VReg, VecToInt, W, X, add, add_ext, affine_disp, guard_band_imm_word, ldr, ldr_narrow,
+    ldr_reg, mem_size, runtime, str, str_narrow, str_reg, vins, vld_interleaved, vld1r, vldr,
+    vldr_reg, vmov, vstr, vstr_reg, with_x_index,
 };
 
 impl Emitter<'_> {
+    /// Leaves the host address of the guest address in `index`.
+    pub(super) fn host_address(&mut self, d: Reg, base: Reg, index: Reg) {
+        self.asm.emit(match self.func.arch {
+            Arch::I386 => add_ext(X, d, base, index, Extend::Uxtw, 0),
+            Arch::Amd64 => add(X, d, base, index, Lsl, 0),
+        });
+    }
+
+    /// The access of `[base, wN, uxtw]` with an index of the guest's width.
+    fn indexed(&self, word: u32) -> u32 {
+        match self.func.arch {
+            Arch::I386 => word,
+            Arch::Amd64 => with_x_index(word),
+        }
+    }
+
     /// Leaves a loaded value in `d` or `q`, by its type.
     pub(super) fn memory(&mut self, d: Reg, q: VReg, op: Op) {
         match op {
@@ -20,8 +36,10 @@ impl Emitter<'_> {
             } => {
                 self.guest_eip = pc;
                 let addr_r = self.gp(addr, U);
+                #[cfg(native)]
+                self.guard(addr, addr_r, 16 * channels, None);
                 let base = self.data_view();
-                self.asm.emit(add_ext(X, T, base, addr_r, Extend::Uxtw, 0));
+                self.host_address(T, base, addr_r);
                 let arr = if double { Arr::D2 } else { Arr::S4 };
                 self.site(false);
                 self.asm
@@ -34,8 +52,10 @@ impl Emitter<'_> {
             Op::VecLoadBcast { addr, double, pc } => {
                 self.guest_eip = pc;
                 let addr_r = self.gp(addr, U);
+                #[cfg(native)]
+                self.guard(addr, addr_r, if double { 8 } else { 4 }, None);
                 let base = self.data_view();
-                self.asm.emit(add_ext(X, T, base, addr_r, Extend::Uxtw, 0));
+                self.host_address(T, base, addr_r);
                 let arr = if double { Arr::D2 } else { Arr::S4 };
                 self.site(false);
                 self.asm.emit(vld1r(arr, q, T));
@@ -69,12 +89,14 @@ impl Emitter<'_> {
                     && let Host::Register(base_reg) = self.locations[base_val.0 as usize]
                     && let Some(word) = guard_band_imm_word(true, ty, width, d, q, U, disp)
                 {
-                    self.asm
-                        .emit(add_ext(X, U, base, base_reg, Extend::Uxtw, 0));
+                    self.host_address(U, base, base_reg);
                     self.site(false);
                     self.asm.emit(word);
                 } else {
-                    let addr = self.gp(addr, U);
+                    let place = addr;
+                    let addr = self.gp(place, U);
+                    #[cfg(native)]
+                    self.guard(place, addr, width, Some((pc, false)));
                     let (word, reg) = if matches!(ty, Type::I32 | Type::I64) {
                         (
                             match width {
@@ -88,6 +110,7 @@ impl Emitter<'_> {
                         let size = mem_size(width);
                         (vldr_reg(size, q, base, addr), AccessReg::Vector(size, q))
                     };
+                    let word = self.indexed(word);
                     self.memory_access(addr, width, reg, word, false, checked);
                     if clock {
                         self.asm.emit_all(&[
@@ -99,8 +122,7 @@ impl Emitter<'_> {
             }
             Op::Host(addr) => {
                 let addr = self.gp(addr, U);
-                self.asm
-                    .emit(add_ext(X, d, self.data_view(), addr, Extend::Uxtw, 0));
+                self.host_address(d, self.data_view(), addr);
             }
             Op::FrameLoad { ty, base, offset } => {
                 let base = self.gp(base, U);
@@ -175,8 +197,7 @@ impl Emitter<'_> {
                         if let Some(word) =
                             guard_band_imm_word(false, Type::V128, 4, T, src, U, disp)
                         {
-                            self.asm
-                                .emit(add_ext(X, U, base, base_reg, Extend::Uxtw, 0));
+                            self.host_address(U, base, base_reg);
                             self.site(false);
                             self.asm.emit(word);
                             emitted_folded = true;
@@ -186,8 +207,7 @@ impl Emitter<'_> {
                         if let Some(word) =
                             guard_band_imm_word(false, self.func.ty(value), width, src, A, U, disp)
                         {
-                            self.asm
-                                .emit(add_ext(X, U, base, base_reg, Extend::Uxtw, 0));
+                            self.host_address(U, base, base_reg);
                             self.site(false);
                             self.asm.emit(word);
                             emitted_folded = true;
@@ -197,8 +217,7 @@ impl Emitter<'_> {
                         if let Some(word) =
                             guard_band_imm_word(false, self.func.ty(value), width, T, src, U, disp)
                         {
-                            self.asm
-                                .emit(add_ext(X, U, base, base_reg, Extend::Uxtw, 0));
+                            self.host_address(U, base, base_reg);
                             self.site(false);
                             self.asm.emit(word);
                             emitted_folded = true;
@@ -206,7 +225,10 @@ impl Emitter<'_> {
                     }
                 }
                 if !emitted_folded {
-                    let addr = self.gp(addr, U);
+                    let place = addr;
+                    let addr = self.gp(place, U);
+                    #[cfg(native)]
+                    self.guard(place, addr, width, Some((pc, true)));
                     let (word, reg) = if width == 4
                         && self.store_only_extract32[value.0 as usize]
                         && let Some(Op::VecToInt(VecToInt::Extract32(lane), vec)) =
@@ -243,6 +265,7 @@ impl Emitter<'_> {
                             AccessReg::Vector(size, src),
                         )
                     };
+                    let word = self.indexed(word);
                     self.memory_access(addr, width, reg, word, true, checked);
                 }
                 self.region = after;

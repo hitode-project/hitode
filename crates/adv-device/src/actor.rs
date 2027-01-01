@@ -136,7 +136,7 @@ pub enum AudioEvent {
     Done {
         source: u64,
         epoch: u64,
-        tag: u32,
+        tag: u64,
         /// Source frames of the epoch at the buffer's end.
         frames: u64,
     },
@@ -1556,6 +1556,7 @@ pub struct StreamSink {
     state: Arc<SourceState>,
     gain: Arc<SourceShared>,
     shared: Arc<Shared>,
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) feeder: Arc<crate::feed::Feeder>,
 }
 impl StreamSink {
@@ -1608,6 +1609,7 @@ impl StreamSink {
             .set(gain, self.shared.sent.load(Ordering::Acquire));
     }
     /// Wake the execution thread.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) fn wake(&self) {
         if let Some(waker) = self.shared.waker.get() {
             waker.signal();
@@ -2882,7 +2884,7 @@ mod tests {
         control.written(1, 500, 250);
         control.committed(1, 500, 250);
         reader.read(&mut [0.0; 20], 0);
-        let Some(Voice::Ring { voice, .. }) = reader.engine.voices[0].as_ref() else {
+        let Some(Voice::Ring { voice, .. }) = reader.engine.voices[0].as_mut() else {
             panic!("ring")
         };
         assert!(voice.lead_us().is_some());
@@ -3273,7 +3275,7 @@ mod tests {
                                 event,
                                 due_us,
                                 ..
-                            } => (source, generation, event, due_us),
+                            } => (source, generation, event.into(), due_us),
                             AudioEvent::Released { source } => (source, 0, 0, 0),
                             AudioEvent::Done {
                                 source,

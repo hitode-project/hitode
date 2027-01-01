@@ -1,10 +1,12 @@
 //! LunaHook PC H-codes. Resolve the site once and lower its inputs to an
 //! ordinary guest probe. The decoder never follows a pointer after the hit.
-use super::Source;
+mod win64;
+
+use super::{Probe, Source};
 use adv_machine::probes::{Address, End, Length, Reg, Span, Timing};
 use adv_machine::text_records::ProbeHit;
 use adv_os::nls::{self, Codec};
-use adv_runtime::wine::session::{GuestExt, Session, TextProbe};
+use adv_runtime::wine::session::{GuestExt, TextMachine, TextProbe};
 
 #[derive(Clone, Copy)]
 enum Slot {
@@ -123,7 +125,7 @@ struct Recipe {
 }
 
 pub(super) struct Hook {
-    pub probe: Option<TextProbe>,
+    pub probe: Option<Probe>,
     pub name: String,
     pub revision: u32,
     acp: u32,
@@ -161,6 +163,13 @@ struct Parameters {
 
 impl Parameters {
     fn parse(input: &str) -> Result<Self, String> {
+        Self::with_slots(input, Slot::parse)
+    }
+
+    fn with_slots(
+        input: &str,
+        slot: impl Fn(&str) -> Result<Slot, String>,
+    ) -> Result<Self, String> {
         let mut args = input.chars();
         let kind = args.next().ok_or("hookFormat")?.to_ascii_uppercase();
         let args = args.as_str();
@@ -186,7 +195,7 @@ impl Parameters {
             None => (0, args),
         };
         let (data, split) = match args.split_once(':') {
-            Some((data, split)) => (data, Some(Slot::parse(split)?)),
+            Some((data, split)) => (data, Some(slot(split)?)),
             None => (args, None),
         };
         let (base, indirect) = match data.split_once('*') {
@@ -198,7 +207,7 @@ impl Parameters {
             string,
             full,
             big_endian: kind == 'A',
-            slot: Slot::parse(base)?,
+            slot: slot(base)?,
             indirect,
             padding,
             context,
@@ -296,7 +305,7 @@ impl Recipe {
             Some(Slot::Register(r)) => hit.regs[r as usize],
             None => 0,
         };
-        let source = Source::Hook(hit.probe, ctx, split);
+        let source = Source::Hook(hit.probe, ctx.into(), split.into());
         let Some(character) = self.character else {
             let data = hit.spans[0].as_ref()?;
             if !matches!(data.end, End::Terminated | End::Complete) || data.bytes.is_empty() {
@@ -308,10 +317,19 @@ impl Recipe {
             Some(r) => hit.regs[r as usize],
             None => u32::from_le_bytes(hit.spans[0].as_ref()?.bytes.as_slice().try_into().ok()?),
         };
-        let mut bytes = value.wrapping_add(character.padding).to_le_bytes();
-        let len = match self.encoding {
+        let bytes = self
+            .encoding
+            .character(value.wrapping_add(character.padding), character.big_endian)?;
+        Some((source, self.encoding.content(&bytes, false)))
+    }
+}
+
+impl Encoding {
+    fn character(self, value: u32, big_endian: bool) -> Option<Vec<u8>> {
+        let mut bytes = value.to_le_bytes();
+        let len = match self {
             Encoding::Ansi(codec) => {
-                if character.big_endian && bytes[1] != 0 {
+                if big_endian && bytes[1] != 0 {
                     bytes.swap(0, 1);
                 }
                 1 + usize::from(codec.is_lead_byte(nls::CP_ACP, bytes[0]))
@@ -329,18 +347,21 @@ impl Recipe {
         bytes[..len]
             .iter()
             .any(|&byte| byte != 0)
-            .then(|| (source, self.encoding.content(&bytes[..len], false)))
+            .then(|| bytes[..len].to_vec())
     }
 }
 
+fn split_code(code: &str) -> Result<(&str, &str), String> {
+    let code = code.trim();
+    let code = code.strip_prefix('/').unwrap_or(code);
+    code.strip_prefix(['H', 'h'])
+        .and_then(|code| code.split_once('@'))
+        .ok_or_else(|| "hookFormat".into())
+}
+
 impl Hook {
-    pub fn parse(session: &Session, code: &str, acp: u32) -> Result<Self, String> {
-        let code = code.trim();
-        let code = code.strip_prefix('/').unwrap_or(code);
-        let (input, site) = code
-            .strip_prefix(['H', 'h'])
-            .and_then(|code| code.split_once('@'))
-            .ok_or("hookFormat")?;
+    pub fn parse(session: &TextMachine<'_>, code: &str, acp: u32) -> Result<Self, String> {
+        let (input, site) = split_code(code)?;
         let recipe = Parameters::parse(input)?.lower(acp);
         let mut site = site.splitn(3, ':');
         let offset = hex(site.next().unwrap())?;
@@ -356,7 +377,7 @@ impl Hook {
             spans: recipe.spans,
         };
         Ok(Self {
-            probe: Some(probe),
+            probe: Some(Probe::I386(probe)),
             revision: 0,
             acp,
             recipe: Some(recipe),
@@ -366,7 +387,7 @@ impl Hook {
 
     /// HitodeAttach uses the actual x86 HookParam offsets, which include
     /// the saved flags word between EAX and the return address.
-    pub fn registered(session: &Session, entry: [u32; 11], acp: u32) -> Option<Self> {
+    pub fn registered(session: &TextMachine<'_>, entry: [u32; 11], acp: u32) -> Option<Self> {
         let [
             id,
             pc,
@@ -446,7 +467,7 @@ impl Hook {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "Hook".into());
         Some(Self {
-            probe,
+            probe: probe.map(Probe::I386),
             recipe,
             name,
             acp,
@@ -460,7 +481,7 @@ impl Hook {
             (*header.as_chunks::<4>().0.first_chunk::<4>()?).map(u32::from_le_bytes);
         let encoding = Encoding::guest(flags, cp, self.acp)?;
         Some((
-            Source::Hook(id, context, split),
+            Source::Hook(id, context.into(), split.into()),
             encoding.content(data, flags & 16 != 0),
         ))
     }

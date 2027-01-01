@@ -33,7 +33,7 @@ pub(super) struct Resource {
     pub desc: D3DSURFACE_DESC,
     pub depth: Option<adv_device::gpu::Depth>,
     pub surface: Option<u32>,
-    pub storage: u32,
+    pub storage: u64,
     pub owns_surface: bool,
     pub back_buffer: Option<BackBuffer>,
     /// CPU access requested for a standalone render target.
@@ -189,35 +189,51 @@ unknown!(
     "IDirect3DTexture9::AddRef",
     "IDirect3DTexture9::Release"
 );
-pub(super) fn resource<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Resource> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+pub(super) fn resource<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<&'a Resource> {
+    match com(env).get::<Payload>(&env.services.objects, pointer.into())? {
         Payload::Resource(r) => Some(r),
         _ => None,
     }
 }
-pub(super) fn container_pointer(env: &Env<'_>, pointer: u32) -> Option<u32> {
+pub(super) fn container_pointer(env: &ServiceEnv<'_>, pointer: u32) -> Option<u32> {
     let id = resource(env, pointer)?.container?;
-    match com(env).get_identity(&env.sys.objects, id)? {
+    match com(env).get_identity(&env.services.objects, id)? {
         Payload::Resource(r) if r.kind == Kind::Texture => Some(r.pointer),
         _ => None,
     }
 }
-pub(super) fn container_level(env: &Env<'_>, pointer: u32) -> Option<(u32, u32)> {
+pub(super) fn container_level(env: &ServiceEnv<'_>, pointer: u32) -> Option<(u32, u32)> {
     Some((
         container_pointer(env, pointer)?,
         resource(env, pointer)?.level,
     ))
 }
+/// End a lock whose caller never got its address: of a surface, or of `level` of a
+/// texture.
+pub(super) fn drop_lock(env: &mut ServiceEnv<'_>, pointer: u32, level: u32) {
+    let (pointer, level) = container_level(env, pointer).unwrap_or((pointer, level));
+    let Some(id) = com(env).identity::<Payload>(&env.services.objects, pointer.into()) else {
+        return;
+    };
+    if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id) {
+        match r.levels.get_mut(level as usize) {
+            Some(level) if r.kind == Kind::Texture => level.lock = None,
+            _ => r.lock = None,
+        }
+    }
+    invalidate_hot_texture(env, id);
+}
 /// Resolve a borrowed surface through its sole pixel owner. The view itself
 /// never caches a heap address that could outlive its controlling texture.
-pub(super) fn storage(env: &Env<'_>, r: &Resource) -> Option<u32> {
+pub(super) fn storage(env: &ServiceEnv<'_>, r: &Resource) -> Option<u64> {
     if let Some(container) = r.container {
-        let Some(Payload::Resource(parent)) = com(env).get_identity(&env.sys.objects, container)
+        let Some(Payload::Resource(parent)) =
+            com(env).get_identity(&env.services.objects, container)
         else {
             return None;
         };
         let selected = parent.levels.get(r.level as usize)?;
-        (parent.storage != 0).then(|| parent.storage + selected.offset)
+        (parent.storage != 0).then(|| parent.storage + u64::from(selected.offset))
     } else {
         (r.storage != 0).then_some(r.storage)
     }
@@ -225,15 +241,15 @@ pub(super) fn storage(env: &Env<'_>, r: &Resource) -> Option<u32> {
 /// A texture lock only lends its CPU storage; the GPU image keeps the last
 /// unlocked contents, so draws sample those as native D3D9 does. GDI leases
 /// and texture transfers still change the image under the draw.
-pub(super) fn sampling_blocked(env: &Env<'_>, r: &Resource) -> bool {
+pub(super) fn sampling_blocked(env: &ServiceEnv<'_>, r: &Resource) -> bool {
     dc::leased(env, r) || update_texture::reserved(env, r)
 }
-pub(super) fn locked(env: &Env<'_>, r: &Resource) -> bool {
+pub(super) fn locked(env: &ServiceEnv<'_>, r: &Resource) -> bool {
     if dc::leased(env, r) || update_texture::reserved(env, r) {
         return true;
     }
     if let Some(container) = r.container {
-        return match com(env).get_identity(&env.sys.objects, container) {
+        return match com(env).get_identity(&env.services.objects, container) {
             Some(Payload::Resource(parent)) => parent
                 .levels
                 .get(r.level as usize)
@@ -244,37 +260,30 @@ pub(super) fn locked(env: &Env<'_>, r: &Resource) -> bool {
     r.lock.is_some() || r.levels.iter().any(|level| level.lock.is_some())
 }
 /// Bindings keep the texture's single backing alive when they refer to a level.
-pub(super) fn binding_owner(env: &Env<'_>, id: Id) -> Id {
-    match com(env).get_identity(&env.sys.objects, id) {
+pub(super) fn binding_owner(env: &ServiceEnv<'_>, id: Id) -> Id {
+    match com(env).get_identity(&env.services.objects, id) {
         Some(Payload::Resource(r)) => r.container.unwrap_or(id),
         _ => id,
     }
 }
 
-#[win32(d3d9,name="IDirect3DTexture9::GetSurfaceLevel",level=implement)]
-fn texture_surface(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+pub(super) fn texture_surface_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
     level: u32,
-    output: GuestPtr<u32>,
-) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
-    let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
-        return INVALID;
+) -> Result<u32, u32> {
+    let Some(r) = resource(env, this).filter(|r| r.kind == Kind::Texture) else {
+        return Err(INVALID);
     };
     let Some(selected) = r.public_levels().get(level as usize).copied() else {
-        return INVALID;
+        return Err(INVALID);
     };
     let container = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     let level_id = if let Some(id) = selected.interface {
         id
     } else {
-        // Only interface metadata is new. Storage and lock state remain owned
-        // by the texture; the level neither copies pixels nor owns a parent ref.
         let value = Resource {
             pointer: 0,
             device: r.device,
@@ -301,46 +310,105 @@ fn texture_surface(
             IID_SURFACE,
             Payload::Resource(value),
         ) else {
-            return OUT_OF_MEMORY;
+            return Err(OUT_OF_MEMORY);
         };
-        if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+        if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id)
+        {
             r.pointer = pointer;
         }
         assert!(register_base(env, id, IID_RESOURCE, pointer));
-        if !com(env).retain_internal(&mut env.sys.objects, id) {
-            if let Some(released) = com(env).release_identity(&mut env.sys.objects, id)
+        if !com(env).retain_internal(&mut env.services.objects, id) {
+            if let Some(released) = com(env).release_identity(&mut env.services.objects, id)
                 && let Some(dead) = released.destroyed
             {
                 super::destroy(env, dead);
             }
-            return OUT_OF_MEMORY;
+            return Err(OUT_OF_MEMORY);
         }
-        // This is the interface metadata's initial owner, not a public view
-        // Release (which delegates to the texture's public reference count).
         assert!(
             com(env)
-                .release_identity(&mut env.sys.objects, id)
+                .release_identity(&mut env.services.objects, id)
                 .is_some()
         );
         if let Some(Payload::Resource(r)) =
-            com(env).get_identity_mut(&mut env.sys.objects, container)
+            com(env).get_identity_mut(&mut env.services.objects, container)
         {
             r.levels[level as usize].interface = Some(id);
         }
         id
     };
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, level_id) else {
-        return INVALID;
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, level_id) else {
+        return Err(INVALID);
     };
     let pointer = r.pointer;
     if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
+    Ok(pointer)
+}
+
+#[win32(d3d9,name="IDirect3DTexture9::GetSurfaceLevel",level=implement)]
+fn texture_surface(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    level: u32,
+    output: GuestPtr<u32>,
+) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match env.with_service_env(|env| texture_surface_op(env, this.addr(), level)) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
+}
+
+pub(super) fn surface_container_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    iid: Iid,
+) -> Result<u32, u32> {
+    let Some(r) = resource(env, this).filter(|r| r.kind == Kind::Surface) else {
+        return Err(INVALID);
+    };
+    let parent = if let Some(container) = r.container {
+        container
+    } else if let Some(owner) = r.back_buffer {
+        let pointer = match owner {
+            BackBuffer::Implicit => {
+                let device = r.device;
+                let Some(pointer) = swapchain::ensure_implicit(env, device) else {
+                    return Err(OUT_OF_MEMORY);
+                };
+                pointer
+            }
+            BackBuffer::Additional(chain) => {
+                let Some(pointer) = com(env)
+                    .canonical(&env.services.objects, chain)
+                    .map(|p| p as u32)
+                else {
+                    return Err(INVALID);
+                };
+                pointer
+            }
+        };
+        return query_iid(env, pointer, iid);
+    } else if r.owns_surface || r.depth.is_some() || r.desc.Pool >= 2 {
+        r.device
+    } else {
+        return Err(UNAVAILABLE);
+    };
+    let pointer = match com(env).get_identity(&env.services.objects, parent) {
+        Some(Payload::Resource(r)) => r.pointer,
+        Some(Payload::Device(d)) => d.pointer,
+        _ => return Err(INVALID),
+    };
+    query_iid(env, pointer, iid)
 }
 
 #[win32(d3d9,name="IDirect3DSurface9::GetContainer",level=implement)]
@@ -353,39 +421,35 @@ fn surface_container(
     if output.write(env.cpu, 0).is_err() {
         return Outcome::Return(INVALID);
     }
-    let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Surface) else {
+    let Ok(iid) = iid.read(env.cpu) else {
         return Outcome::Return(INVALID);
     };
-    let parent = if let Some(container) = r.container {
-        container
-    } else if let Some(owner) = r.back_buffer {
-        let pointer = match owner {
-            BackBuffer::Implicit => {
-                let device = r.device;
-                let Some(pointer) = swapchain::ensure_implicit(env, device) else {
-                    return Outcome::Return(OUT_OF_MEMORY);
-                };
-                pointer
+    match env.with_service_env(|env| surface_container_op(env, this.addr(), iid)) {
+        Ok(pointer) => match output.write(env.cpu, pointer) {
+            Ok(()) => Outcome::Return(0),
+            Err(_) => {
+                env.with_service_env(|env| release(env, pointer));
+                Outcome::Return(INVALID)
             }
-            BackBuffer::Additional(chain) => {
-                let Some(pointer) = com(env).canonical(&env.sys.objects, chain) else {
-                    return Outcome::Return(INVALID);
-                };
-                pointer
-            }
-        };
-        return query(env, GuestPtr::new(pointer), iid, output);
-    } else if r.owns_surface || r.depth.is_some() || r.desc.Pool >= 2 {
-        r.device
-    } else {
-        return Outcome::Return(UNAVAILABLE);
+        },
+        Err(code) => Outcome::Return(code),
+    }
+}
+
+pub(super) fn resource_device_op(env: &mut ServiceEnv<'_>, this: u32) -> Result<u32, u32> {
+    let owner = match com(env).get::<Payload>(&env.services.objects, this.into()) {
+        Some(Payload::Resource(r)) => r.device,
+        Some(Payload::Buffer(b)) => b.device,
+        _ => return Err(INVALID),
     };
-    let pointer = match com(env).get_identity(&env.sys.objects, parent) {
-        Some(Payload::Resource(r)) => r.pointer,
-        Some(Payload::Device(d)) => d.pointer,
-        _ => return Outcome::Return(INVALID),
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
+        return Err(INVALID);
     };
-    query(env, GuestPtr::new(pointer), iid, output)
+    let pointer = d.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
 }
 
 #[win32(d3d9, name = "IDirect3DResource9::GetDevice", level = implement)]
@@ -393,27 +457,18 @@ fn resource_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>)
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let owner = match com(env).get::<Payload>(&env.sys.objects, this.addr()) {
-        Some(Payload::Resource(r)) => r.device,
-        Some(Payload::Buffer(b)) => b.device,
-        _ => return INVALID,
+    let pointer = match env.with_service_env(|env| resource_device_op(env, this.addr())) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        return INVALID;
-    };
-    let pointer = d.pointer;
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
 }
-#[win32(d3d9, name = "IDirect3DResource9::GetType", level = implement)]
-fn resource_type(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
-    match com(env).get::<Payload>(&env.sys.objects, this.addr()) {
+pub(super) fn resource_type_op(env: &ServiceEnv<'_>, this: u32) -> i32 {
+    match com(env).get::<Payload>(&env.services.objects, this.into()) {
         Some(Payload::Resource(r)) => {
             if r.kind == Kind::Texture {
                 3
@@ -431,17 +486,21 @@ fn resource_type(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
         _ => 0,
     }
 }
-pub(super) fn parent_on_last_public_release(env: &Env<'_>, pointer: u32) -> Option<Id> {
-    let r = resource(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
-    (com(env).references(&env.sys.objects, id)? == 1).then_some(r.device)
+#[win32(d3d9, name = "IDirect3DResource9::GetType", level = implement)]
+pub(super) fn resource_type(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
+    env.with_service_env(|env| resource_type_op(env, this.addr()))
 }
-pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Option<Id> {
+pub(super) fn parent_on_last_public_release(env: &ServiceEnv<'_>, pointer: u32) -> Option<Id> {
     let r = resource(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
-    (com(env).references(&env.sys.objects, id)? == 0).then_some(r.device)
+    let id = com(env).identity::<Payload>(&env.services.objects, pointer.into())?;
+    (com(env).references(&env.services.objects, id)? == 1).then_some(r.device)
 }
-pub(super) fn destroy(env: &mut Env<'_>, r: Resource) {
+pub(super) fn parent_on_first_public_retain(env: &ServiceEnv<'_>, pointer: u32) -> Option<Id> {
+    let r = resource(env, pointer)?;
+    let id = com(env).identity::<Payload>(&env.services.objects, pointer.into())?;
+    (com(env).references(&env.services.objects, id)? == 0).then_some(r.device)
+}
+pub(super) fn destroy(env: &mut ServiceEnv<'_>, r: Resource) {
     if r.kind == Kind::Texture && r.pointer != 0 {
         env.ext
             .get::<State>()
@@ -451,18 +510,19 @@ pub(super) fn destroy(env: &mut Env<'_>, r: Resource) {
     }
     for level in &r.levels {
         if let Some(interface) = level.interface
-            && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, interface)
+            && let Some(Some(dead)) =
+                com(env).release_internal(&mut env.services.objects, interface)
         {
             super::destroy(env, dead);
         }
     }
     if r.storage != 0 {
-        free(env, r.storage);
+        free_storage(env, r.storage);
     }
     if r.owns_surface {
         let provider = env.ext.get::<State>().provider;
         for surface in owned_surfaces(&r) {
-            let _ = (provider.remove)(env.ext, env.cpu, surface);
+            let _ = (provider.remove)(env.ext, env.vm.mem_mut(), surface);
         }
     }
     destroy_common(env, r.common);
@@ -476,13 +536,13 @@ fn owned_surfaces(r: &Resource) -> Vec<u32> {
         r.levels.iter().filter_map(|level| level.surface).collect()
     }
 }
-pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
+pub(super) fn make(env: &mut ServiceEnv<'_>, mut r: Resource) -> Option<(u32, Id)> {
     let (interface, iid) = match r.kind {
         Kind::Surface => ("IDirect3DSurface9", IID_SURFACE),
         Kind::Texture => ("IDirect3DTexture9", IID_TEXTURE),
     };
     if com(env)
-        .add_ref_identity(&mut env.sys.objects, r.device)
+        .add_ref_identity(&mut env.services.objects, r.device)
         .is_none()
     {
         destroy(env, r);
@@ -493,17 +553,17 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
     r.pointer = 0;
     let Some((pointer, id)) = object(env, interface, iid, Payload::Resource(r)) else {
         if cleanup.0 != 0 {
-            free(env, cleanup.0);
+            free_storage(env, cleanup.0);
         }
         for surface in cleanup.1 {
             let provider = env.ext.get::<State>().provider;
-            let _ = (provider.remove)(env.ext, env.cpu, surface);
+            let _ = (provider.remove)(env.ext, env.vm.mem_mut(), surface);
         }
-        let _ = com(env).release_identity(&mut env.sys.objects, parent);
+        let _ = com(env).release_identity(&mut env.services.objects, parent);
         return None;
     };
     let mut texture_descs = None;
-    if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+    if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id) {
         r.pointer = pointer;
         if interface == "IDirect3DTexture9" {
             texture_descs = Some(r.public_levels().iter().map(|l| l.desc).collect());
@@ -526,7 +586,7 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
     Some((pointer, id))
 }
 pub(super) fn implicit_back_buffer(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: Id,
     p: D3DPRESENT_PARAMETERS,
     surface: u32,
@@ -535,7 +595,7 @@ pub(super) fn implicit_back_buffer(
     swap_chain_back_buffer(env, device, p, surface, owns_surface, BackBuffer::Implicit)
 }
 pub(super) fn swap_chain_back_buffer(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: Id,
     p: D3DPRESENT_PARAMETERS,
     surface: u32,
@@ -574,7 +634,7 @@ pub(super) fn swap_chain_back_buffer(
             auto_filter: 2,
         },
     )?;
-    if !com(env).retain_internal(&mut env.sys.objects, id) {
+    if !com(env).retain_internal(&mut env.services.objects, id) {
         release(env, pointer);
         return None;
     }
@@ -582,14 +642,14 @@ pub(super) fn swap_chain_back_buffer(
     Some(id)
 }
 pub(super) fn extra_back_buffers(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: Id,
     p: D3DPRESENT_PARAMETERS,
 ) -> Result<Vec<Id>, u32> {
     extra_swap_chain_back_buffers(env, device, p, BackBuffer::Implicit)
 }
 pub(super) fn extra_swap_chain_back_buffers(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: Id,
     p: D3DPRESENT_PARAMETERS,
     owner: BackBuffer,
@@ -621,7 +681,7 @@ pub(super) fn extra_swap_chain_back_buffers(
             return Err(OUT_OF_MEMORY);
         };
         let Some(id) = swap_chain_back_buffer(env, device, p, surface, true, owner) else {
-            let _ = (provider.remove)(env.ext, env.cpu, surface);
+            let _ = (provider.remove)(env.ext, env.vm.mem_mut(), surface);
             release_extra_back_buffers(env, created);
             return Err(OUT_OF_MEMORY);
         };
@@ -629,9 +689,9 @@ pub(super) fn extra_swap_chain_back_buffers(
     }
     Ok(created)
 }
-pub(super) fn release_extra_back_buffers(env: &mut Env<'_>, buffers: Vec<Id>) {
+pub(super) fn release_extra_back_buffers(env: &mut ServiceEnv<'_>, buffers: Vec<Id>) {
     for id in buffers {
-        if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id) {
+        if let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, id) {
             super::destroy(env, dead);
         }
     }
@@ -645,97 +705,107 @@ pub(super) fn back_buffer(
     kind: i32,
     output: GuestPtr<u32>,
 ) -> Outcome {
-    if output.write(env.cpu, 0).is_err() {
-        return Outcome::Return(INVALID);
+    crate::run_service_with(env, |env| {
+        if env.vm.mem_mut().write_u32(output.addr().into(), 0).is_err() {
+            return ServiceOutcome::Return(INVALID);
+        }
+        if device(env, this.addr()).is_none() || swap != 0 {
+            return ServiceOutcome::Return(INVALID);
+        }
+        let owner = com(env)
+            .identity::<Payload>(&env.services.objects, this.addr().into())
+            .unwrap();
+        back_buffer_of(
+            env,
+            owner,
+            swapchain::SwapTarget::Implicit,
+            index,
+            kind,
+            output,
+        )
+    })
+}
+pub(super) fn back_buffer_of_op(
+    env: &mut ServiceEnv<'_>,
+    device_id: Id,
+    target: swapchain::SwapTarget,
+    index: u32,
+    kind: i32,
+) -> Result<u32, u32> {
+    if kind != 0 {
+        return Err(INVALID);
     }
-    if device(env, this.addr()).is_none() || swap != 0 {
-        return Outcome::Return(INVALID);
+    let buffer_id =
+        swapchain::chain(env, device_id, target).and_then(|chain| chain.back_buffer_at(index));
+    let Some(buffer_id) = buffer_id else {
+        return Err(INVALID);
+    };
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, buffer_id) else {
+        return Err(INVALID);
+    };
+    let pointer = r.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
     }
-    let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
-        .unwrap();
-    back_buffer_of(
-        env,
-        owner,
-        swapchain::SwapTarget::Implicit,
-        index,
-        kind,
-        output,
-    )
+    Ok(pointer)
 }
 pub(super) fn back_buffer_of(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device_id: Id,
     target: swapchain::SwapTarget,
     index: u32,
     kind: i32,
     output: GuestPtr<u32>,
-) -> Outcome {
-    if output.write(env.cpu, 0).is_err() || kind != 0 {
-        return Outcome::Return(INVALID);
+) -> ServiceOutcome {
+    if env.vm.mem_mut().write_u32(output.addr().into(), 0).is_err() {
+        return ServiceOutcome::Return(INVALID);
     }
-    let buffer_id =
-        swapchain::chain(env, device_id, target).and_then(|chain| chain.back_buffer_at(index));
-    let Some(buffer_id) = buffer_id else {
-        return Outcome::Return(INVALID);
+    let pointer = match back_buffer_of_op(env, device_id, target, index, kind) {
+        Ok(pointer) => pointer,
+        Err(code) => return ServiceOutcome::Return(code),
     };
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, buffer_id) else {
-        return Outcome::Return(INVALID);
-    };
-    let pointer = r.pointer;
-    if add_ref(env, pointer).is_none() {
-        return Outcome::Return(OUT_OF_MEMORY);
-    }
-    if output.write(env.cpu, pointer).is_err() {
+    if env
+        .vm
+        .mem_mut()
+        .write_u32(output.addr().into(), pointer)
+        .is_err()
+    {
         release(env, pointer);
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
-#[win32(d3d9,name="IDirect3DDevice9::CreateTexture",level=implement)]
-pub(super) fn create_texture(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+pub(super) fn create_texture_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
     width: u32,
     height: u32,
     levels: u32,
     usage: u32,
     format: u32,
     pool: i32,
-    output: GuestPtr<u32>,
-    shared: GuestPtr<u32>,
-) -> Outcome {
-    if output.write(env.cpu, 0).is_err() {
-        return Outcome::Return(INVALID);
+    shared: bool,
+) -> Result<(u32, Id, Vec<Target>), u32> {
+    if device(env, this).is_none() {
+        return Err(INVALID);
     }
-    if device(env, this.addr()).is_none() {
-        return Outcome::Return(INVALID);
-    }
-    // Software vertex processing does not apply to textures; the runtime
-    // accepts the flag in every pool.
     let usage = usage & !0x10;
-    if usage == 2 && pool == 0 && levels == 1 && shared.is_null() {
+    if usage == 2 && pool == 0 && levels == 1 && !shared {
         let device = com(env)
-            .identity::<Payload>(&env.sys.objects, this.addr())
+            .identity::<Payload>(&env.services.objects, this.into())
             .unwrap();
-        return Outcome::Return(
-            match depth::make(env, device, width, height, format, Kind::Texture) {
-                Ok((pointer, _)) => capabilities::put(env, output, pointer),
-                Err(error) => error,
-            },
-        );
+        let (pointer, _) = depth::make(env, device, width, height, format, Kind::Texture)?;
+        return Ok((pointer, device, Vec::new()));
     }
     let autogen = usage & AUTOGEN != 0;
-    // The runtime owns the generated sublevels: a system memory texture has
-    // none, and an application cannot ask for a particular chain length.
     if autogen && (pool == 2 || levels > 1) {
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     }
     let gpu = env.ext.get::<State>().gpu.as_ref();
     let backing = gpu
         .filter(|_| pool < 2)
         .and_then(|g| format::texture_storage(g, format, usage).map(|s| (g, s)));
-    if !shared.is_null()
+    if shared
         || !format::is_supported_texture(format)
         || !(0..=3).contains(&pool)
         || usage & !(1 | 0x200 | AUTOGEN) != 0
@@ -752,15 +822,13 @@ pub(super) fn create_texture(
         } else {
             "usage/pool or shared-handle combination is unsupported"
         };
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::CreateTexture",
             &format!("{reason}: format={format}, usage={usage:#x}, pool={pool}"),
         );
-        return Outcome::Return(UNAVAILABLE);
+        return Err(UNAVAILABLE);
     }
-    // Formats without generation keep the usage and get a single level, which
-    // CheckDeviceFormat announces as D3DOK_NOAUTOGEN.
     let levels = match &backing {
         Some((_, storage)) if autogen => u32::from(!storage.generates_mips()),
         _ => levels,
@@ -776,16 +844,14 @@ pub(super) fn create_texture(
         Height: height,
     };
     let Some((mut levels, len)) = level_layout(desc, levels) else {
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     };
-    // SYSTEMMEM/SCRATCH are guest storage, never sampleable GPU copies. The
-    // default and managed pools retain one texture with shared mip views.
     let mut initial_targets = Vec::new();
     if let Some((gpu, storage)) = backing {
         let target = match storage.allocate_texture(gpu, desc, levels.len() as u32) {
             Ok(t) => t,
             Err(e) => {
-                adv_abi::warn_unavailable(
+                adv_abi::warn_unavailable_service(
                     env,
                     "IDirect3DDevice9::CreateTexture",
                     &format!(
@@ -793,7 +859,10 @@ pub(super) fn create_texture(
                         levels.len()
                     ),
                 );
-                return gpu_error(e);
+                return Err(match gpu_error(e) {
+                    ServiceOutcome::Return(code) => code,
+                    _ => DEVICE_LOST,
+                });
             }
         };
         let provider = env.ext.get::<State>().provider;
@@ -809,33 +878,33 @@ pub(super) fn create_texture(
             match (provider.insert)(env.ext, view) {
                 Ok(surface) => levels[index].surface = Some(surface),
                 Err(_) => {
-                    adv_abi::warn_unavailable(
+                    adv_abi::warn_unavailable_service(
                         env,
                         "IDirect3DDevice9::CreateTexture",
                         "surface table is full",
                     );
                     remove_levels(env, &levels);
-                    return Outcome::Return(OUT_OF_MEMORY);
+                    return Err(OUT_OF_MEMORY);
                 }
             }
         }
     }
     let storage = if usage & 1 == 0 {
-        alloc(env, len)
+        alloc_storage(env, len)
     } else {
         Some(0)
     };
     let Some(storage) = storage else {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::CreateTexture",
             &format!("guest storage of {len} bytes"),
         );
         remove_levels(env, &levels);
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     };
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     let generated = autogen && levels.len() > 1;
     let Some((pointer, id)) = make(
@@ -861,18 +930,55 @@ pub(super) fn create_texture(
             auto_filter: 2,
         },
     ) else {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     };
-    if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
-        return Outcome::Return(INVALID);
-    }
     if generated
-        && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device)
+        && let Some(Payload::Device(d)) =
+            com(env).get_identity_mut(&mut env.services.objects, device)
     {
         d.stale_mips.insert(id.key(), false);
     }
-    targets::clear_initial(env, device, initial_targets)
+    Ok((pointer, device, initial_targets))
+}
+#[win32(d3d9,name="IDirect3DDevice9::CreateTexture",level=implement)]
+pub(super) fn create_texture(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    width: u32,
+    height: u32,
+    levels: u32,
+    usage: u32,
+    format: u32,
+    pool: i32,
+    output: GuestPtr<u32>,
+    shared: GuestPtr<u32>,
+) -> Outcome {
+    if output.write(env.cpu, 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let (pointer, device, initial_targets) = match env.with_service_env(|env| {
+        create_texture_op(
+            env,
+            this.addr(),
+            width,
+            height,
+            levels,
+            usage,
+            format,
+            pool,
+            !shared.is_null(),
+        )
+    }) {
+        Ok(created) => created,
+        Err(code) => return Outcome::Return(code),
+    };
+    if output.write(env.cpu, pointer).is_err() {
+        env.with_service_env(|env| release(env, pointer));
+        return Outcome::Return(INVALID);
+    }
+    crate::run_service_with(env, |env| {
+        targets::clear_initial(env, device, initial_targets)
+    })
 }
 /// A full 4096-square ARGB mip chain, the largest texture the caps advertise.
 const CHAIN_BYTES: u32 = 89_478_484;
@@ -917,18 +1023,21 @@ fn level_layout(desc: D3DSURFACE_DESC, count: u32) -> Option<(Vec<Level>, u32)> 
     }
     Some((levels, length))
 }
-fn remove_levels(env: &mut Env<'_>, levels: &[Level]) {
+fn remove_levels(env: &mut ServiceEnv<'_>, levels: &[Level]) {
     let provider = env.ext.get::<State>().provider;
     for surface in levels.iter().filter_map(|level| level.surface) {
-        let _ = (provider.remove)(env.ext, env.cpu, surface);
+        let _ = (provider.remove)(env.ext, env.vm.mem_mut(), surface);
     }
 }
 #[win32(d3d9,name="IDirect3DSurface9::GetDesc",level=implement)]
 fn surface_desc(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DSURFACE_DESC>) -> u32 {
-    let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Surface) else {
+    let Some(desc) = env.with_service_env(|env| {
+        resource(env, this.addr())
+            .filter(|r| r.kind == Kind::Surface)
+            .map(|r| r.desc)
+    }) else {
         return INVALID;
     };
-    let desc = r.desc;
     if output.write(env.cpu, desc).is_ok() {
         0
     } else {
@@ -942,28 +1051,32 @@ fn texture_desc(
     level: u32,
     output: GuestPtr<D3DSURFACE_DESC>,
 ) -> u32 {
-    let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
+    let Some(desc) = env.with_service_env(|env| {
+        resource(env, this.addr())
+            .filter(|r| r.kind == Kind::Texture)
+            .and_then(|r| r.public_levels().get(level as usize))
+            .map(|selected| selected.desc)
+    }) else {
         return INVALID;
     };
-    let Some(selected) = r.public_levels().get(level as usize) else {
-        return INVALID;
-    };
-    let desc = selected.desc;
     if output.write(env.cpu, desc).is_ok() {
         0
     } else {
         INVALID
     }
 }
-#[win32(d3d9,name="IDirect3DTexture9::GetLevelCount",level=implement)]
-fn texture_levels(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    resource(env, this.addr())
+pub(super) fn texture_levels_op(env: &ServiceEnv<'_>, this: u32) -> u32 {
+    resource(env, this)
         .filter(|r| r.kind == Kind::Texture)
         .map_or(0, |r| r.public_levels().len() as u32)
 }
-#[win32(d3d9,name="IDirect3DTexture9::SetLOD",level=implement)]
-fn texture_set_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: u32) -> u32 {
-    let Some(Payload::Resource(r)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+#[win32(d3d9,name="IDirect3DTexture9::GetLevelCount",level=implement)]
+pub(super) fn texture_levels(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
+    env.with_service_env(|env| texture_levels_op(env, this.addr()))
+}
+pub(super) fn texture_set_lod_op(env: &mut ServiceEnv<'_>, this: u32, lod: u32) -> u32 {
+    let Some(Payload::Resource(r)) =
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     else {
         return 0;
     };
@@ -974,11 +1087,18 @@ fn texture_set_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: u32) -> u32 {
     r.lod = lod.min((r.public_levels().len() as u32).saturating_sub(1));
     old
 }
-#[win32(d3d9,name="IDirect3DTexture9::GetLOD",level=implement)]
-fn texture_get_lod(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    resource(env, this.addr())
+#[win32(d3d9,name="IDirect3DTexture9::SetLOD",level=implement)]
+pub(super) fn texture_set_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: u32) -> u32 {
+    env.with_service_env(|env| texture_set_lod_op(env, this.addr(), lod))
+}
+pub(super) fn texture_get_lod_op(env: &ServiceEnv<'_>, this: u32) -> u32 {
+    resource(env, this)
         .filter(|r| r.kind == Kind::Texture && r.desc.Pool == 1)
         .map_or(0, |r| r.lod)
+}
+#[win32(d3d9,name="IDirect3DTexture9::GetLOD",level=implement)]
+pub(super) fn texture_get_lod(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
+    env.with_service_env(|env| texture_get_lod_op(env, this.addr()))
 }
 #[win32(d3d9,name="IDirect3DTexture9::LockRect",level=implement)]
 pub(super) fn texture_lock(
@@ -989,16 +1109,45 @@ pub(super) fn texture_lock(
     rectangle: GuestPtr<RECT>,
     flags: u32,
 ) -> Outcome {
-    if resource(env, this.addr())
-        .is_some_and(|r| dc::leased(env, r) || update_texture::reserved(env, r))
-    {
-        return Outcome::Return(INVALID);
+    let rect = if rectangle.is_null() {
+        None
+    } else {
+        match rectangle.read(env.cpu) {
+            Ok(rect) => Some(rect),
+            Err(_) => {
+                // Validate receiver/level/flags before reporting bad rect if needed;
+                // both fail with INVALID.
+                return Outcome::Return(INVALID);
+            }
+        }
+    };
+    crate::run_service_with(env, |env| {
+        texture_lock_op(
+            env,
+            this.addr(),
+            level,
+            readback::LockOutput::Win32(output),
+            rect,
+            flags,
+        )
+    })
+}
+pub(super) fn texture_lock_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    level: u32,
+    output: readback::LockOutput,
+    rectangle: Option<RECT>,
+    flags: u32,
+) -> ServiceOutcome {
+    if resource(env, this).is_some_and(|r| dc::leased(env, r) || update_texture::reserved(env, r)) {
+        return ServiceOutcome::Return(INVALID);
     }
-    let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
-        return Outcome::Return(INVALID);
+    let Some(r) = resource(env, this).filter(|r| r.kind == Kind::Texture) else {
+        return ServiceOutcome::Return(INVALID);
     };
     let Some(selected) = r.public_levels().get(level as usize).copied() else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let flags = if r.desc.Usage & 0x200 == 0 {
         flags & !0x2000
@@ -1013,22 +1162,16 @@ pub(super) fn texture_lock(
         || (flags & 0x2000 != 0
             && (r.desc.Usage & 0x200 == 0
                 || level != 0
-                || !rectangle.is_null()
+                || rectangle.is_some()
                 || flags & 0x10 != 0))
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    // Preserve GFX-SAMPLER-3 (draws while locked sample the last unlocked
-    // contents) and D3DLOCK_NO_DIRTY_UPDATE (writes without dirty marks must
-    // not overwrite deferred dirty pixels): flush pending dirty levels before
-    // granting locks on bound textures, resident read-only locks (which cannot
-    // coalesce with a new write and may be bound while locked), or writable
-    // NO_DIRTY_UPDATE locks, while keeping evicted unbound textures cold.
     if has_cpu_dirty_storage(r) && !locked(env, r) && r.levels.iter().any(|l| l.dirty.is_some()) {
-        let tex_id = com(env).identity::<Payload>(&env.sys.objects, this.addr());
+        let tex_id = com(env).identity::<Payload>(&env.services.objects, this.into());
         let is_bound = tex_id.is_some_and(|id| {
             matches!(
-                com(env).get_identity(&env.sys.objects, r.device),
+                com(env).get_identity(&env.services.objects, r.device),
                 Some(Payload::Device(d)) if {
                     let hot = d.hot.borrow();
                     hot.texture == Some(id) || hot.shaders.textures[1..].contains(&Some(id))
@@ -1038,37 +1181,35 @@ pub(super) fn texture_lock(
         let resident = r.levels.iter().all(|l| l.surface.is_some());
         if is_bound || (flags & 0x10 == 0 && flags & 0x8000 != 0) || (resident && flags & 0x10 != 0)
         {
-            let outcome = dirty::flush(env, this.addr());
+            let outcome = dirty::flush(env, this);
             return recording::follow(env, outcome, move |env| {
-                texture_lock(env, this, level, output, rectangle, flags)
+                texture_lock_op(env, this, level, output, rectangle, flags)
             });
         }
     }
-    let rect = if rectangle.is_null() {
-        Rect {
+    let rect = match rectangle {
+        None => Rect {
             x: 0,
             y: 0,
             w: selected.desc.Width,
             h: selected.desc.Height,
-        }
-    } else {
-        let Ok(rect) = rectangle.read(env.cpu) else {
-            return Outcome::Return(INVALID);
-        };
-        if rect.left < 0
-            || rect.top < 0
-            || rect.right <= rect.left
-            || rect.bottom <= rect.top
-            || rect.right as u32 > selected.desc.Width
-            || rect.bottom as u32 > selected.desc.Height
-        {
-            return Outcome::Return(INVALID);
-        }
-        Rect {
-            x: rect.left as u32,
-            y: rect.top as u32,
-            w: (rect.right - rect.left) as u32,
-            h: (rect.bottom - rect.top) as u32,
+        },
+        Some(rect) => {
+            if rect.left < 0
+                || rect.top < 0
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+                || rect.right as u32 > selected.desc.Width
+                || rect.bottom as u32 > selected.desc.Height
+            {
+                return ServiceOutcome::Return(INVALID);
+            }
+            Rect {
+                x: rect.left as u32,
+                y: rect.top as u32,
+                w: (rect.right - rect.left) as u32,
+                h: (rect.bottom - rect.top) as u32,
+            }
         }
     };
     if !format::valid_rect(
@@ -1077,31 +1218,22 @@ pub(super) fn texture_lock(
         selected.desc.Height,
         rect,
     ) {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Some(pitch) = format::pitch(selected.desc.Format, selected.desc.Width) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let Some(offset) = format::offset(selected.desc.Format, pitch, rect.x, rect.y) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let owner = r.device;
-    let storage = r.storage + selected.offset;
-    let bits = storage + offset;
-    if output
-        .write(
-            env.cpu,
-            D3DLOCKED_RECT {
-                Pitch: pitch as i32,
-                pBits: bits,
-            },
-        )
-        .is_err()
-    {
-        return Outcome::Return(INVALID);
+    let storage = r.storage + u64::from(selected.offset);
+    let bits = storage + u64::from(offset);
+    if !output.writable(env) {
+        return ServiceOutcome::Return(INVALID);
     }
     if let Some(Payload::Resource(r)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     {
         r.levels[level as usize].lock = Some(Lock {
             rectangle: rect,
@@ -1118,20 +1250,27 @@ pub(super) fn texture_lock(
             }
         }
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) {
+    if let Some(id) = com(env).identity::<Payload>(&env.services.objects, this.into()) {
         invalidate_hot_texture(env, id);
+    }
+    if let Err(code) = output.publish(env, pitch as i32, bits) {
+        drop_lock(env, this, level);
+        return ServiceOutcome::Return(code);
     }
     if flags & 0x10 == 0 {
         recording::invalidate_readback_destination(env, owner, storage);
     }
     #[cfg(feature = "d3d9-counters")]
     env.ext.get_mut::<State>().frames.mapped(flags & 0x10 != 0);
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 #[win32(d3d9,name="IDirect3DTexture9::UnlockRect",level=implement)]
 pub(super) fn texture_unlock(env: &mut Env<'_>, this: GuestPtr<()>, level: u32) -> Outcome {
-    if resource(env, this.addr()).is_some_and(|r| dc::leased(env, r)) {
-        return Outcome::Return(INVALID);
+    crate::run_service_with(env, |env| texture_unlock_op(env, this.addr(), level))
+}
+pub(super) fn texture_unlock_op(env: &mut ServiceEnv<'_>, this: u32, level: u32) -> ServiceOutcome {
+    if resource(env, this).is_some_and(|r| dc::leased(env, r)) {
+        return ServiceOutcome::Return(INVALID);
     }
     texture_unlock_internal(env, this, level)
 }
@@ -1141,18 +1280,18 @@ pub(super) fn has_cpu_dirty_storage(r: &Resource) -> bool {
         && (r.desc.Pool == 1 || (r.desc.Pool == 0 && r.desc.Usage & 0x200 != 0))
 }
 pub(super) fn texture_unlock_internal(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+    env: &mut ServiceEnv<'_>,
+    this: u32,
     level: u32,
-) -> Outcome {
-    if resource(env, this.addr()).is_some_and(|r| update_texture::reserved(env, r)) {
-        return Outcome::Return(INVALID);
+) -> ServiceOutcome {
+    if resource(env, this).is_some_and(|r| update_texture::reserved(env, r)) {
+        return ServiceOutcome::Return(INVALID);
     }
-    let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
-        return Outcome::Return(INVALID);
+    let Some(r) = resource(env, this).filter(|r| r.kind == Kind::Texture) else {
+        return ServiceOutcome::Return(INVALID);
     };
     let Some(selected) = r.public_levels().get(level as usize).copied() else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let owner = r.device;
     let dirty_capable = has_cpu_dirty_storage(r);
@@ -1161,26 +1300,27 @@ pub(super) fn texture_unlock_internal(
         // texture level succeeds. Invalid interfaces/levels still fail above.
         if dirty_capable
             && r.levels.iter().any(|l| l.dirty.is_some())
-            && let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
+            && let Some(id) = com(env).identity::<Payload>(&env.services.objects, this.into())
         {
             dirty::mark_pending(env, owner, id);
         }
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     if !lock.ready {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let mut has_dirty = false;
     if let Some(Payload::Resource(r)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     {
         r.levels[level as usize].lock = None;
         has_dirty = dirty_capable && r.levels.iter().any(|l| l.dirty.is_some());
     }
-    if has_dirty && let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) {
+    if has_dirty && let Some(id) = com(env).identity::<Payload>(&env.services.objects, this.into())
+    {
         dirty::mark_pending(env, owner, id);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetTexture",level=state)]
 pub(super) fn set_texture(
@@ -1189,58 +1329,65 @@ pub(super) fn set_texture(
     stage: u32,
     texture: GuestPtr<()>,
 ) -> Outcome {
+    crate::run_service_with(env, |env| {
+        set_texture_op(env, this.addr(), stage, texture.addr())
+    })
+}
+pub(super) fn set_texture_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    stage: u32,
+    texture: u32,
+) -> ServiceOutcome {
     let Some(device) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
-        .filter(|_| super::device(env, this.addr()).is_some())
+        .identity::<Payload>(&env.services.objects, this.into())
+        .filter(|_| super::device(env, this).is_some())
     else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if super::programmable::sampler_slot(stage).is_none() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    if !texture.is_null()
-        && let Some(tex_id) = com(env).identity::<Payload>(&env.sys.objects, texture.addr())
-        && resource(env, texture.addr()).is_some_and(|r| {
+    if texture != 0
+        && let Some(tex_id) = com(env).identity::<Payload>(&env.services.objects, texture.into())
+        && resource(env, texture).is_some_and(|r| {
             r.kind == Kind::Texture
-                && ((r.desc.Pool == 1 && residency::cold(env, texture.addr()))
+                && ((r.desc.Pool == 1 && residency::cold(env, texture))
                     || dirty::needs_flush(env, tex_id, r))
         })
     {
-        let Some(r) = resource(env, texture.addr()).filter(|r| r.device == device) else {
-            return Outcome::Return(INVALID);
+        let Some(r) = resource(env, texture).filter(|r| r.device == device) else {
+            return ServiceOutcome::Return(INVALID);
         };
         // Binding a CPU-locked texture is valid. Unlock or DC release flushes it;
         // draws in between sample the last uploaded contents.
         if !locked(env, r) {
-            let restored = residency::ensure(env, texture.addr());
+            let restored = residency::ensure(env, texture);
             if restored != 0 {
-                return Outcome::Return(restored);
+                return ServiceOutcome::Return(restored);
             }
-            let outcome = dirty::flush(env, texture.addr());
-            return texture_restored(env, this.addr(), stage, texture.addr(), outcome);
+            let outcome = dirty::flush(env, texture);
+            return texture_restored(env, this, stage, texture, outcome);
         }
     }
-    Outcome::Return(set_texture_binding(env, this, stage, texture))
+    ServiceOutcome::Return(set_texture_binding(env, this, stage, texture))
 }
 fn texture_restored(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: u32,
     stage: u32,
     texture: u32,
-    outcome: Outcome,
-) -> Outcome {
+    outcome: ServiceOutcome,
+) -> ServiceOutcome {
     match outcome {
-        Outcome::Return(0) => Outcome::Return(set_texture_binding(
-            env,
-            GuestPtr::new(device),
-            stage,
-            GuestPtr::new(texture),
-        )),
-        Outcome::Block {
+        ServiceOutcome::Return(0) => {
+            ServiceOutcome::Return(set_texture_binding(env, device, stage, texture))
+        }
+        ServiceOutcome::Block {
             wait,
             then,
             allow_time_skip,
-        } => Outcome::Block {
+        } => ServiceOutcome::Block {
             wait,
             allow_time_skip,
             then: Box::new(move |env, resume| {
@@ -1251,8 +1398,8 @@ fn texture_restored(
         other => other,
     }
 }
-pub(super) fn is_texture_clean(env: &Env<'_>, pointer: u32) -> bool {
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+pub(super) fn is_texture_clean(env: &ServiceEnv<'_>, pointer: u32) -> bool {
+    let Some(id) = com(env).identity::<Payload>(&env.services.objects, pointer.into()) else {
         return false;
     };
     resource(env, pointer).is_some_and(|r| {
@@ -1267,31 +1414,26 @@ pub(super) fn is_texture_clean(env: &Env<'_>, pointer: u32) -> bool {
         }
     })
 }
-pub(super) fn invalidate_hot_texture(env: &Env<'_>, id: Id) {
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+pub(super) fn invalidate_hot_texture(env: &ServiceEnv<'_>, id: Id) {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
         return;
     };
     let device_id = r.device;
     let pointer = r.container.map_or(r.pointer, |c| {
         com(env)
-            .get_identity(&env.sys.objects, c)
+            .get_identity(&env.services.objects, c)
             .and_then(|p| match p {
                 Payload::Resource(parent) => Some(parent.pointer),
                 _ => None,
             })
             .unwrap_or(r.pointer)
     });
-    if let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device_id) {
+    if let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, device_id) {
         d.hot.borrow_mut().clear_texture_clean(pointer);
     }
 }
-fn set_texture_binding(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    stage: u32,
-    texture: GuestPtr<()>,
-) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+fn set_texture_binding(env: &mut ServiceEnv<'_>, this: u32, stage: u32, texture: u32) -> u32 {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
     let Some(slot) = super::programmable::sampler_slot(stage) else {
@@ -1306,31 +1448,30 @@ fn set_texture_binding(
         }
     };
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
-    let candidate = if texture.is_null() {
+    let candidate = if texture == 0 {
         None
     } else {
-        let Some(id) = com(env).identity::<Payload>(&env.sys.objects, texture.addr()) else {
+        let Some(id) = com(env).identity::<Payload>(&env.services.objects, texture.into()) else {
             return INVALID;
         };
         Some(id)
     };
     if d.recording.is_none() && old == candidate {
-        if !texture.is_null() {
+        if texture != 0 {
             let hot = Rc::clone(&d.hot);
-            if is_texture_clean(env, texture.addr()) {
-                hot.borrow_mut()
-                    .set_texture_slot(slot, texture.addr(), true);
+            if is_texture_clean(env, texture) {
+                hot.borrow_mut().set_texture_slot(slot, texture, true);
             }
         }
         return 0;
     }
-    let (new, new_ptr) = if texture.is_null() {
+    let (new, new_ptr) = if texture == 0 {
         (None, 0)
     } else {
         let Some(Payload::Resource(r)) =
-            candidate.and_then(|id| com(env).get_identity(&env.sys.objects, id))
+            candidate.and_then(|id| com(env).get_identity(&env.services.objects, id))
         else {
             return INVALID;
         };
@@ -1346,7 +1487,7 @@ fn set_texture_binding(
     }
     if old == new {
         if new_ptr != 0 && is_texture_clean(env, new_ptr) {
-            device(env, this.addr())
+            device(env, this)
                 .unwrap()
                 .hot
                 .borrow_mut()
@@ -1355,32 +1496,30 @@ fn set_texture_binding(
         return 0;
     }
     if let Some(id) = new
-        && !com(env).retain_internal(&mut env.sys.objects, id)
+        && !com(env).retain_internal(&mut env.services.objects, id)
     {
         return OUT_OF_MEMORY;
     }
     let clean = new_ptr != 0 && is_texture_clean(env, new_ptr);
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
+    if let Some(Payload::Device(d)) =
+        com(env).get_identity_mut(&mut env.services.objects, device_id)
+    {
         d.hot.borrow_mut().bind_texture(slot, new, new_ptr, clean);
     }
     if let Some(id) = old
-        && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id)
+        && let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, id)
     {
         super::destroy(env, dead);
     }
     0
 }
 
-#[win32(d3d9,name="IDirect3DDevice9::GetTexture",level=implement)]
-fn get_texture(env: &mut Env<'_>, this: GuestPtr<()>, stage: u32, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
+pub(super) fn get_texture_op(env: &mut ServiceEnv<'_>, this: u32, stage: u32) -> Result<u32, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
     };
     let Some(slot) = super::programmable::sampler_slot(stage) else {
-        return INVALID;
+        return Err(INVALID);
     };
     let Some(id) = ({
         let hot = d.hot.borrow();
@@ -1390,59 +1529,84 @@ fn get_texture(env: &mut Env<'_>, this: GuestPtr<()>, stage: u32, output: GuestP
             hot.shaders.textures[slot]
         }
     }) else {
-        return 0;
+        return Ok(0);
     };
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return INVALID;
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
+        return Err(INVALID);
     };
     let pointer = r.pointer;
     if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
+
+#[win32(d3d9,name="IDirect3DDevice9::GetTexture",level=implement)]
+fn get_texture(env: &mut Env<'_>, this: GuestPtr<()>, stage: u32, output: GuestPtr<u32>) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match env.with_service_env(|env| get_texture_op(env, this.addr(), stage)) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
+    if pointer == 0 {
+        return 0;
     }
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
 }
 
 pub(super) const NOT_FOUND: u32 = 0x88760866;
-const MORE_DATA: u32 = 0x88760867;
+pub(super) const MORE_DATA: u32 = 0x88760867;
 
 #[derive(Default)]
 pub(super) struct Common {
-    private: BTreeMap<Iid, PrivateData>,
+    pub(super) private: BTreeMap<Iid, PrivateData>,
     priority: u32,
 }
 #[derive(Clone)]
-enum PrivateData {
+pub(super) enum PrivateData {
     Bytes(Vec<u8>),
     Unknown(u32),
+    Unknown64(u64),
 }
-fn common<'a>(env: &'a Env<'_>, pointer: u32) -> Option<(&'a Common, i32)> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+pub(super) fn common<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<(&'a Common, i32)> {
+    match com(env).get::<Payload>(&env.services.objects, pointer.into())? {
         Payload::Resource(r) => Some((&r.common, r.desc.Pool)),
         Payload::Buffer(b) => Some((&b.common, b.pool)),
         _ => None,
     }
 }
-fn common_mut<'a>(env: &'a mut Env<'_>, pointer: u32) -> Option<(&'a mut Common, i32)> {
-    match com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)? {
+pub(super) fn common_mut<'a>(
+    env: &'a mut ServiceEnv<'_>,
+    pointer: u32,
+) -> Option<(&'a mut Common, i32)> {
+    match com(env).get_mut::<Payload>(&mut env.services.objects, pointer.into())? {
         Payload::Resource(r) => Some((&mut r.common, r.desc.Pool)),
         Payload::Buffer(b) => Some((&mut b.common, b.pool)),
         _ => None,
     }
 }
-pub(super) fn destroy_common(env: &mut Env<'_>, common: Common) {
+pub(super) fn destroy_common(env: &mut ServiceEnv<'_>, common: Common) {
     for value in common.private.into_values() {
-        if let PrivateData::Unknown(pointer) = value {
-            env.ext.get_mut::<State>().private_releases.push(pointer);
+        match value {
+            PrivateData::Unknown(pointer) => {
+                env.ext.get_mut::<State>().private_releases.push(pointer);
+            }
+            PrivateData::Unknown64(pointer) => {
+                env.ext.get_mut::<State>().private_releases64.push(pointer);
+            }
+            PrivateData::Bytes(_) => {}
         }
     }
 }
 // Destruction can happen in a binding transfer or after an asynchronous copy.
 // Complete guest releases at that operation's ABI boundary, outside host borrows.
-pub(super) fn finish_private_releases(env: &mut Env<'_>, outcome: Outcome) -> Outcome {
+pub(super) fn finish_private_releases_win32(env: &mut Env<'_>, outcome: Outcome) -> Outcome {
     match outcome {
         Outcome::Call {
             target,
@@ -1457,7 +1621,7 @@ pub(super) fn finish_private_releases(env: &mut Env<'_>, outcome: Outcome) -> Ou
             unwindable,
             then: Box::new(move |env, resume| {
                 let outcome = then(env, resume);
-                finish_private_releases(env, outcome)
+                finish_private_releases_win32(env, outcome)
             }),
         },
         Outcome::Block {
@@ -1469,22 +1633,110 @@ pub(super) fn finish_private_releases(env: &mut Env<'_>, outcome: Outcome) -> Ou
             allow_time_skip,
             then: Box::new(move |env, resume| {
                 let outcome = then(env, resume);
-                finish_private_releases(env, outcome)
+                finish_private_releases_win32(env, outcome)
             }),
         },
         Outcome::Defer { then } => Outcome::defer(move |env| {
             let outcome = then(env);
-            finish_private_releases(env, outcome)
+            finish_private_releases_win32(env, outcome)
         }),
         outcome => {
             let Some(pointer) = env.ext.get_mut::<State>().private_releases.pop() else {
                 return outcome;
             };
             unknown_call(env, pointer, 2, move |env| {
+                finish_private_releases_win32(env, outcome)
+            })
+        }
+    }
+}
+pub(super) fn finish_private_releases(
+    env: &mut ServiceEnv<'_>,
+    outcome: ServiceOutcome,
+) -> ServiceOutcome {
+    match outcome {
+        ServiceOutcome::Call {
+            target,
+            abi,
+            args,
+            then,
+        } => ServiceOutcome::Call {
+            target,
+            abi,
+            args,
+            then: Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                finish_private_releases(env, outcome)
+            }),
+        },
+        ServiceOutcome::Block {
+            wait,
+            then,
+            allow_time_skip,
+        } => ServiceOutcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                finish_private_releases(env, outcome)
+            }),
+        },
+        ServiceOutcome::Defer { then } => ServiceOutcome::defer(move |env| {
+            let outcome = then(env);
+            finish_private_releases(env, outcome)
+        }),
+        outcome => {
+            if env.is_64() {
+                let Some(pointer) = env.ext.get_mut::<State>().private_releases64.pop() else {
+                    return outcome;
+                };
+                return unknown_call_service(env, pointer, 2, move |env| {
+                    finish_private_releases(env, outcome)
+                });
+            }
+            let Some(pointer) = env.ext.get_mut::<State>().private_releases.pop() else {
+                return outcome;
+            };
+            unknown_call_service(env, u64::from(pointer), 2, move |env| {
                 finish_private_releases(env, outcome)
             })
         }
     }
+}
+fn unknown_call_service(
+    env: &mut ServiceEnv<'_>,
+    pointer: u64,
+    slot: u32,
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let target = if env.is_64() {
+        env.vm
+            .mem()
+            .read_u64(pointer)
+            .and_then(|table| env.vm.mem().read_u64(table + u64::from(slot) * 8))
+    } else {
+        env.vm
+            .mem()
+            .read_u32(pointer)
+            .and_then(|table| {
+                env.vm
+                    .mem()
+                    .read_u32(u64::from(table) + u64::from(slot) * 4)
+            })
+            .map(u64::from)
+    };
+    let Ok(target) = target else {
+        return ServiceOutcome::Return(INVALID);
+    };
+    if target == 0 {
+        return ServiceOutcome::Return(INVALID);
+    }
+    ServiceOutcome::call(
+        target,
+        adv_machine::CallAbi::Windows,
+        [pointer],
+        move |env, _| then(env),
+    )
 }
 fn unknown_call(
     env: &mut Env<'_>,
@@ -1559,7 +1811,7 @@ fn set_private(
     let Ok(guid) = guid.read(env.cpu) else {
         return Outcome::Return(INVALID);
     };
-    if common(env, this.addr()).is_none() {
+    if env.with_service_env(|env| common(env, this.addr()).is_none()) {
         return Outcome::Return(INVALID);
     }
     if flags & !1 != 0 {
@@ -1589,13 +1841,17 @@ fn set_private(
     }
 }
 fn store_private(env: &mut Env<'_>, pointer: u32, guid: Iid, value: PrivateData) -> Outcome {
-    let Some((common, _)) = common_mut(env, pointer) else {
+    let inserted = env.with_service_env(|env| {
+        let (common, _) = common_mut(env, pointer)?;
+        Some(common.private.insert(guid, value.clone()))
+    });
+    let Some(old) = inserted else {
         if let PrivateData::Unknown(pointer) = value {
             return unknown_call(env, pointer, 2, |_| Outcome::Return(INVALID));
         }
         return Outcome::Return(INVALID);
     };
-    if let Some(PrivateData::Unknown(old)) = common.private.insert(guid, value) {
+    if let Some(PrivateData::Unknown(old)) = old {
         unknown_call(env, old, 2, |_| Outcome::Return(0))
     } else {
         Outcome::Return(0)
@@ -1612,10 +1868,13 @@ fn get_private(
     let Ok(guid) = guid.read(env.cpu) else {
         return Outcome::Return(INVALID);
     };
-    let Some((common, _)) = common(env, this.addr()) else {
+    let Some(value) = env.with_service_env(|env| {
+        let (common, _) = common(env, this.addr())?;
+        Some(common.private.get(&guid).cloned())
+    }) else {
         return Outcome::Return(INVALID);
     };
-    let Some(value) = common.private.get(&guid).cloned() else {
+    let Some(value) = value else {
         return Outcome::Return(NOT_FOUND);
     };
     let Ok(capacity) = size.read(env.cpu) else {
@@ -1624,6 +1883,7 @@ fn get_private(
     let needed = match &value {
         PrivateData::Bytes(bytes) => bytes.len() as u32,
         PrivateData::Unknown(_) => 4,
+        PrivateData::Unknown64(_) => 8,
     };
     if size.write(env.cpu, needed).is_err() {
         return Outcome::Return(INVALID);
@@ -1650,6 +1910,7 @@ fn get_private(
             }
             unknown_call(env, pointer, 1, |_| Outcome::Return(0))
         }
+        PrivateData::Unknown64(_) => Outcome::Return(INVALID),
     }
 }
 #[win32(d3d9, name = "IDirect3DResource9::FreePrivateData", level = implement)]
@@ -1657,20 +1918,22 @@ fn free_private(env: &mut Env<'_>, this: GuestPtr<()>, guid: GuestPtr<Iid>) -> O
     let Ok(guid) = guid.read(env.cpu) else {
         return Outcome::Return(INVALID);
     };
-    let Some((common, _)) = common_mut(env, this.addr()) else {
+    let Some(removed) = env.with_service_env(|env| {
+        let (common, _) = common_mut(env, this.addr())?;
+        Some(common.private.remove(&guid))
+    }) else {
         return Outcome::Return(INVALID);
     };
-    match common.private.remove(&guid) {
+    match removed {
         Some(PrivateData::Unknown(pointer)) => {
             unknown_call(env, pointer, 2, |_| Outcome::Return(0))
         }
-        Some(PrivateData::Bytes(_)) => Outcome::Return(0),
+        Some(PrivateData::Bytes(_) | PrivateData::Unknown64(_)) => Outcome::Return(0),
         None => Outcome::Return(NOT_FOUND),
     }
 }
-#[win32(d3d9, name = "IDirect3DResource9::SetPriority", level = implement)]
-fn set_priority(env: &mut Env<'_>, this: GuestPtr<()>, priority: u32) -> u32 {
-    let Some((common, pool)) = common_mut(env, this.addr()) else {
+pub(super) fn set_priority_op(env: &mut ServiceEnv<'_>, this: u32, priority: u32) -> u32 {
+    let Some((common, pool)) = common_mut(env, this) else {
         return 0;
     };
     if pool == 0 {
@@ -1678,29 +1941,36 @@ fn set_priority(env: &mut Env<'_>, this: GuestPtr<()>, priority: u32) -> u32 {
     }
     std::mem::replace(&mut common.priority, priority)
 }
-#[win32(d3d9, name = "IDirect3DResource9::GetPriority", level = implement)]
-fn get_priority(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    common(env, this.addr()).map_or(
+#[win32(d3d9, name = "IDirect3DResource9::SetPriority", level = implement)]
+pub(super) fn set_priority(env: &mut Env<'_>, this: GuestPtr<()>, priority: u32) -> u32 {
+    env.with_service_env(|env| set_priority_op(env, this.addr(), priority))
+}
+pub(super) fn get_priority_op(env: &ServiceEnv<'_>, this: u32) -> u32 {
+    common(env, this).map_or(
         0,
         |(common, pool)| if pool == 0 { 0 } else { common.priority },
     )
 }
+#[win32(d3d9, name = "IDirect3DResource9::GetPriority", level = implement)]
+pub(super) fn get_priority(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
+    env.with_service_env(|env| get_priority_op(env, this.addr()))
+}
 #[win32(d3d9, name = "IDirect3DResource9::PreLoad", level = implement)]
-fn preload(_env: &mut Env<'_>, _this: GuestPtr<()>) {}
-#[win32(d3d9, name = "IDirect3DBaseTexture9::SetAutoGenFilterType", level = implement)]
-fn set_auto_filter(env: &mut Env<'_>, this: GuestPtr<()>, filter: i32) -> u32 {
-    if resource(env, this.addr()).is_none_or(|r| r.kind != Kind::Texture) {
+pub(super) fn preload(_env: &mut Env<'_>, _this: GuestPtr<()>) {}
+pub(super) fn set_auto_filter_op(env: &mut ServiceEnv<'_>, this: u32, filter: i32) -> u32 {
+    if resource(env, this).is_none_or(|r| r.kind != Kind::Texture) {
         return INVALID;
     }
     if !matches!(filter, 1 | 2) {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DBaseTexture9::SetAutoGenFilterType",
             "autogenerated mipmaps support POINT and LINEAR filtering",
         );
         return UNAVAILABLE;
     }
-    let Some(Payload::Resource(r)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+    let Some(Payload::Resource(r)) =
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     else {
         return INVALID;
     };
@@ -1709,70 +1979,80 @@ fn set_auto_filter(env: &mut Env<'_>, this: GuestPtr<()>, filter: i32) -> u32 {
         let device = r.device;
         if r.desc.Usage & AUTOGEN != 0 && r.levels.len() > 1 {
             let id = com(env)
-                .identity::<Payload>(&env.sys.objects, this.addr())
+                .identity::<Payload>(&env.services.objects, this.into())
                 .unwrap();
             mark_mips(env, device, id, true);
         }
     }
     0
 }
-#[win32(d3d9, name = "IDirect3DBaseTexture9::GetAutoGenFilterType", level = implement)]
-fn get_auto_filter(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
-    resource(env, this.addr())
+#[win32(d3d9, name = "IDirect3DBaseTexture9::SetAutoGenFilterType", level = implement)]
+pub(super) fn set_auto_filter(env: &mut Env<'_>, this: GuestPtr<()>, filter: i32) -> u32 {
+    env.with_service_env(|env| set_auto_filter_op(env, this.addr(), filter))
+}
+pub(super) fn get_auto_filter_op(env: &ServiceEnv<'_>, this: u32) -> i32 {
+    resource(env, this)
         .filter(|r| r.kind == Kind::Texture)
         .map_or(0, |r| r.auto_filter)
 }
-#[win32(d3d9, name = "IDirect3DBaseTexture9::GenerateMipSubLevels", level = implement)]
-fn generate_mips(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
-    let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
-        return Outcome::Return(INVALID);
+#[win32(d3d9, name = "IDirect3DBaseTexture9::GetAutoGenFilterType", level = implement)]
+pub(super) fn get_auto_filter(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
+    env.with_service_env(|env| get_auto_filter_op(env, this.addr()))
+}
+pub(super) fn generate_mips_op(env: &mut ServiceEnv<'_>, this: u32) -> ServiceOutcome {
+    let Some(r) = resource(env, this).filter(|r| r.kind == Kind::Texture) else {
+        return ServiceOutcome::Return(INVALID);
     };
     if r.desc.Usage & AUTOGEN == 0 || r.levels.len() <= 1 {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
-        return Outcome::Return(INVALID);
+    let Some(id) = com(env).identity::<Payload>(&env.services.objects, this.into()) else {
+        return ServiceOutcome::Return(INVALID);
     };
     // Uploading level zero generates its sublevels.
     if !locked(env, r) && dirty::needs_flush(env, id, r) {
-        return dirty::flush(env, this.addr());
+        return dirty::flush(env, this);
     }
     level_zero_written(env, id)
 }
+#[win32(d3d9, name = "IDirect3DBaseTexture9::GenerateMipSubLevels", level = implement)]
+pub(super) fn generate_mips(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
+    crate::run_service_with(env, |env| generate_mips_op(env, this.addr()))
+}
 /// Derive the sublevels of an AUTOGENMIPMAP texture after its level zero
 /// received new contents. Other resources have nothing to derive.
-pub(super) fn level_zero_written(env: &mut Env<'_>, id: Id) -> Outcome {
-    match com(env).get_identity(&env.sys.objects, id) {
+pub(super) fn level_zero_written(env: &mut ServiceEnv<'_>, id: Id) -> ServiceOutcome {
+    match com(env).get_identity(&env.services.objects, id) {
         Some(Payload::Resource(r)) if r.desc.Usage & AUTOGEN != 0 && r.levels.len() > 1 => {
             mark_mips(env, r.device, id, false);
             let outcome = generate_next(env, id, 1);
             derived(env, id, outcome)
         }
-        _ => Outcome::Return(0),
+        _ => ServiceOutcome::Return(0),
     }
 }
-fn mark_mips(env: &mut Env<'_>, device: Id, id: Id, stale: bool) {
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device)
+fn mark_mips(env: &mut ServiceEnv<'_>, device: Id, id: Id, stale: bool) {
+    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, device)
         && let Some(flag) = d.stale_mips.get_mut(&id.key())
     {
         *flag = stale;
     }
 }
 /// After a failure the sublevels are stale, so level zero uploads again.
-fn derived(env: &mut Env<'_>, id: Id, outcome: Outcome) -> Outcome {
+fn derived(env: &mut ServiceEnv<'_>, id: Id, outcome: ServiceOutcome) -> ServiceOutcome {
     match outcome {
-        Outcome::Return(error) if error != 0 => {
-            if let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) {
+        ServiceOutcome::Return(error) if error != 0 => {
+            if let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) {
                 mark_mips(env, r.device, id, true);
             }
             dirty::retry_level_zero(env, id);
-            Outcome::Return(error)
+            ServiceOutcome::Return(error)
         }
-        Outcome::Block {
+        ServiceOutcome::Block {
             wait,
             then,
             allow_time_skip,
-        } => Outcome::Block {
+        } => ServiceOutcome::Block {
             wait,
             allow_time_skip,
             then: Box::new(move |env, resume| {
@@ -1783,22 +2063,22 @@ fn derived(env: &mut Env<'_>, id: Id, outcome: Outcome) -> Outcome {
         other => other,
     }
 }
-fn generate_next(env: &mut Env<'_>, id: Id, index: usize) -> Outcome {
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return Outcome::Return(INVALID);
+fn generate_next(env: &mut ServiceEnv<'_>, id: Id, index: usize) -> ServiceOutcome {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
+        return ServiceOutcome::Return(INVALID);
     };
     let Some(level) = r.levels.get(index) else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     let provider = env.ext.get::<State>().provider;
     let Some(source) = r.levels[index - 1]
         .surface
         .and_then(|s| (provider.target)(env.ext, s))
     else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let Some(destination) = level.surface.and_then(|s| (provider.target)(env.ext, s)) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let owner = r.device;
     // Level zero normally exposes the whole chain to samplers. Narrow it
@@ -1829,14 +2109,19 @@ fn generate_next(env: &mut Env<'_>, id: Id, index: usize) -> Outcome {
     let outcome = dispatch(env, owner, operation);
     generated(env, id, index, outcome)
 }
-fn generated(env: &mut Env<'_>, id: Id, index: usize, outcome: Outcome) -> Outcome {
+fn generated(
+    env: &mut ServiceEnv<'_>,
+    id: Id,
+    index: usize,
+    outcome: ServiceOutcome,
+) -> ServiceOutcome {
     match outcome {
-        Outcome::Return(0) => generate_next(env, id, index + 1),
-        Outcome::Block {
+        ServiceOutcome::Return(0) => generate_next(env, id, index + 1),
+        ServiceOutcome::Block {
             wait,
             then,
             allow_time_skip,
-        } => Outcome::Block {
+        } => ServiceOutcome::Block {
             wait,
             allow_time_skip,
             then: Box::new(move |env, resume| {
@@ -1918,82 +2203,86 @@ mod tests {
             thunk: 0,
         };
         let (_, device, _, original) = super::super::tests::setup(&mut env);
-        if let Some(Some(dead)) = com(&env).release_internal(&mut env.sys.objects, original) {
-            super::super::destroy(&mut env, dead);
+        let c = env.ext.get::<State>().com;
+        if let Some(Some(dead)) = c.release_internal(&mut env.sys.objects, original) {
+            env.with_service_env(|e| super::super::destroy(e, dead));
         }
-        let (texture, identity) = make(
-            &mut env,
-            Resource {
-                pointer: 0,
-                device,
-                kind: Kind::Texture,
-                desc: D3DSURFACE_DESC {
-                    Width: 2,
-                    Height: 2,
-                    Pool: 1,
-                    Type: 1,
-                    Format: 21,
-                    ..D3DSURFACE_DESC::default()
-                },
-                depth: None,
-                surface: None,
-                storage: 0,
-                owns_surface: false,
-                back_buffer: None,
-                lockable: false,
-                lock: None,
-                offscreen_shadow: None,
-                container: None,
-                levels: level_layout(
-                    D3DSURFACE_DESC {
-                        Width: 2,
-                        Height: 2,
-                        Pool: 1,
-                        Type: 1,
-                        Format: 21,
-                        ..D3DSURFACE_DESC::default()
+        let (texture, identity) = env
+            .with_service_env(|e| {
+                make(
+                    e,
+                    Resource {
+                        pointer: 0,
+                        device,
+                        kind: Kind::Texture,
+                        desc: D3DSURFACE_DESC {
+                            Width: 2,
+                            Height: 2,
+                            Pool: 1,
+                            Type: 1,
+                            Format: 21,
+                            ..D3DSURFACE_DESC::default()
+                        },
+                        depth: None,
+                        surface: None,
+                        storage: 0,
+                        owns_surface: false,
+                        back_buffer: None,
+                        lockable: false,
+                        lock: None,
+                        offscreen_shadow: None,
+                        container: None,
+                        levels: level_layout(
+                            D3DSURFACE_DESC {
+                                Width: 2,
+                                Height: 2,
+                                Pool: 1,
+                                Type: 1,
+                                Format: 21,
+                                ..D3DSURFACE_DESC::default()
+                            },
+                            1,
+                        )
+                        .unwrap()
+                        .0,
+                        level: 0,
+                        lod: 0,
+                        common: resources::Common::default(),
+                        auto_filter: 2,
                     },
-                    1,
                 )
-                .unwrap()
-                .0,
-                level: 0,
-                lod: 0,
-                common: resources::Common::default(),
-                auto_filter: 2,
-            },
-        )
-        .unwrap();
-        let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+            })
+            .unwrap();
+        let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
         let count = env.sys.objects.object_count();
         assert_eq!(
             texture_surface(&mut env, GuestPtr::new(texture), 0, GuestPtr::new(0)),
             INVALID
         );
         assert_eq!(env.sys.objects.object_count(), count);
-        assert_eq!(add_ref(&mut env, texture), Some(2));
+        assert_eq!(env.with_service_env(|e| add_ref(e, texture)), Some(2));
         assert_eq!(
             texture_surface(&mut env, GuestPtr::new(texture), 0, output),
             OUT_OF_MEMORY
         );
         assert_eq!(output.read(env.cpu).unwrap(), 0);
-        assert_eq!(com(&env).references(&env.sys.objects, identity), Some(2));
-        assert_eq!(release(&mut env, texture), 1);
+        assert_eq!(c.references(&env.sys.objects, identity), Some(2));
+        assert_eq!(env.with_service_env(|e| release(e, texture)), 1);
         assert_eq!(
             texture_surface(&mut env, GuestPtr::new(texture), 0, output),
             0
         );
         let surface = output.read(env.cpu).unwrap();
-        let level = com(&env)
-            .identity::<Payload>(&env.sys.objects, surface)
+        let level = c
+            .identity::<Payload>(&env.sys.objects, surface.into())
             .unwrap();
-        assert_eq!(binding_owner(&env, level), identity);
-        assert_eq!(com(&env).references(&env.sys.objects, level), Some(0));
-        assert_eq!(add_ref(&mut env, surface), None);
-        assert_eq!(release(&mut env, surface), 1);
-        assert_eq!(release(&mut env, texture), 0);
-        assert!(com(&env).get_identity(&env.sys.objects, level).is_none());
-        assert!(com(&env).get_identity(&env.sys.objects, identity).is_none());
+        assert_eq!(env.with_service_env(|e| binding_owner(e, level)), identity);
+        assert_eq!(c.references(&env.sys.objects, level), Some(0));
+        assert_eq!(env.with_service_env(|e| add_ref(e, surface)), None);
+        assert_eq!(env.with_service_env(|e| release(e, surface)), 1);
+        assert_eq!(env.with_service_env(|e| release(e, texture)), 0);
+        assert!(c.get_identity(&env.sys.objects, level).is_none());
+        assert!(c.get_identity(&env.sys.objects, identity).is_none());
         assert_eq!(env.sys.objects.object_count(), count - 1);
     }
 
@@ -2026,41 +2315,45 @@ mod tests {
             thunk: 0,
         };
         let (device_pointer, device, _, original) = super::super::tests::setup(&mut env);
-        if let Some(Some(dead)) = com(&env).release_internal(&mut env.sys.objects, original) {
-            super::super::destroy(&mut env, dead);
+        let c = env.ext.get::<State>().com;
+        if let Some(Some(dead)) = c.release_internal(&mut env.sys.objects, original) {
+            env.with_service_env(|e| super::super::destroy(e, dead));
         }
-        let (source, _) = make(
-            &mut env,
-            Resource {
-                pointer: 0,
-                device,
-                kind: Kind::Surface,
-                desc: D3DSURFACE_DESC {
-                    Width: 4,
-                    Height: 2,
-                    Format: 21,
-                    Type: 1,
-                    Usage: 1,
-                    ..D3DSURFACE_DESC::default()
-                },
-                depth: None,
-                surface: Some(7),
-                storage: 0,
-                owns_surface: false,
-                back_buffer: None,
-                lockable: false,
-                lock: None,
-                offscreen_shadow: None,
-                container: None,
-                levels: Vec::new(),
-                level: 0,
-                lod: 0,
-                common: resources::Common::default(),
-                auto_filter: 2,
-            },
-        )
-        .unwrap();
-        let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+        let (source, _) = env
+            .with_service_env(|e| {
+                make(
+                    e,
+                    Resource {
+                        pointer: 0,
+                        device,
+                        kind: Kind::Surface,
+                        desc: D3DSURFACE_DESC {
+                            Width: 4,
+                            Height: 2,
+                            Format: 21,
+                            Type: 1,
+                            Usage: 1,
+                            ..D3DSURFACE_DESC::default()
+                        },
+                        depth: None,
+                        surface: Some(7),
+                        storage: 0,
+                        owns_surface: false,
+                        back_buffer: None,
+                        lockable: false,
+                        lock: None,
+                        offscreen_shadow: None,
+                        container: None,
+                        levels: Vec::new(),
+                        level: 0,
+                        lod: 0,
+                        common: resources::Common::default(),
+                        auto_filter: 2,
+                    },
+                )
+            })
+            .unwrap();
+        let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
         assert!(matches!(
             create_texture(
                 &mut env,
@@ -2077,15 +2370,17 @@ mod tests {
             Outcome::Return(0)
         ));
         let texture = output.read(env.cpu).unwrap();
-        let texture_id = com(&env)
-            .identity::<Payload>(&env.sys.objects, texture)
+        let texture_id = c
+            .identity::<Payload>(&env.sys.objects, texture.into())
             .unwrap();
-        let parent = resource(&env, texture).unwrap();
-        let base = parent.storage;
-        assert!(
-            parent.surface.is_none() && parent.levels.iter().all(|l| l.surface.is_none()),
-            "system memory never calls the GPU surface provider"
-        );
+        let base = env.with_service_env(|e| {
+            let parent = resource(e, texture).unwrap();
+            assert!(
+                parent.surface.is_none() && parent.levels.iter().all(|l| l.surface.is_none()),
+                "system memory never calls the GPU surface provider"
+            );
+            parent.storage as u32
+        });
         assert_eq!(texture_set_lod(&mut env, GuestPtr::new(texture), 3), 0);
         assert_eq!(texture_get_lod(&mut env, GuestPtr::new(texture)), 0);
         assert_eq!(
@@ -2093,14 +2388,14 @@ mod tests {
             0
         );
         let surface = output.read(env.cpu).unwrap();
-        let surface_id = com(&env)
-            .identity::<Payload>(&env.sys.objects, surface)
+        let surface_id = c
+            .identity::<Payload>(&env.sys.objects, surface.into())
             .unwrap();
         assert_eq!(
-            storage(&env, resource(&env, surface).unwrap()),
-            Some(base + 128)
+            env.with_service_env(|e| storage(e, resource(e, surface).unwrap())),
+            Some(u64::from(base) + 128)
         );
-        let locked_rect = GuestPtr::new(alloc(&mut env, 8).unwrap());
+        let locked_rect = GuestPtr::new(env.with_service_env(|e| alloc(e, 8)).unwrap());
         assert!(matches!(
             texture_lock(
                 &mut env,
@@ -2145,28 +2440,16 @@ mod tests {
             Outcome::Block { .. }
         ));
         assert_eq!(env.ext.get::<State>().transfers.len(), 1);
-        assert_eq!(release(&mut env, surface), 1);
-        assert_eq!(release(&mut env, texture), 0);
-        assert_eq!(com(&env).references(&env.sys.objects, texture_id), Some(0));
-        assert!(
-            com(&env)
-                .get_identity(&env.sys.objects, surface_id)
-                .is_some()
-        );
+        assert_eq!(env.with_service_env(|e| release(e, surface)), 1);
+        assert_eq!(env.with_service_env(|e| release(e, texture)), 0);
+        assert_eq!(c.references(&env.sys.objects, texture_id), Some(0));
+        assert!(c.get_identity(&env.sys.objects, surface_id).is_some());
         assert!(env.ext.get::<Heaps>().owner(env.cpu, base).is_some());
-        super::super::readback::cancel_pending(&mut env);
-        assert!(
-            com(&env)
-                .get_identity(&env.sys.objects, texture_id)
-                .is_none()
-        );
-        assert!(
-            com(&env)
-                .get_identity(&env.sys.objects, surface_id)
-                .is_none()
-        );
+        env.with_service_env(super::super::readback::cancel_pending);
+        assert!(c.get_identity(&env.sys.objects, texture_id).is_none());
+        assert!(c.get_identity(&env.sys.objects, surface_id).is_none());
         assert!(env.ext.get::<Heaps>().owner(env.cpu, base).is_none());
-        release(&mut env, source);
+        env.with_service_env(|e| release(e, source));
     }
     // spec: GFX-RES-1
     #[test]
@@ -2244,7 +2527,7 @@ mod tests {
             .get_mut::<State>()
             .tables
             .insert("IDirect3DTexture9", 0);
-        let output = GuestPtr::new(alloc(&mut e, 4).unwrap());
+        let output = GuestPtr::new(e.with_service_env(|e| alloc(e, 4)).unwrap());
         assert!(matches!(
             create_texture(
                 &mut e,
@@ -2261,7 +2544,8 @@ mod tests {
             Outcome::Return(0)
         ));
         let texture = output.read(e.cpu).unwrap();
-        let Some(Payload::Resource(r)) = com(&e).get_mut::<Payload>(&mut e.sys.objects, texture)
+        let c = e.ext.get::<State>().com;
+        let Some(Payload::Resource(r)) = c.get_mut::<Payload>(&mut e.sys.objects, texture.into())
         else {
             panic!()
         };
@@ -2314,22 +2598,15 @@ mod tests {
                 &[texture, filter],
             );
             f.okay("IDirect3DTexture9::GenerateMipSubLevels", &[texture]);
-            let images: Vec<_> = {
-                let e = Env {
-                    context: f.m.sys.current,
-                    cpu: &mut f.m.cpu,
-                    sys: &mut f.m.sys,
-                    ext: &mut f.m.ext,
-                    thunk: 0,
-                };
-                let r = resource(&e, texture).unwrap();
+            let images: Vec<_> = f.m.with_service_env(|e| {
+                let r = resource(e, texture).unwrap();
                 let provider = e.ext.get::<State>().provider;
                 r.levels
                     .iter()
                     .skip(1)
                     .map(|l| (provider.target)(e.ext, l.surface.unwrap()).unwrap().image)
                     .collect()
-            };
+            });
             for image in images {
                 let bytes = f.pixels(&image);
                 for pixel in bytes.as_chunks::<4>().0 {

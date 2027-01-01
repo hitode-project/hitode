@@ -6,6 +6,8 @@
 //! follow the x64 executor's interpreter path exactly, so both engines
 //! pass the same semantic tests.
 
+pub(crate) mod amd64;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -432,6 +434,10 @@ impl Executor {
             return native.whole_worker_jobs();
         }
         0
+    }
+
+    pub(crate) fn exhaustive_budget_exceeded(&self) -> u64 {
+        crate::translate::opt::front::passes::exhaustive_budget_exceeded()
     }
 
     /// Diagnostic counts of the translated runs, as `name: value` pairs.

@@ -10,6 +10,7 @@
 
 use adv_cpu::backend::{Guest, MemFault, Prot};
 use adv_machine::Env;
+use adv_machine::amd64::{MemoryError, Permissions, Placement, RW, Vm64};
 use adv_machine::layout::PAGE;
 
 use crate::profile::Windows;
@@ -35,6 +36,7 @@ const PROCESSOR_FEATURES: u32 = 0x274;
 const SUITE_MASK: u32 = 0x2d0;
 const NX_SUPPORT_POLICY: u32 = 0x2d5;
 const NUMBER_OF_PHYSICAL_PAGES: u32 = 0x2e8;
+const QPC_FREQUENCY: u32 = 0x300;
 const SYSTEM_CALL: u32 = 0x308;
 const TICK_COUNT: u32 = 0x320;
 const ACTIVE_PROCESSOR_COUNT: u32 = 0x3c0;
@@ -45,8 +47,10 @@ pub const BUILD_NUMBER: u32 = 19045;
 const VER_NT_WORKSTATION: u32 = 1;
 const VER_SUITE_SINGLEUSERTS: u32 = 0x100;
 const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
+const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 const NX_SUPPORT_POLICY_OPTIN: u8 = 2;
 const MACHINE_I386: u16 = 0x014c;
+const MACHINE_AMD64: u16 = 0x8664;
 
 /// PF_* indices and the CPUID leaf 1 EDX bits that grant them, as Wine's
 /// `init_shared_data_cpuinfo` reads them. `PF_NX_ENABLED` reflects the
@@ -69,18 +73,32 @@ pub fn map(
     physical_pages: u32,
     windows: Windows,
 ) -> Result<(), MemFault> {
-    let (major, minor, build) = windows.version();
     cpu.map(ADDRESS, PAGE, Prot::READ)?;
+    cpu.write(
+        ADDRESS,
+        &fixed_fields(
+            features,
+            physical_pages,
+            windows,
+            PROCESSOR_ARCHITECTURE_INTEL,
+        ),
+    )
+}
+
+fn fixed_fields(features: u32, physical_pages: u32, windows: Windows, arch: u16) -> Vec<u8> {
+    let (major, minor, build) = windows.version();
     let mut page = vec![0u8; PAGE as usize];
     let mut put = |offset: u32, bytes: &[u8]| {
         let offset = offset as usize;
         page[offset..offset + bytes.len()].copy_from_slice(bytes);
     };
     put(TICK_COUNT_MULTIPLIER, &(1u32 << 24).to_le_bytes());
-    put(
-        IMAGE_NUMBER_LOW,
-        &[MACHINE_I386.to_le_bytes(), MACHINE_I386.to_le_bytes()].concat(),
-    );
+    let machine = if arch == PROCESSOR_ARCHITECTURE_AMD64 {
+        MACHINE_AMD64
+    } else {
+        MACHINE_I386
+    };
+    put(IMAGE_NUMBER_LOW, [machine.to_le_bytes(); 2].as_flattened());
     let root: Vec<u8> = r"C:\windows"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -93,16 +111,18 @@ pub fn map(
     }
     put(NT_PRODUCT_TYPE, &VER_NT_WORKSTATION.to_le_bytes());
     put(PRODUCT_TYPE_IS_VALID, &[1]);
-    put(
-        NATIVE_PROCESSOR_ARCHITECTURE,
-        &PROCESSOR_ARCHITECTURE_INTEL.to_le_bytes(),
-    );
+    put(NATIVE_PROCESSOR_ARCHITECTURE, &arch.to_le_bytes());
     put(NT_MAJOR_VERSION, &major.to_le_bytes());
     put(NT_MINOR_VERSION, &minor.to_le_bytes());
     put(SUITE_MASK, &VER_SUITE_SINGLEUSERTS.to_le_bytes());
     put(NX_SUPPORT_POLICY, &[NX_SUPPORT_POLICY_OPTIN]);
     put(NUMBER_OF_PHYSICAL_PAGES, &physical_pages.to_le_bytes());
-    put(SYSTEM_CALL, &1u32.to_le_bytes());
+    if arch == PROCESSOR_ARCHITECTURE_AMD64 {
+        // Wine's native thunk selects SYSCALL when SystemCall is zero.
+        put(QPC_FREQUENCY, &adv_machine::clock::QPC_FREQ.to_le_bytes());
+    } else {
+        put(SYSTEM_CALL, &1u32.to_le_bytes());
+    }
     put(ACTIVE_PROCESSOR_COUNT, &adv_cpu::PROCESSORS.to_le_bytes());
     put(ACTIVE_GROUP_COUNT, &[1]);
 
@@ -119,7 +139,7 @@ pub fn map(
     ] {
         put(PROCESSOR_FEATURES + feature, &[value]);
     }
-    cpu.write(ADDRESS, &page)
+    page
 }
 
 /// When the time zone bias was last read, and its value.
@@ -127,6 +147,90 @@ pub fn map(
 struct Bias {
     read_at_us: Option<u64>,
     seconds: libc::time_t,
+}
+
+pub struct SharedData64 {
+    locale: u32,
+    bias: Bias,
+    backing: std::sync::Arc<adv_cpu::shared_memory::SharedAllocation>,
+    last: Option<(u64, u64)>,
+}
+
+impl SharedData64 {
+    pub fn map(vm: &mut Vm64, locale: u32, time: crate::server::Time) -> Result<Self, MemoryError> {
+        let page = fixed_fields(
+            adv_cpu::cpu_profile::cpuid_amd64(1, 0)[3],
+            crate::system::physical_pages(),
+            Windows::default(),
+            PROCESSOR_ARCHITECTURE_AMD64,
+        );
+        let ro = Permissions { write: false, ..RW };
+        let base = vm.reserve(
+            Placement::Fixed(adv_cpu::GuestVa(ADDRESS.into())),
+            PAGE.into(),
+        )?;
+        let backing = match vm.map_pages_with(base, PAGE.into(), ro, |memory| {
+            memory.map_shared_allocation(base.0, PAGE.into(), ro)
+        }) {
+            Ok(backing) => backing,
+            Err(error) => {
+                let _ = vm.unmap(base);
+                return Err(error);
+            }
+        };
+        backing.store_bytes(0, &page);
+        let mut data = Self {
+            locale,
+            bias: Bias::default(),
+            backing,
+            last: None,
+        };
+        data.refresh(vm, time)?;
+        Ok(data)
+    }
+
+    /// Updates clock fields directly in the host-writable shared backing so
+    /// guest read-only permissions stay intact without `mprotect` or TLB churn.
+    pub fn refresh(
+        &mut self,
+        _vm: &mut Vm64,
+        time: crate::server::Time,
+    ) -> Result<(), MemoryError> {
+        if self.last == Some((time.monotonic, time.unix)) {
+            return Ok(());
+        }
+        let now_us = time.monotonic / 10;
+        if self
+            .bias
+            .read_at_us
+            .is_none_or(|at| now_us - at > 1_000_000)
+        {
+            self.bias.seconds = timezone::default_bias(
+                Some(self.locale),
+                (time.unix / crate::system::TICKS_PER_SECOND) as libc::time_t,
+            );
+            self.bias.read_at_us = Some(now_us);
+        }
+        let tick = now_us / 1000;
+        let ksys = |value: u64| -> [u8; 12] {
+            let b = value.to_le_bytes();
+            [
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[4], b[5], b[6], b[7],
+            ]
+        };
+        let mut clocks = [0u8; 36];
+        clocks[0..12].copy_from_slice(&ksys(time.monotonic));
+        clocks[12..24].copy_from_slice(&ksys(
+            time.unix + adv_machine::clock::UNIX_EPOCH_SYSTEM_TIME,
+        ));
+        clocks[24..36].copy_from_slice(&ksys((self.bias.seconds * 10_000_000) as u64));
+        self.backing
+            .store_bytes(TICK_COUNT_LOW as usize, &(tick as u32).to_le_bytes());
+        self.backing.store_bytes(INTERRUPT_TIME as usize, &clocks);
+        self.backing.store_bytes(TICK_COUNT as usize, &ksys(tick));
+        self.last = Some((time.monotonic, time.unix));
+        Ok(())
+    }
 }
 
 /// Refreshes the clocks, as the server's `set_user_shared_data_time`: the
@@ -258,5 +362,60 @@ mod tests {
             let bias_100ns = ((u64::from(high1) << 32) | u64::from(low)) as i64;
             assert_eq!(bias_100ns, expected_minutes * 60 * 10_000_000);
         }
+    }
+
+    // spec: WINE-SES-5
+    #[test]
+    fn shared_data64_refreshes_without_bumping_mapping_generation_or_allowing_guest_writes() {
+        let mut vm = Vm64::new(adv_cpu::amd64::SparseMemory::new(64));
+        let t0 = crate::server::Time {
+            monotonic: 12_345_000,
+            unix: 1_700_000_000 * crate::system::TICKS_PER_SECOND,
+        };
+        let mut data = SharedData64::map(&mut vm, 0x0804, t0).unwrap();
+        let generation = vm.memory.mapping_generation();
+
+        // Guest writes must still fault with PermissionDenied.
+        assert!(matches!(
+            vm.memory.write(u64::from(ADDRESS), &[1, 2, 3, 4]),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+
+        let t1 = crate::server::Time {
+            monotonic: 98_765_000,
+            unix: 1_700_000_005 * crate::system::TICKS_PER_SECOND,
+        };
+        data.refresh(&mut vm, t1).unwrap();
+        assert_eq!(vm.memory.mapping_generation(), generation);
+
+        let mut interrupt = [0u8; 12];
+        vm.memory
+            .read(u64::from(ADDRESS + INTERRUPT_TIME), &mut interrupt)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(interrupt[0..8].try_into().unwrap()),
+            t1.monotonic
+        );
+        assert_eq!(&interrupt[4..8], &interrupt[8..12]);
+
+        let mut system = [0u8; 12];
+        vm.memory
+            .read(u64::from(ADDRESS + SYSTEM_TIME), &mut system)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(system[0..8].try_into().unwrap()),
+            t1.unix + adv_machine::clock::UNIX_EPOCH_SYSTEM_TIME
+        );
+        assert_eq!(&system[4..8], &system[8..12]);
+
+        let mut tick = [0u8; 12];
+        vm.memory
+            .read(u64::from(ADDRESS + TICK_COUNT), &mut tick)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(tick[0..8].try_into().unwrap()),
+            t1.monotonic / 10_000
+        );
+        assert_eq!(&tick[4..8], &tick[8..12]);
     }
 }

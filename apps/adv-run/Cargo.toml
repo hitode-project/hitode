@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Run an x86 Windows guest through the ADV runtime"
+description = "Run an x86 or AMD64 Windows guest through the ADV runtime"
 
 [dependencies]
 adv-shell = { path = "../../crates/adv-shell" }

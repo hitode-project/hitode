@@ -12,18 +12,16 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use adv_abi::{Env, Outcome};
-use adv_cpu::backend::{GuestExt, Prot};
 use adv_device::ui::{
     ControlKind, DialogControl, DialogEvent, DialogFont, DialogImage, DialogSet, DialogTarget,
     DialogWindow, InputView, MenuBar, MenuCommand, MenuEvent, MenuItem, MenuKey, PopupPresentation,
     Rect, WindowView, text_control,
 };
-use adv_machine::{CtxId, Ext};
-use adv_nt::process::{module_base, module_export};
+use adv_machine::{CtxId, Ext, ServiceEnv, ServiceOutcome};
 
 use super::input::{self, Done};
 use super::{MODULE, is_desktop};
+use crate::guest::{self, Field, Target, alloc_low, write_words};
 
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_MINIMIZE: u32 = 0x2000_0000;
@@ -77,8 +75,8 @@ const LVM_GETNEXTITEM: u32 = 0x100c;
 const LVM_ENSUREVISIBLE: u32 = 0x1013;
 const LVM_SETITEMSTATE: u32 = 0x102b;
 const LVM_GETITEMTEXTW: u32 = 0x1073;
-/// `sizeof(LVITEMW)` (i386).
-const LVITEM: u32 = 60;
+/// Room for LVITEMW, whose i386 form is 60 bytes.
+const LVITEM: u32 = 88;
 /// Text controls are read whole up to this many UTF-16 units, as a license.
 const LONG_TEXT: u32 = 65536;
 /// The largest picture read back, in pixels a side.
@@ -86,9 +84,11 @@ const IMAGE_SIDE: u32 = 2048;
 /// GA_PARENT and GW_OWNER.
 const GA_PARENT: u32 = 1;
 const GW_OWNER: u32 = 4;
-/// `sizeof(MENUITEMINFOW)` (i386), and the fields it asks for: state, ID,
-/// submenu, string, bitmap and type.
-const MENU_ITEM_INFO: u32 = 48;
+/// Room for BITMAP, whose i386 form is 24 bytes.
+const BITMAP: u32 = 32;
+/// Room for MENUITEMINFOW, whose i386 form is 48 bytes, and the fields it asks
+/// for: state, ID, submenu, string, bitmap and type.
+const MENU_ITEM_INFO: u32 = 80;
 const MENU_ITEM_MASK: u32 = 0x1c7;
 const LOGFONT: u32 = 92;
 /// Text read back is cut at this many UTF-16 units.
@@ -754,7 +754,7 @@ fn deliver(ext: &mut Ext, hwnd: u32, messages: Vec<Message>) -> bool {
     )
 }
 
-fn send(env: &mut Env<'_>, mut messages: VecDeque<Message>, done: Done) -> Outcome {
+fn send(env: &mut ServiceEnv<'_>, mut messages: VecDeque<Message>, done: Done) -> ServiceOutcome {
     let Some(message) = messages.pop_front() else {
         return done(env);
     };
@@ -768,12 +768,12 @@ fn send(env: &mut Env<'_>, mut messages: VecDeque<Message>, done: Done) -> Outco
         Message::SetText(hwnd, text) => {
             let mut bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
             bytes.extend([0, 0]);
-            let buffer = match env.sys.vm.alloc(env.cpu, bytes.len() as u32, Prot::RW) {
+            let buffer = match alloc_low(env, bytes.len() as u32) {
                 Ok(buffer) => buffer,
-                Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+                Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
             };
-            if let Err(error) = env.cpu.write(buffer, &bytes) {
-                return Outcome::Fail(format!("{MODULE}: {error}"));
+            if let Err(error) = guest::write(env, buffer.into(), &bytes) {
+                return ServiceOutcome::Fail(format!("{MODULE}: {error}"));
             }
             (
                 "SendMessageW",
@@ -782,14 +782,13 @@ fn send(env: &mut Env<'_>, mut messages: VecDeque<Message>, done: Done) -> Outco
             )
         }
         Message::SelectItem(hwnd, item) => {
-            let buffer = match env.sys.vm.alloc(env.cpu, LVITEM, Prot::RW) {
+            let buffer = match alloc_low(env, LVITEM) {
                 Ok(buffer) => buffer,
-                Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+                Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
             };
             // LVIF_STATE: LVIS_FOCUSED | LVIS_SELECTED in both state and mask.
-            if let Err(error) = crate::write_words(env, buffer, &[8, item, 0, 3, 3, 0, 0, 0, 0, 0])
-            {
-                return Outcome::Fail(error);
+            if let Err(error) = write_words(env, u64::from(buffer), &[8, item, 0, 3, 3]) {
+                return ServiceOutcome::Fail(error);
             }
             messages.push_front(Message::Send(hwnd, LVM_ENSUREVISIBLE, item, 0));
             (
@@ -807,11 +806,11 @@ fn send(env: &mut Env<'_>, mut messages: VecDeque<Message>, done: Done) -> Outco
     };
     let target = match user32(env, name) {
         Ok(target) => target,
-        Err(error) => return Outcome::Fail(error),
+        Err(error) => return ServiceOutcome::Fail(error),
     };
-    Outcome::call(target, args, move |env, _| {
+    guest::call(env, target, args, move |env, _| {
         if let Some(buffer) = text {
-            let _ = env.sys.vm.free(env.cpu, buffer);
+            let _ = guest::free(env, buffer.into());
         }
         send(env, messages, done)
     })
@@ -1165,35 +1164,33 @@ fn library(name: &str) -> &'static str {
     }
 }
 
-fn user32(env: &Env<'_>, name: &str) -> Result<u32, String> {
+fn user32(env: &ServiceEnv<'_>, name: &str) -> Result<Target, String> {
     let dll = library(name);
-    module_base(env.cpu, env.sys.peb, dll)
-        .and_then(|base| module_export(env.cpu, base, name))
-        .ok_or_else(|| format!("{MODULE}: {dll} exports no {name}"))
+    guest::export(env, dll, name).ok_or_else(|| format!("{MODULE}: {dll} exports no {name}"))
 }
 
 /// Guest calls in turn; `then` gets their results in order.
 fn calls(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     list: Vec<(&'static str, Vec<u32>)>,
-    then: impl FnOnce(&mut Env<'_>, Vec<u32>) -> Outcome + 'static,
-) -> Outcome {
+    then: impl FnOnce(&mut ServiceEnv<'_>, Vec<u32>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     let resolved = match resolve_calls(
         list,
-        |dll| module_base(env.cpu, env.sys.peb, dll),
-        |base, name| module_export(env.cpu, base, name),
+        |dll| guest::module_named(env, dll),
+        |base, name| guest::export_at(env, base, name),
     ) {
         Ok(resolved) => resolved,
-        Err(error) => return Outcome::Fail(error),
+        Err(error) => return ServiceOutcome::Fail(error),
     };
     step(env, resolved, Vec::new(), Box::new(then))
 }
 
-fn resolve_calls(
+fn resolve_calls<B: Copy, T: Copy>(
     list: Vec<(&'static str, Vec<u32>)>,
-    mut base: impl FnMut(&str) -> Option<u32>,
-    mut export: impl FnMut(u32, &str) -> Option<u32>,
-) -> Result<VecDeque<(u32, Vec<u32>)>, String> {
+    mut base: impl FnMut(&str) -> Option<B>,
+    mut export: impl FnMut(B, &str) -> Option<T>,
+) -> Result<VecDeque<(T, Vec<u32>)>, String> {
     let mut modules = HashMap::new();
     let mut targets = HashMap::new();
     let mut resolved = VecDeque::with_capacity(list.len());
@@ -1210,26 +1207,26 @@ fn resolve_calls(
     Ok(resolved)
 }
 
-type Then = Box<dyn FnOnce(&mut Env<'_>, Vec<u32>) -> Outcome>;
+type Then = Box<dyn FnOnce(&mut ServiceEnv<'_>, Vec<u32>) -> ServiceOutcome>;
 
 fn step(
-    env: &mut Env<'_>,
-    mut list: VecDeque<(u32, Vec<u32>)>,
+    env: &mut ServiceEnv<'_>,
+    mut list: VecDeque<(Target, Vec<u32>)>,
     mut results: Vec<u32>,
     then: Then,
-) -> Outcome {
+) -> ServiceOutcome {
     let Some((target, args)) = list.pop_front() else {
         return then(env, results);
     };
-    Outcome::call(target, args, move |env, result| {
+    guest::call(env, target, args, move |env, result| {
         results.push(result.value());
         step(env, list, results, then)
     })
 }
 
-fn wide(env: &Env<'_>, at: u32, units: u32) -> String {
+fn wide(env: &ServiceEnv<'_>, at: u32, units: u32) -> String {
     let mut bytes = vec![0; 2 * units as usize];
-    if env.cpu.read(at, &mut bytes).is_err() {
+    if guest::read(env, at.into(), &mut bytes).is_err() {
         return String::new();
     }
     let units: Vec<u16> = bytes
@@ -1242,13 +1239,15 @@ fn wide(env: &Env<'_>, at: u32, units: u32) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn words<const N: usize>(env: &Env<'_>, at: u32) -> [i32; N] {
-    std::array::from_fn(|index| env.cpu.read_u32(at + 4 * index as u32).unwrap_or(0) as i32)
+fn words<const N: usize>(env: &ServiceEnv<'_>, at: u32) -> [i32; N] {
+    std::array::from_fn(|index| {
+        guest::read_u32(env, u64::from(at) + 4 * index as u64).unwrap_or(0) as i32
+    })
 }
 
 /// A snapshot of this thread's windows, in phases: their properties, then
 /// control state and fonts, then list items, then menus level by level.
-fn read(env: &mut Env<'_>, context: CtxId, done: Done) -> Outcome {
+fn read(env: &mut ServiceEnv<'_>, context: CtxId, done: Done) -> ServiceOutcome {
     let hwnds: Vec<u32> = super::windows(env.ext)
         .into_iter()
         .filter(|&(hwnd, owner)| owner == context && !is_desktop(env, hwnd))
@@ -1289,23 +1288,24 @@ fn read(env: &mut Env<'_>, context: CtxId, done: Done) -> Outcome {
     })
 }
 
-fn properties(env: &mut Env<'_>, context: CtxId, mut part: Part, done: Done) -> Outcome {
-    let buffer =
-        match env
-            .sys
-            .vm
-            .alloc(env.cpu, STRIDE * part.windows.len().max(1) as u32, Prot::RW)
-        {
-            Ok(buffer) => buffer,
-            Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
-        };
+fn properties(
+    env: &mut ServiceEnv<'_>,
+    context: CtxId,
+    mut part: Part,
+    done: Done,
+) -> ServiceOutcome {
+    let buffer = match alloc_low(env, STRIDE * part.windows.len().max(1) as u32) {
+        Ok(buffer) => buffer,
+        Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
+    };
     // Reused pages keep an earlier snapshot's strings, and a query that
     // fails writes nothing: start every slot empty.
-    if let Err(error) = env.cpu.write(
-        buffer,
+    if let Err(error) = guest::write(
+        env,
+        buffer.into(),
         &vec![0; (STRIDE * part.windows.len().max(1) as u32) as usize],
     ) {
-        return Outcome::Fail(format!("{MODULE}: {error}"));
+        return ServiceOutcome::Fail(format!("{MODULE}: {error}"));
     }
     let mut list = Vec::with_capacity(part.windows.len() * 9);
     for (index, info) in part.windows.iter().enumerate() {
@@ -1384,7 +1384,13 @@ fn properties(env: &mut Env<'_>, context: CtxId, mut part: Part, done: Done) -> 
 }
 
 /// Control state and fonts, then list counts and menu sizes.
-fn state(env: &mut Env<'_>, context: CtxId, part: Part, buffer: u32, done: Done) -> Outcome {
+fn state(
+    env: &mut ServiceEnv<'_>,
+    context: CtxId,
+    part: Part,
+    buffer: u32,
+    done: Done,
+) -> ServiceOutcome {
     // (window index, what the result means)
     enum Ask {
         Check,
@@ -1479,7 +1485,7 @@ fn state(env: &mut Env<'_>, context: CtxId, part: Part, buffer: u32, done: Done)
                     let at = buffer + STRIDE * index as u32 + FONT_AT;
                     let [height, _, _, _, weight] = words::<5>(env, at);
                     let mut flags = [0; 4];
-                    let _ = env.cpu.read(at + 20, &mut flags);
+                    let _ = guest::read(env, u64::from(at) + 20, &mut flags);
                     info.logfont = Some(DialogFont {
                         face: wide(env, at + 28, 32),
                         height,
@@ -1500,7 +1506,7 @@ fn state(env: &mut Env<'_>, context: CtxId, part: Part, buffer: u32, done: Done)
                 Ask::Length => info.length = result.min(LONG_TEXT - 1),
             }
         }
-        let _ = env.sys.vm.free(env.cpu, buffer);
+        let _ = guest::free(env, buffer.into());
         items(env, context, part, menus, done)
     })
 }
@@ -1516,7 +1522,13 @@ struct Level {
 
 /// List items: their lengths, then the ones that fit; a list view's items
 /// are read at most [`TEXT`] long.
-fn items(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done: Done) -> Outcome {
+fn items(
+    env: &mut ServiceEnv<'_>,
+    context: CtxId,
+    part: Part,
+    menus: Vec<Level>,
+    done: Done,
+) -> ServiceOutcome {
     let lists: Vec<(usize, u32, u32)> = part
         .windows
         .iter()
@@ -1551,13 +1563,9 @@ fn items(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done:
             }
         }
         const SLOT: u32 = 2 * TEXT + LVITEM;
-        let buffer = match env
-            .sys
-            .vm
-            .alloc(env.cpu, SLOT * fits.len().max(1) as u32, Prot::RW)
-        {
+        let buffer = match alloc_low(env, SLOT * fits.len().max(1) as u32) {
             Ok(buffer) => buffer,
-            Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+            Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
         };
         let mut list = Vec::with_capacity(fits.len());
         for (slot, &(index, item)) in fits.iter().enumerate() {
@@ -1569,9 +1577,16 @@ fn items(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done:
             } else {
                 // LVIF_TEXT of the item's first column, into the slot.
                 let item_at = at + 2 * TEXT;
-                if let Err(error) = crate::write_words(env, item_at, &[1, item, 0, 0, 0, at, TEXT])
-                {
-                    return Outcome::Fail(error);
+                // pszText and cchTextMax.
+                let [text, length] = guest::pick(env.ext, [20, 24], [24, 32]);
+                let fields = [
+                    (0, Field::Word(1)),
+                    (4, Field::Word(item)),
+                    (text, Field::Pointer(at.into())),
+                    (length, Field::Word(TEXT)),
+                ];
+                if let Err(error) = guest::write_fields(env, item_at.into(), &fields) {
+                    return ServiceOutcome::Fail(error);
                 }
                 list.push((
                     "SendMessageW",
@@ -1585,7 +1600,7 @@ fn items(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done:
                 let text = wide(env, buffer + SLOT * slot as u32, TEXT);
                 part.windows[index].items.push(text);
             }
-            let _ = env.sys.vm.free(env.cpu, buffer);
+            let _ = guest::free(env, buffer.into());
             extras(env, context, part, menus, done)
         })
     })
@@ -1593,7 +1608,13 @@ fn items(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done:
 
 /// Long texts read whole, and pictures not seen before: their sizes, then
 /// their pixels.
-fn extras(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done: Done) -> Outcome {
+fn extras(
+    env: &mut ServiceEnv<'_>,
+    context: CtxId,
+    part: Part,
+    menus: Vec<Level>,
+    done: Done,
+) -> ServiceOutcome {
     let known = &projection(env.ext).images;
     let mut part = part;
     let mut pictures = Vec::new();
@@ -1616,19 +1637,15 @@ fn extras(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done
     if texts.is_empty() && pictures.is_empty() {
         return menu(env, context, part, menus, 0, done);
     }
-    // Texts, then a BITMAP (24 bytes) per picture.
+    // Texts, then a BITMAP per picture.
     let sizes: Vec<u32> = texts
         .iter()
         .map(|&index| 2 * (part.windows[index].length + 1))
-        .chain(pictures.iter().map(|_| 24))
+        .chain(pictures.iter().map(|_| BITMAP))
         .collect();
-    let buffer = match env
-        .sys
-        .vm
-        .alloc(env.cpu, sizes.iter().sum::<u32>(), Prot::RW)
-    {
+    let buffer = match alloc_low(env, sizes.iter().sum::<u32>()) {
         Ok(buffer) => buffer,
-        Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+        Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
     };
     let offsets: Vec<u32> = sizes
         .iter()
@@ -1648,7 +1665,8 @@ fn extras(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done
     }
     for (slot, &index) in pictures.iter().enumerate() {
         let at = offsets[texts.len() + slot];
-        list.push(("GetObjectW", vec![part.windows[index].bitmap, 24, at]));
+        let size = guest::pick(env.ext, 24, BITMAP);
+        list.push(("GetObjectW", vec![part.windows[index].bitmap, size, at]));
     }
     calls(env, list, move |env, copied| {
         for (slot, &index) in texts.iter().enumerate() {
@@ -1667,33 +1685,29 @@ fn extras(env: &mut Env<'_>, context: CtxId, part: Part, menus: Vec<Level>, done
                     .then(|| (index, width as u32, height.unsigned_abs()))
             })
             .collect();
-        let _ = env.sys.vm.free(env.cpu, buffer);
+        let _ = guest::free(env, buffer.into());
         pixels(env, context, part, menus, sizes, done)
     })
 }
 
 /// Each picture's pixels as top-down 32-bit BGRA through `GetDIBits`.
 fn pixels(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     context: CtxId,
     part: Part,
     menus: Vec<Level>,
     sizes: Vec<(usize, u32, u32)>,
     done: Done,
-) -> Outcome {
+) -> ServiceOutcome {
     if sizes.is_empty() {
         return menu(env, context, part, menus, 0, done);
     }
     // A BITMAPINFOHEADER with room for masks, then the pixels.
     const HEADER: u32 = 64;
     let lengths: Vec<u32> = sizes.iter().map(|&(_, w, h)| HEADER + 4 * w * h).collect();
-    let buffer = match env
-        .sys
-        .vm
-        .alloc(env.cpu, lengths.iter().sum::<u32>(), Prot::RW)
-    {
+    let buffer = match alloc_low(env, lengths.iter().sum::<u32>()) {
         Ok(buffer) => buffer,
-        Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+        Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
     };
     let list = vec![("GetDC", vec![0])];
     let mut at = buffer;
@@ -1706,8 +1720,8 @@ fn pixels(
             (height as i32).wrapping_neg() as u32,
             1 | 32 << 16,
         ]);
-        if let Err(error) = crate::write_words(env, at, &header) {
-            return Outcome::Fail(error);
+        if let Err(error) = write_words(env, u64::from(at), &header) {
+            return ServiceOutcome::Fail(error);
         }
         slots.push((index, width, height, at));
         at += length;
@@ -1739,7 +1753,7 @@ fn pixels(
                     continue;
                 }
                 let mut bgra = vec![0; (4 * width * height) as usize];
-                if env.cpu.read(at + HEADER, &mut bgra).is_err() {
+                if guest::read(env, u64::from(at + HEADER), &mut bgra).is_err() {
                     continue;
                 }
                 for pixel in bgra.as_chunks_mut::<4>().0 {
@@ -1759,7 +1773,7 @@ fn pixels(
                 images.insert(info.bitmap, image.clone());
                 info.image = Some(image);
             }
-            let _ = env.sys.vm.free(env.cpu, buffer);
+            let _ = guest::free(env, buffer.into());
             menu(env, context, part, menus, 0, done)
         })
     })
@@ -1768,13 +1782,13 @@ fn pixels(
 /// One level of menus: every item's information, then the sizes of the
 /// submenus, which make the next level.
 fn menu(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     context: CtxId,
     part: Part,
     levels: Vec<Level>,
     depth: u32,
     done: Done,
-) -> Outcome {
+) -> ServiceOutcome {
     if levels.is_empty() || depth == MENU_DEPTH {
         return finish(env, context, part, done);
     }
@@ -1784,23 +1798,24 @@ fn menu(
         .flat_map(|(level, entry)| (0..entry.count).map(move |item| (level, item)))
         .collect();
     let size = MENU_ITEM_INFO + 2 * TEXT;
-    let buffer = match env
-        .sys
-        .vm
-        .alloc(env.cpu, size * slots.len().max(1) as u32, Prot::RW)
-    {
+    let buffer = match alloc_low(env, size * slots.len().max(1) as u32) {
         Ok(buffer) => buffer,
-        Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+        Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
     };
     let mut list = Vec::with_capacity(slots.len());
     for (slot, &(level, item)) in slots.iter().enumerate() {
         let at = buffer + size * slot as u32;
-        let header = [MENU_ITEM_INFO, MENU_ITEM_MASK, 0, 0, 0, 0, 0, 0, 0];
-        let tail = [at + MENU_ITEM_INFO, TEXT - 1, 0];
-        if let Err(error) = crate::write_words(env, at, &header)
-            .and_then(|()| crate::write_words(env, at + 36, &tail))
-        {
-            return Outcome::Fail(error);
+        // dwTypeData and cch.
+        let (size, [text, length]) =
+            guest::pick(env.ext, (48, [36, 40]), (MENU_ITEM_INFO, [56, 64]));
+        let fields = [
+            (0, Field::Word(size)),
+            (4, Field::Word(MENU_ITEM_MASK)),
+            (text, Field::Pointer((at + MENU_ITEM_INFO).into())),
+            (length, Field::Word(TEXT - 1)),
+        ];
+        if let Err(error) = guest::write_fields(env, at.into(), &fields) {
+            return ServiceOutcome::Fail(error);
         }
         list.push(("GetMenuItemInfoW", vec![levels[level].menu, item, 1, at]));
     }
@@ -1810,9 +1825,10 @@ fn menu(
         for (slot, (&(level, item), ok)) in slots.iter().zip(results).enumerate() {
             let entry = &levels[level];
             let at = buffer + size * slot as u32;
-            let [_, _, kind, state, id, submenu, _, _, _, _, _, bitmap] = words::<12>(env, at);
-            let (kind, state, submenu, bitmap) =
-                (kind as u32, state as u32, submenu as u32, bitmap as u32);
+            let [_, _, kind, state, id] = words::<5>(env, at).map(|word| word as u32);
+            // hSubMenu and hbmpItem, handles of 32 significant bits.
+            let [submenu, bitmap] = guest::pick(env.ext, [20, 44], [24, 72])
+                .map(|offset| guest::read_u32(env, u64::from(at + offset)).unwrap_or(0));
             let flags = if ok == 0 {
                 0x800
             } else {
@@ -1830,7 +1846,7 @@ fn menu(
                     root: window.id,
                     menu: entry.menu,
                     position: item,
-                    id: id as u32,
+                    id,
                 },
                 submenu,
                 children: Vec::new(),
@@ -1847,7 +1863,7 @@ fn menu(
                 next.push((entry.window, path, submenu));
             }
         }
-        let _ = env.sys.vm.free(env.cpu, buffer);
+        let _ = guest::free(env, buffer.into());
         let list = next
             .iter()
             .map(|&(_, _, submenu)| ("GetMenuItemCount", vec![submenu]))
@@ -1869,7 +1885,7 @@ fn menu(
     })
 }
 
-fn finish(env: &mut Env<'_>, context: CtxId, part: Part, done: Done) -> Outcome {
+fn finish(env: &mut ServiceEnv<'_>, context: CtxId, part: Part, done: Done) -> ServiceOutcome {
     let presented = presented_top(env.ext);
     let projection = projection(env.ext);
     if let Some(base) = part
@@ -1905,7 +1921,7 @@ fn finish(env: &mut Env<'_>, context: CtxId, part: Part, done: Done) -> Outcome 
     projection.parts.insert(context, part);
     // A window projected natively now leaves the planes.
     if let Err(error) = super::surface::compose(env, None) {
-        return Outcome::Fail(error);
+        return ServiceOutcome::Fail(error);
     }
     if let Some(menu) = next
         && shown.iter().any(|&(_, id)| id == menu)
@@ -1949,7 +1965,7 @@ pub(super) fn forget(ext: &mut Ext, hwnd: u32) {
 
 /// Read a shown top-level window before its first surface flush, so a menu
 /// popup or dialog the host projects never presents a frame.
-pub(super) fn shown(env: &mut Env<'_>, hwnd: u32) -> Outcome {
+pub(super) fn shown(env: &mut ServiceEnv<'_>, hwnd: u32) -> ServiceOutcome {
     const GWL_STYLE: u32 = -16i32 as u32;
     calls(
         env,
@@ -1963,18 +1979,23 @@ pub(super) fn shown(env: &mut Env<'_>, hwnd: u32) -> Outcome {
                 {
                     milestones.window.get_or_init(|| milestones.elapsed_ms());
                 }
-                read(env, env.context, Box::new(|_| Outcome::Return(0)))
+                read(env, env.context, Box::new(|_| ServiceOutcome::Return(0)))
             } else {
-                Outcome::Return(0)
+                ServiceOutcome::Return(0)
             }
         },
     )
 }
 
-fn choose_combo_item(env: &mut Env<'_>, hwnd: u32, index: u32, done: Done) -> Outcome {
-    let buffer = match env.sys.vm.alloc(env.cpu, 16, Prot::RW) {
+fn choose_combo_item(
+    env: &mut ServiceEnv<'_>,
+    hwnd: u32,
+    index: u32,
+    done: Done,
+) -> ServiceOutcome {
+    let buffer = match alloc_low(env, 16) {
         Ok(buffer) => buffer,
-        Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+        Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
     };
     calls(
         env,
@@ -1984,7 +2005,7 @@ fn choose_combo_item(env: &mut Env<'_>, hwnd: u32, index: u32, done: Done) -> Ou
         ],
         move |env, results| {
             let [left, top, right, bottom] = words::<4>(env, buffer);
-            let _ = env.sys.vm.free(env.cpu, buffer);
+            let _ = guest::free(env, buffer.into());
             if results[1] == u32::MAX {
                 return done(env);
             }
@@ -2004,7 +2025,7 @@ fn choose_combo_item(env: &mut Env<'_>, hwnd: u32, index: u32, done: Done) -> Ou
 
 /// Each submenu's show callback advances the click path only after Wine
 /// has laid it out. Hardware input goes through the owning thread's queue.
-fn click_next(env: &mut Env<'_>, menu: u32, done: Done) -> Outcome {
+fn click_next(env: &mut ServiceEnv<'_>, menu: u32, done: Done) -> ServiceOutcome {
     let state = projection(env.ext);
     let Some(command) = state
         .choice
@@ -2016,22 +2037,22 @@ fn click_next(env: &mut Env<'_>, menu: u32, done: Done) -> Outcome {
         return done(env);
     };
     state.choice.as_mut().unwrap().pop_front();
-    let buffer = match env.sys.vm.alloc(env.cpu, 16, Prot::RW) {
+    let buffer = match alloc_low(env, 16) {
         Ok(buffer) => buffer,
-        Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+        Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
     };
     calls(
         env,
         vec![("GetMenuItemRect", vec![0, menu, command.position, buffer])],
         move |env, results| {
             let [left, top, right, bottom] = words::<4>(env, buffer);
-            let _ = env.sys.vm.free(env.cpu, buffer);
+            let _ = guest::free(env, buffer.into());
             if results[0] == 0 {
                 return done(env);
             }
             match input::click(env, command.window, (left + right) / 2, (top + bottom) / 2) {
                 Ok(()) => done(env),
-                Err(error) => Outcome::Fail(error),
+                Err(error) => ServiceOutcome::Fail(error),
             }
         },
     )

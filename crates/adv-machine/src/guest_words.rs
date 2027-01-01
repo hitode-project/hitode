@@ -1,15 +1,16 @@
 //! Worker-confined words shared with authored guest code. Device callbacks
 //! cannot receive the Rc storage. The VM retains mappings for process lifetime.
 use crate::Vm;
+use crate::guest_vm::{GuestVm, Vm32};
 use adv_cpu::backend::{CounterStorage, Guest};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-type Slot = (u32, usize, Rc<dyn CounterStorage>);
+type Slot = (u64, usize, Rc<dyn CounterStorage>);
 type FreeSlots = Rc<RefCell<Vec<Slot>>>;
 
 pub struct GuestWord {
-    pub address: u32,
+    pub address: u64,
     offset: usize,
     storage: Rc<dyn CounterStorage>,
     free: FreeSlots,
@@ -38,12 +39,17 @@ impl GuestWord {
 
 #[derive(Default)]
 pub struct GuestWordPool {
-    slab: Option<(u32, Rc<dyn CounterStorage>)>,
+    slab: Option<(u64, Rc<dyn CounterStorage>)>,
     next: usize,
     free: FreeSlots,
 }
 impl GuestWordPool {
     pub fn allocate(&mut self, cpu: &mut dyn Guest, vm: &mut Vm) -> Option<GuestWord> {
+        let mut vm32 = Vm32::new(vm, cpu);
+        self.allocate_in(&mut vm32)
+    }
+
+    pub fn allocate_in(&mut self, vm: &mut dyn GuestVm) -> Option<GuestWord> {
         const SIZE: u32 = 65536;
         if let Some((address, offset, storage)) = self.free.borrow_mut().pop() {
             let word = GuestWord {
@@ -57,20 +63,13 @@ impl GuestWordPool {
             return Some(word);
         }
         if self.slab.is_none() || self.next == SIZE as usize {
-            let address = vm.reserve(SIZE)?;
-            let storage = match cpu.map_shared_counters(address, SIZE) {
-                Ok(storage) => storage,
-                Err(_) => {
-                    vm.release_reservation(address);
-                    return None;
-                }
-            };
+            let (address, storage) = vm.map_shared_counter_slab(SIZE).ok()?;
             self.slab = Some((address, storage));
             self.next = 0;
         }
         let (base, storage) = self.slab.as_ref()?;
         let counter = GuestWord {
-            address: *base + self.next as u32,
+            address: *base + self.next as u64,
             offset: self.next,
             storage: storage.clone(),
             free: self.free.clone(),
@@ -108,7 +107,7 @@ mod tests {
         .unwrap();
         let a = m.spawn("audio", PARK_ADDR, &[], 65536).unwrap();
         let b = m.spawn("other", PARK_ADDR, &[], 65536).unwrap();
-        let address = m.sys.context(a).audio_guest.as_ref().unwrap().address;
+        let address = m.sys.context(a).audio_guest.as_ref().unwrap().address as u32;
         assert!(!m.sys.audio_called_after(a, 0));
         m.cpu.write_u32(address, 1).unwrap();
         assert!(m.sys.audio_called_after(a, u64::MAX));
@@ -128,16 +127,18 @@ mod tests {
         assert_eq!(m.sys.observe_audio_service(b), None);
         let word = m
             .sys
+            .services
             .guest_words
             .allocate(&mut m.cpu, &mut m.sys.vm)
             .unwrap();
         word.store(123);
-        assert_eq!(m.cpu.read_u32(word.address).unwrap(), 123);
-        let base = word.address & !65535;
+        let word_addr = word.address as u32;
+        assert_eq!(m.cpu.read_u32(word_addr).unwrap(), 123);
+        let base = word_addr & !65535;
         m.cpu.unmap(base, 65536).unwrap();
         word.store(456);
         assert_eq!(word.load(), 456);
-        assert!(!m.cpu.accessible(word.address, 4, Prot::READ));
+        assert!(!m.cpu.accessible(word_addr, 4, Prot::READ));
     }
 
     // spec: PROC-MACH-8, PERS-SCOPE-4
@@ -155,6 +156,7 @@ mod tests {
         m.cpu.write_u32(base, 0x12345678).unwrap();
         assert!(
             m.sys
+                .services
                 .guest_words
                 .allocate(&mut m.cpu, &mut m.sys.vm)
                 .is_none()
@@ -174,6 +176,7 @@ mod tests {
         .unwrap();
         let word = m
             .sys
+            .services
             .guest_words
             .allocate(&mut m.cpu, &mut m.sys.vm)
             .unwrap();
@@ -183,11 +186,12 @@ mod tests {
         drop(word);
         let reused = m
             .sys
+            .services
             .guest_words
             .allocate(&mut m.cpu, &mut m.sys.vm)
             .unwrap();
         assert_eq!(reused.address, address);
         assert_eq!((reused.load(), reused.limit()), (0, 0));
-        assert_eq!(m.cpu.read_u32(address).unwrap(), 0);
+        assert_eq!(m.cpu.read_u32(address as u32).unwrap(), 0);
     }
 }

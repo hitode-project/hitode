@@ -24,28 +24,28 @@ pub(super) fn register(registry: &mut Registry) {
         registry.register(api);
     }
 }
-pub(super) fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
+pub(super) fn factory(env: &ServiceEnv<'_>, this: u32, adapter: u32) -> bool {
     adapter == 0
         && matches!(
-            com(env).get::<Payload>(&env.sys.objects, this),
+            com(env).get::<Payload>(&env.services.objects, this.into()),
             Some(Payload::Factory(_))
         )
 }
-fn available(env: &Env<'_>) -> bool {
+fn available(env: &ServiceEnv<'_>) -> bool {
     env.ext
         .get::<State>()
         .gpu
         .as_ref()
         .is_some_and(|g| g.check().is_ok())
 }
-fn supports(env: &Env<'_>, format: u32, usage: format::Usage) -> bool {
+fn supports(env: &ServiceEnv<'_>, format: u32, usage: format::Usage) -> bool {
     env.ext
         .get::<State>()
         .gpu
         .as_ref()
         .is_some_and(|gpu| format::storage(gpu, format, usage).is_some())
 }
-pub(super) fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
+pub(super) fn adapter_modes(env: &ServiceEnv<'_>) -> Vec<D3DDISPLAYMODE> {
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
     crate::ddraw::front::modes::sizes((width, height))
         .into_iter()
@@ -61,7 +61,7 @@ pub(super) fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
 /// back-buffer dimensions and the advertised host refresh rate so
 /// GetDisplayMode, GetRasterStatus and Present pacing always agree.
 pub(super) fn effective_display(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     parameters: D3DPRESENT_PARAMETERS,
 ) -> (u32, u32, u32) {
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
@@ -78,7 +78,7 @@ pub(super) fn effective_display(
         (width, height, refresh)
     }
 }
-pub(super) fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
+pub(super) fn mode_value(env: &ServiceEnv<'_>) -> D3DDISPLAYMODE {
     if let Some(d) = env
         .ext
         .get::<State>()
@@ -95,7 +95,7 @@ pub(super) fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
         Format: 22,
     }
 }
-fn device_mode(env: &Env<'_>, p: D3DPRESENT_PARAMETERS) -> D3DDISPLAYMODE {
+fn device_mode(env: &ServiceEnv<'_>, p: D3DPRESENT_PARAMETERS) -> D3DDISPLAYMODE {
     let (width, height, refresh) = effective_display(env, p);
     D3DDISPLAYMODE {
         Width: width,
@@ -118,6 +118,24 @@ fn ascii<const N: usize>(bytes: &[u8]) -> [i8; N] {
     }
     result
 }
+pub(super) fn identifier_value(
+    env: &ServiceEnv<'_>,
+    this: u32,
+    adapter: u32,
+    flags: u32,
+) -> Result<D3DADAPTER_IDENTIFIER9, u32> {
+    if !factory(env, this, adapter) || flags & !2 != 0 {
+        return Err(INVALID);
+    }
+    Ok(D3DADAPTER_IDENTIFIER9 {
+        Driver: ascii(b"adv-d3d9"),
+        Description: ascii(b"ADV virtual D3D9 adapter"),
+        DeviceName: ascii(b"\\\\.\\DISPLAY1"),
+        DriverVersion: 1,
+        DeviceIdentifier: [0x66445641, 0x4e87461b, 0x219a38aa, 0x015eda1e],
+        ..D3DADAPTER_IDENTIFIER9::default()
+    })
+}
 #[win32(d3d9,name="IDirect3D9::GetAdapterIdentifier",level=implement)]
 pub(super) fn identifier(
     env: &mut Env<'_>,
@@ -126,26 +144,10 @@ pub(super) fn identifier(
     flags: u32,
     output: GuestPtr<D3DADAPTER_IDENTIFIER9>,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) {
-        return INVALID;
+    match env.with_service_env(|env| identifier_value(env, this.addr(), adapter, flags)) {
+        Ok(value) => put(env, output, value),
+        Err(code) => code,
     }
-    if flags & !2 != 0 {
-        return INVALID;
-    }
-    // A stable virtual adapter identity. No host driver credentials or invented
-    // WHQL certification; this implementation is what the guest is querying.
-    put(
-        env,
-        output,
-        D3DADAPTER_IDENTIFIER9 {
-            Driver: ascii(b"adv-d3d9"),
-            Description: ascii(b"ADV virtual D3D9 adapter"),
-            DeviceName: ascii(b"\\\\.\\DISPLAY1"),
-            DriverVersion: 1,
-            DeviceIdentifier: [0x66445641, 0x4e87461b, 0x219a38aa, 0x015eda1e],
-            ..D3DADAPTER_IDENTIFIER9::default()
-        },
-    )
 }
 #[win32(d3d9,name="IDirect3D9::GetAdapterDisplayMode",level=implement)]
 fn display(
@@ -154,17 +156,22 @@ fn display(
     adapter: u32,
     output: GuestPtr<D3DDISPLAYMODE>,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) {
+    let Some(mode) =
+        env.with_service_env(|env| factory(env, this.addr(), adapter).then(|| mode_value(env)))
+    else {
         return INVALID;
-    }
-    put(env, output, mode_value(env))
+    };
+    put(env, output, mode)
 }
-#[win32(d3d9,name="IDirect3D9::GetAdapterModeCount",level=implement)]
-pub(super) fn mode_count(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32, format: u32) -> u32 {
-    if !factory(env, this.addr(), adapter) || format != 22 {
+pub(super) fn mode_count_op(env: &ServiceEnv<'_>, this: u32, adapter: u32, format: u32) -> u32 {
+    if !factory(env, this, adapter) || format != 22 {
         return 0;
     }
     adapter_modes(env).len() as u32
+}
+#[win32(d3d9,name="IDirect3D9::GetAdapterModeCount",level=implement)]
+pub(super) fn mode_count(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32, format: u32) -> u32 {
+    env.with_service_env(|env| mode_count_op(env, this.addr(), adapter, format))
 }
 #[win32(d3d9,name="IDirect3D9::EnumAdapterModes",level=implement)]
 pub(super) fn mode(
@@ -175,20 +182,46 @@ pub(super) fn mode(
     index: u32,
     output: GuestPtr<D3DDISPLAYMODE>,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || format != 22 {
-        return INVALID;
-    }
-    let Some(mode) = adapter_modes(env).get(index as usize).copied() else {
+    let Some(mode) = env.with_service_env(|env| {
+        if !factory(env, this.addr(), adapter) || format != 22 {
+            return None;
+        }
+        adapter_modes(env).get(index as usize).copied()
+    }) else {
         return INVALID;
     };
     put(env, output, mode)
 }
-#[win32(d3d9, name = "IDirect3D9::GetAdapterMonitor", level = implement)]
-fn adapter_monitor(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32) -> adv_abi::Handle {
-    if !factory(env, this.addr(), adapter) {
+pub(super) fn adapter_monitor_op(env: &ServiceEnv<'_>, this: u32, adapter: u32) -> adv_abi::Handle {
+    if !factory(env, this, adapter) {
         return adv_abi::Handle(0);
     }
     adv_abi::Handle(env.ext.get::<State>().provider.monitor)
+}
+#[win32(d3d9, name = "IDirect3D9::GetAdapterMonitor", level = implement)]
+pub(super) fn adapter_monitor(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    adapter: u32,
+) -> adv_abi::Handle {
+    env.with_service_env(|env| adapter_monitor_op(env, this.addr(), adapter))
+}
+pub(super) fn device_display_value(
+    env: &ServiceEnv<'_>,
+    this: u32,
+    swap: u32,
+) -> Result<D3DDISPLAYMODE, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
+    if swap != 0 {
+        return Err(INVALID);
+    }
+    Ok(if d.extended {
+        mode_value(env)
+    } else {
+        device_mode(env, d.chain.parameters)
+    })
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetDisplayMode",level=implement)]
 pub(super) fn device_display(
@@ -197,30 +230,21 @@ pub(super) fn device_display(
     swap: u32,
     output: GuestPtr<D3DDISPLAYMODE>,
 ) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
-    };
-    if swap != 0 {
-        return INVALID;
+    match env.with_service_env(|env| device_display_value(env, this.addr(), swap)) {
+        Ok(mode) => put(env, output, mode),
+        Err(code) => code,
     }
-    let mode = if d.extended {
-        mode_value(env)
-    } else {
-        device_mode(env, d.chain.parameters)
-    };
-    put(env, output, mode)
 }
-#[win32(d3d9,name="IDirect3D9::CheckDeviceType",level=implement)]
-fn check_type(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+pub(super) fn check_type_op(
+    env: &ServiceEnv<'_>,
+    this: u32,
     adapter: u32,
     kind: i32,
     format: u32,
     back: u32,
     _windowed: i32,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || kind != 1 {
+    if !factory(env, this, adapter) || kind != 1 {
         return INVALID;
     }
     if available(env) && matches!(format, 21 | 22) && matches!(back, 0 | 21 | 22) {
@@ -229,12 +253,25 @@ fn check_type(
         UNAVAILABLE
     }
 }
-/// D3DOK_NOAUTOGEN: creation succeeds, but the texture gets no sublevels.
-pub(super) const NO_AUTOGEN: u32 = 0x0876_086f;
-#[win32(d3d9,name="IDirect3D9::CheckDeviceFormat",level=implement)]
-fn check_format(
+#[win32(d3d9,name="IDirect3D9::CheckDeviceType",level=implement)]
+pub(super) fn check_type(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
+    adapter: u32,
+    kind: i32,
+    format: u32,
+    back: u32,
+    windowed: i32,
+) -> u32 {
+    env.with_service_env(|env| {
+        check_type_op(env, this.addr(), adapter, kind, format, back, windowed)
+    })
+}
+/// D3DOK_NOAUTOGEN: creation succeeds, but the texture gets no sublevels.
+pub(super) const NO_AUTOGEN: u32 = 0x0876_086f;
+pub(super) fn check_format_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
     adapter: u32,
     kind: i32,
     format: u32,
@@ -242,7 +279,7 @@ fn check_format(
     resource: i32,
     check: u32,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || kind != 1 || check == 0 {
+    if !factory(env, this, adapter) || kind != 1 || check == 0 {
         return INVALID;
     }
     // QUERY_FILTER asks for filtering beyond point sampling, which every
@@ -250,7 +287,7 @@ fn check_format(
     // post-pixel-shader blending works on render-target color formats.
     if usage & resources::AUTOGEN != 0
         && matches!(
-            com(env).get::<Payload>(&env.sys.objects, this.addr()),
+            com(env).get::<Payload>(&env.services.objects, this.into()),
             Some(Payload::Factory(Dialect::D3D8))
         )
     {
@@ -288,13 +325,64 @@ fn check_format(
             0
         }
     } else {
-        adv_abi::record_probe_rejection(
+        adv_abi::record_probe_rejection_service(
             env,
             "d3d9.dll!IDirect3D9::CheckDeviceFormat",
             &format!("fmt={format} usage={raw_usage:#x} res={resource} check={check}"),
         );
         UNAVAILABLE
     }
+}
+#[win32(d3d9,name="IDirect3D9::CheckDeviceFormat",level=implement)]
+pub(super) fn check_format(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    adapter: u32,
+    kind: i32,
+    format: u32,
+    usage: u32,
+    resource: i32,
+    check: u32,
+) -> u32 {
+    env.with_service_env(|env| {
+        check_format_op(
+            env,
+            this.addr(),
+            adapter,
+            kind,
+            format,
+            usage,
+            resource,
+            check,
+        )
+    })
+}
+pub(super) fn check_multisample_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    adapter: u32,
+    kind: i32,
+    format: u32,
+    samples: i32,
+) -> Result<u32, u32> {
+    if !factory(env, this, adapter) || !(0..=16).contains(&samples) {
+        return Err(INVALID);
+    }
+    if kind != 1 {
+        return Err(0x8876086b);
+    }
+    if !available(env)
+        || !(supports(env, format, format::Usage::RenderTarget) || depth::format(format).is_some())
+        || samples != 0
+    {
+        adv_abi::record_probe_rejection_service(
+            env,
+            "d3d9.dll!IDirect3D9::CheckDeviceMultiSampleType",
+            &format!("fmt={format} samples={samples}"),
+        );
+        return Err(UNAVAILABLE);
+    }
+    Ok(1)
 }
 #[win32(d3d9,name="IDirect3D9::CheckDeviceMultiSampleType",level=implement)]
 pub(super) fn check_multisample(
@@ -307,40 +395,29 @@ pub(super) fn check_multisample(
     samples: i32,
     quality: GuestPtr<u32>,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || !(0..=16).contains(&samples) {
-        return INVALID;
-    }
-    if kind != 1 {
-        return 0x8876086b;
-    } // D3DERR_INVALIDDEVICE
-    if !available(env)
-        || !(supports(env, format, format::Usage::RenderTarget) || depth::format(format).is_some())
-        || samples != 0
-    {
-        adv_abi::record_probe_rejection(
-            env,
-            "d3d9.dll!IDirect3D9::CheckDeviceMultiSampleType",
-            &format!("fmt={format} samples={samples}"),
-        );
-        return UNAVAILABLE;
-    }
-    if quality.is_null() {
-        0
-    } else {
-        put(env, quality, 1)
+    match env.with_service_env(|env| {
+        check_multisample_op(env, this.addr(), adapter, kind, format, samples)
+    }) {
+        Ok(levels) => {
+            if quality.is_null() {
+                0
+            } else {
+                put(env, quality, levels)
+            }
+        }
+        Err(code) => code,
     }
 }
-#[win32(d3d9,name="IDirect3D9::CheckDepthStencilMatch",level=implement)]
-fn check_depth(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+pub(super) fn check_depth_op(
+    env: &ServiceEnv<'_>,
+    this: u32,
     adapter: u32,
     kind: i32,
     format: u32,
     target: u32,
     depth: u32,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || kind != 1 {
+    if !factory(env, this, adapter) || kind != 1 {
         INVALID
     } else if available(env)
         && format == 22
@@ -352,16 +429,29 @@ fn check_depth(
         UNAVAILABLE
     }
 }
-#[win32(d3d9,name="IDirect3D9::CheckDeviceFormatConversion",level=implement)]
-fn check_conversion(
+#[win32(d3d9,name="IDirect3D9::CheckDepthStencilMatch",level=implement)]
+pub(super) fn check_depth(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
+    adapter: u32,
+    kind: i32,
+    format: u32,
+    target: u32,
+    depth: u32,
+) -> u32 {
+    env.with_service_env(|env| {
+        check_depth_op(env, this.addr(), adapter, kind, format, target, depth)
+    })
+}
+pub(super) fn check_conversion_op(
+    env: &ServiceEnv<'_>,
+    this: u32,
     adapter: u32,
     kind: i32,
     source: u32,
     target: u32,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || kind != 1 {
+    if !factory(env, this, adapter) || kind != 1 {
         return INVALID;
     }
     if available(env) && format::convertible(source, target) {
@@ -370,11 +460,22 @@ fn check_conversion(
         UNAVAILABLE
     }
 }
+#[win32(d3d9,name="IDirect3D9::CheckDeviceFormatConversion",level=implement)]
+pub(super) fn check_conversion(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    adapter: u32,
+    kind: i32,
+    source: u32,
+    target: u32,
+) -> u32 {
+    env.with_service_env(|env| check_conversion_op(env, this.addr(), adapter, kind, source, target))
+}
 // D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS and D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING.
 pub(super) const CAN_AUTOGEN_MIPMAP: u32 = 0x4000_0000;
 pub(super) const MRT_CAPS: u32 = 0x40000 | 0x80000;
 
-pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
+pub(super) fn caps(env: &ServiceEnv<'_>) -> Result<D3DCAPS9, u32> {
     let g = env.ext.get::<State>().gpu.as_ref().ok_or(UNAVAILABLE)?;
     g.check().map_err(|_| DEVICE_LOST)?;
     // 4096 is what D3D9-era hardware reported and titles test against; a full
@@ -461,13 +562,29 @@ pub(super) fn factory_caps(
     kind: i32,
     output: GuestPtr<D3DCAPS9>,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || kind != 1 {
-        return INVALID;
-    }
-    match caps(env) {
+    match env.with_service_env(|env| {
+        if !factory(env, this.addr(), adapter) || kind != 1 {
+            return Err(INVALID);
+        }
+        caps(env)
+    }) {
         Ok(c) => put(env, output, c),
         Err(e) => e,
     }
+}
+pub(super) fn device_caps_value(env: &ServiceEnv<'_>, this: u32) -> Result<D3DCAPS9, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
+    let mut c = caps(env)?;
+    if d.creation.software() && c.VertexShaderVersion == 0xfffe_0300 {
+        c.VertexShaderVersion = 0xfffe_0200;
+        c.MaxVertexShader30InstructionSlots = 0;
+        c.VertexTextureFilterCaps = 0;
+        c.VS20Caps.Caps = 0;
+        c.VS20Caps.DynamicFlowControlDepth = 0;
+    }
+    Ok(c)
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetDeviceCaps",level=implement)]
 pub(super) fn device_caps(
@@ -475,24 +592,8 @@ pub(super) fn device_caps(
     this: GuestPtr<()>,
     output: GuestPtr<D3DCAPS9>,
 ) -> u32 {
-    if device(env, this.addr()).is_none() {
-        return INVALID;
-    }
-    match caps(env) {
-        Ok(mut c) => {
-            // Software VP has the same bounded 256-register file here. Its
-            // larger SM3 constant space is intentionally not advertised.
-            if device(env, this.addr()).is_some_and(|d| d.creation.software())
-                && c.VertexShaderVersion == 0xfffe_0300
-            {
-                c.VertexShaderVersion = 0xfffe_0200;
-                c.MaxVertexShader30InstructionSlots = 0;
-                c.VertexTextureFilterCaps = 0;
-                c.VS20Caps.Caps = 0;
-                c.VS20Caps.DynamicFlowControlDepth = 0;
-            }
-            put(env, output, c)
-        }
+    match env.with_service_env(|env| device_caps_value(env, this.addr())) {
+        Ok(c) => put(env, output, c),
         Err(e) => e,
     }
 }
@@ -510,15 +611,18 @@ mod tests {
             ext: &mut m.ext,
             thunk: 0,
         };
-        let (pointer, _) = object(
-            &mut env,
-            "IDirect3D9",
-            IID_FACTORY,
-            Payload::Factory(Dialect::D3D9),
-        )
-        .unwrap();
+        let (pointer, _) = env
+            .with_service_env(|e| {
+                object(
+                    e,
+                    "IDirect3D9",
+                    IID_FACTORY,
+                    Payload::Factory(Dialect::D3D9),
+                )
+            })
+            .unwrap();
         let this = GuestPtr::new(pointer);
-        let address = alloc(&mut env, 4096).unwrap();
+        let address = env.with_service_env(|e| alloc(e, 4096)).unwrap();
         let output = GuestPtr::<D3DCAPS9>::new(address);
         assert_eq!(factory_caps(&mut env, this, 0, 1, output), UNAVAILABLE);
         assert_eq!(check_type(&mut env, this, 0, 1, 22, 21, 1), UNAVAILABLE);
@@ -556,15 +660,18 @@ mod tests {
             ext: &mut m.ext,
             thunk: 0,
         };
-        let (pointer, _) = object(
-            &mut env,
-            "IDirect3D9",
-            IID_FACTORY,
-            Payload::Factory(Dialect::D3D9),
-        )
-        .unwrap();
+        let (pointer, _) = env
+            .with_service_env(|e| {
+                object(
+                    e,
+                    "IDirect3D9",
+                    IID_FACTORY,
+                    Payload::Factory(Dialect::D3D9),
+                )
+            })
+            .unwrap();
         let this = GuestPtr::new(pointer);
-        let value = caps(&env).unwrap();
+        let value = env.with_service_env(|e| caps(e)).unwrap();
         assert_eq!(value.TextureOpCaps, 0x1a7f);
         assert_eq!(value.FVFCaps & 0xffff, 2);
         assert_eq!(value.StretchRectFilterCaps, 0x03000300);
@@ -588,7 +695,7 @@ mod tests {
                 sm3: true,
             },
         );
-        let sm3 = caps(&env).unwrap();
+        let sm3 = env.with_service_env(|e| caps(e)).unwrap();
         assert_eq!(
             (sm3.VertexShaderVersion, sm3.PixelShaderVersion),
             (0xfffe0300, 0xffff0300)
@@ -602,8 +709,10 @@ mod tests {
             UNAVAILABLE
         );
         let (software, software_id, _, _) = super::super::tests::setup(&mut env);
-        let software_output =
-            GuestPtr::new(alloc(&mut env, std::mem::size_of::<D3DCAPS9>() as u32).unwrap());
+        let software_output = GuestPtr::new(
+            env.with_service_env(|e| alloc(e, std::mem::size_of::<D3DCAPS9>() as u32))
+                .unwrap(),
+        );
         assert_eq!(
             device_caps(&mut env, GuestPtr::new(software), software_output),
             0
@@ -617,8 +726,11 @@ mod tests {
             (0xfffe0200, 0xffff0300)
         );
         assert_eq!(software_caps.VertexTextureFilterCaps, 0);
-        if let Some(Payload::Device(d)) =
-            com(&env).get_identity_mut(&mut env.sys.objects, software_id)
+        if let Some(Payload::Device(d)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, software_id)
         {
             d.creation = creation::State::new(0, 1, 0, 0x42).unwrap();
         }
@@ -755,7 +867,7 @@ mod tests {
             adapter_monitor(&mut env, GuestPtr::new(0), 0),
             adv_abi::Handle(0)
         );
-        let at = alloc(&mut env, 4096).unwrap();
+        let at = env.with_service_env(|e| alloc(e, 4096)).unwrap();
         assert_eq!(factory_caps(&mut env, this, 0, 1, GuestPtr::new(at)), 0);
         assert_eq!(GuestPtr::<D3DCAPS9>::new(at).read(env.cpu).unwrap(), value);
         assert_eq!(
@@ -778,18 +890,21 @@ mod tests {
             ext: &mut m.ext,
             thunk: 0,
         };
-        let (pointer, _) = object(
-            &mut env,
-            "IDirect3D9",
-            IID_FACTORY,
-            Payload::Factory(Dialect::D3D9),
-        )
-        .unwrap();
+        let (pointer, _) = env
+            .with_service_env(|e| {
+                object(
+                    e,
+                    "IDirect3D9",
+                    IID_FACTORY,
+                    Payload::Factory(Dialect::D3D9),
+                )
+            })
+            .unwrap();
         let this = GuestPtr::new(pointer);
         let count = mode_count(&mut env, this, 0, 22);
         assert!(count >= 7, "expected standard mode catalog, got {count}");
         assert_eq!(mode_count(&mut env, this, 0, 21), 0);
-        let out = GuestPtr::<D3DDISPLAYMODE>::new(alloc(&mut env, 64).unwrap());
+        let out = GuestPtr::<D3DDISPLAYMODE>::new(env.with_service_env(|e| alloc(e, 64)).unwrap());
         let mut sizes = Vec::new();
         for index in 0..count {
             assert_eq!(mode(&mut env, this, 0, 22, index, out), 0);
@@ -803,14 +918,24 @@ mod tests {
         assert_eq!(mode(&mut env, this, 0, 22, count, out), INVALID);
 
         let (dev_ptr, dev_id, _, _) = super::super::tests::setup(&mut env);
-        if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, dev_id) {
+        if let Some(Payload::Device(d)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, dev_id)
+        {
             d.chain.parameters.Windowed = 1;
         }
         assert_eq!(device_display(&mut env, GuestPtr::new(dev_ptr), 0, out), 0);
         let windowed = out.read(env.cpu).unwrap();
         assert_eq!((windowed.Width, windowed.Height), (16, 12));
 
-        if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, dev_id) {
+        if let Some(Payload::Device(d)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, dev_id)
+        {
             d.chain.parameters.Windowed = 0;
             d.chain.parameters.BackBufferWidth = 1600;
             d.chain.parameters.BackBufferHeight = 900;
@@ -835,7 +960,7 @@ mod tests {
         env.ext.get_mut::<State>().provider.display = |_| (2560, 1440, 60);
         let now = env.sys.clock.now_us();
         env.sys.clock.advance_to(now + 12_000); // ~72% through a 16.67 ms 60 Hz frame
-        let raster_out = GuestPtr::<[u32; 2]>::new(alloc(&mut env, 16).unwrap());
+        let raster_out = GuestPtr::<[u32; 2]>::new(env.with_service_env(|e| alloc(e, 16)).unwrap());
         assert!(matches!(
             super::super::raster_status(&mut env, GuestPtr::new(dev_ptr), 0, raster_out),
             Outcome::Return(0)

@@ -9,7 +9,7 @@
   import { library } from "../lib/library.svelte";
   import { networkError } from "../lib/network.svelte";
   import {
-    VisibleChecks, assessment, gameAccess, readinessIssue, shareErrorKey, supported,
+    VisibleChecks, advisory as adviceFor, gameAccess, readinessIssue, shareErrorKey, supported,
     type Access, type Permissions, type Readiness,
   } from "../lib/sharing";
 
@@ -167,7 +167,7 @@
           {@const access = gameAccess(rule, permissions.fullLibrary && !excluded.has(game.id), ready)}
           {@const shared = access === "download" || access === "play"}
           {@const offered = !!rule?.offered}
-          {@const advisory = ready && (info.opengl || info.disc || info.registry) ? t(assessment(info)) : ""}
+          {@const advisory = info && adviceFor(info) ? t(adviceFor(info)) : ""}
           <div class="entry row-acts" data-game={game.id} use:watch={game.id}>
             <div class="title">
               <strong>{game.title}</strong>

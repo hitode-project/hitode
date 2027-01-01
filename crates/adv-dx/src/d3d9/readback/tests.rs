@@ -3,13 +3,43 @@ use super::*;
 use adv_cpu::{JitCpu, backend::Guest};
 use adv_machine::{ObjectLimits, Objects};
 
+// spec: GFX-COPY-4
+#[test]
+fn planar_upload_reads_chroma_across_a_win64_chunk_boundary() {
+    use adv_cpu::amd64::SparseMemory;
+    let boundary = 0x1_0010_0000;
+    let mut memory = SparseMemory::new(2);
+    memory
+        .map_zeroed(boundary - 4096, 8192, Prot::RW.into())
+        .unwrap();
+    let address = boundary - 8;
+    let nv12 = u32::from_le_bytes(*b"NV12");
+    let planes = [81, 81, 41, 41, 81, 81, 41, 41, 90, 240, 240, 110];
+    memory.write(address, &planes).unwrap();
+    assert!(memory.shared_bytes(address, planes.len()).is_none());
+    assert_eq!(
+        planar_pixels(&memory, &mut Vec::new(), address, nv12, 4, 2).unwrap(),
+        crate::dshow::yuv420_to_bgra(nv12, 4, 2, &planes).unwrap()
+    );
+}
+
 fn fixture(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
     let (device, owner, pointer, id) = super::super::tests::setup(env);
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) {
+    if let Some(Payload::Device(d)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, owner)
+    {
         d.chain.parameters.Flags = 1;
         d.chain.back_buffer = Some(id);
     }
-    if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+    if let Some(Payload::Resource(r)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, id)
+    {
         r.desc.Pool = 0;
         r.desc.Usage = 1;
         r.desc.Format = 21;
@@ -47,9 +77,9 @@ fn blocked_readback_keeps_pixels_from_before_a_later_write() {
             .insert("IDirect3DTexture9", 0);
         let src = f.render_target(4, 3, 21);
         let source = {
-            let env = env(&mut f.m);
-            let surface = resources::resource(&env, src).unwrap().surface.unwrap();
-            (env.ext.get::<State>().provider.target)(env.ext, surface).unwrap()
+            let surface =
+                f.m.with_service_env(|e| resources::resource(e, src).unwrap().surface.unwrap());
+            (f.m.ext.get::<State>().provider.target)(&f.m.ext, surface).unwrap()
         };
         let output = f.packet(0u32);
         let dst = if busy {
@@ -308,7 +338,7 @@ fn standalone_render_target_locks_read_gpu_pixels_and_upload_writes() {
 #[test]
 fn actual_windowed_lockable_parameters_preserve_flags_and_use_client_size() {
     let mut m = super::super::tests::machine();
-    let env = env(&mut m);
+    let mut env = env(&mut m);
     let parameters = D3DPRESENT_PARAMETERS {
         BackBufferFormat: 21,
         BackBufferCount: 1,
@@ -319,17 +349,20 @@ fn actual_windowed_lockable_parameters_preserve_flags_and_use_client_size() {
         ..D3DPRESENT_PARAMETERS::default()
     };
     for flags in [0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13] {
-        let normalized = normalize(
-            &env,
-            D3DPRESENT_PARAMETERS {
-                Flags: flags,
-                ..parameters
-            },
-            0,
-            None,
-            false,
-        )
-        .unwrap();
+        let normalized = env
+            .with_service_env(|e| {
+                normalize(
+                    e,
+                    D3DPRESENT_PARAMETERS {
+                        Flags: flags,
+                        ..parameters
+                    },
+                    0,
+                    None,
+                    false,
+                )
+            })
+            .unwrap();
         assert_eq!(
             (normalized.BackBufferWidth, normalized.BackBufferHeight),
             (16, 12)
@@ -348,7 +381,7 @@ fn actual_windowed_lockable_parameters_preserve_flags_and_use_client_size() {
         },
     ] {
         assert!(matches!(
-            normalize(&env, bad, 0, None, false),
+            env.with_service_env(|e| normalize(e, bad, 0, None, false)),
             Err(UNAVAILABLE)
         ));
     }
@@ -376,41 +409,46 @@ fn output_range_failure_does_not_lock_or_allocate_and_pending_lock_cannot_unlock
         Outcome::Return(INVALID)
     ));
     assert_eq!(env.cpu.read_u32(output.addr()).unwrap(), 0xdeadbeef);
-    let r = resources::resource(&env, pointer).unwrap();
-    assert_eq!(r.storage, 0);
-    assert!(r.lock.is_none());
-    assert!(lockable_back_buffer(&env, pointer, r));
-    if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
+    env.with_service_env(|e| {
+        let r = resources::resource(e, pointer).unwrap();
+        assert_eq!(r.storage, 0);
+        assert!(r.lock.is_none());
+        assert!(lockable_back_buffer(e, pointer, r));
+    });
+    if let Some(Payload::Device(d)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, owner)
+    {
         d.chain.parameters.Flags = 0;
     }
-    assert!(!lockable_back_buffer(
-        &env,
+    assert!(!env.with_service_env(|e| lockable_back_buffer(
+        e,
         pointer,
-        resources::resource(&env, pointer).unwrap()
-    ));
-    set_lock(
-        &mut env,
-        id,
-        Some(pending(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 8,
-                h: 6,
-            },
-            0x10,
-        )),
-    );
+        resources::resource(e, pointer).unwrap()
+    )));
+    env.with_service_env(|e| {
+        set_lock(
+            e,
+            id,
+            Some(pending(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                },
+                0x10,
+            )),
+        );
+    });
     assert!(matches!(
         unlock(&mut env, GuestPtr::new(pointer)),
         Outcome::Return(INVALID)
     ));
     assert!(
-        !resources::resource(&env, pointer)
-            .unwrap()
-            .lock
-            .unwrap()
-            .ready
+        !env.with_service_env(|e| resources::resource(e, pointer).unwrap().lock.unwrap().ready)
     );
 }
 
@@ -419,10 +457,15 @@ fn readonly_rect_publication_uses_full_pitch_and_unlock_retains_one_staging_allo
     let mut m = super::super::tests::machine();
     let mut env = env(&mut m);
     let (_, _, pointer, id) = fixture(&mut env);
-    let storage = alloc(&mut env, 8 * 6 * 4).unwrap();
-    let output = GuestPtr::<D3DLOCKED_RECT>::new(alloc(&mut env, 8).unwrap());
-    if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
-        r.storage = storage;
+    let storage = env.with_service_env(|e| alloc(e, 8 * 6 * 4)).unwrap();
+    let output = GuestPtr::<D3DLOCKED_RECT>::new(env.with_service_env(|e| alloc(e, 8)).unwrap());
+    if let Some(Payload::Resource(r)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, id)
+    {
+        r.storage = u64::from(storage);
     }
     let rectangle = Rect {
         x: 2,
@@ -431,22 +474,24 @@ fn readonly_rect_publication_uses_full_pitch_and_unlock_retains_one_staging_allo
         h: 3,
     };
     for _ in 0..3 {
-        set_lock(&mut env, id, Some(pending(rectangle, 0x10)));
-        assert_eq!(publish_lock(&mut env, id, output, 0), 0);
+        env.with_service_env(|e| set_lock(e, id, Some(pending(rectangle, 0x10))));
+        assert_eq!(
+            env.with_service_env(|e| publish_lock(e, id, LockOutput::Win32(output), 0)),
+            0
+        );
         let value = output.read(env.cpu).unwrap();
         assert_eq!((value.Pitch, value.pBits), (32, storage + 40));
         assert!(
-            resources::resource(&env, pointer)
-                .unwrap()
-                .lock
-                .unwrap()
-                .ready
+            env.with_service_env(|e| resources::resource(e, pointer).unwrap().lock.unwrap().ready)
         );
         assert!(matches!(
             unlock(&mut env, GuestPtr::new(pointer)),
             Outcome::Return(0)
         ));
-        assert_eq!(resources::resource(&env, pointer).unwrap().storage, storage);
+        assert_eq!(
+            env.with_service_env(|e| resources::resource(e, pointer).unwrap().storage),
+            u64::from(storage)
+        );
     }
     assert!(env.ext.get::<State>().pending.is_empty());
     assert!(env.ext.get::<State>().transfers.is_empty());
@@ -475,46 +520,60 @@ fn delayed_output_protection_and_cancel_clear_lock_without_changing_public_count
     let objects = env.sys.objects.object_count();
     let owner_refs = env.sys.objects.strong_count(owner).unwrap();
     let resource_refs = env.sys.objects.strong_count(id).unwrap();
-    let event = retain_transfer(&mut env, owner, id).unwrap();
-    set_lock(
-        &mut env,
-        id,
-        Some(pending(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 8,
-                h: 6,
-            },
-            0,
-        )),
+    let event = env
+        .with_service_env(|e| retain_transfer(e, owner, id))
+        .unwrap();
+    env.with_service_env(|e| {
+        set_lock(
+            e,
+            id,
+            Some(pending(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                },
+                0,
+            )),
+        );
+    });
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(0)
     );
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
     env.cpu.protect(page + 4096, 4096, Prot::READ).unwrap();
-    assert_eq!(publish_lock(&mut env, id, output, 0), INVALID);
+    assert_eq!(
+        env.with_service_env(|e| publish_lock(e, id, LockOutput::Win32(output), 0)),
+        INVALID
+    );
     assert_eq!(env.cpu.read_u32(output.addr()).unwrap(), 123);
-    release_transfer(&mut env, event, id, owner, true);
-    assert!(resources::resource(&env, pointer).unwrap().lock.is_none());
+    env.with_service_env(|e| release_transfer(e, event, id, owner, true));
+    assert!(env.with_service_env(|e| resources::resource(e, pointer).unwrap().lock.is_none()));
     assert_eq!(env.sys.objects.object_count(), objects);
     assert_eq!(env.sys.objects.strong_count(owner), Some(owner_refs));
     assert_eq!(env.sys.objects.strong_count(id), Some(resource_refs));
     // The same cleanup is used when the owning context exits before map completion.
-    let event = retain_transfer(&mut env, owner, id).unwrap();
-    set_lock(
-        &mut env,
-        id,
-        Some(pending(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 8,
-                h: 6,
-            },
-            0,
-        )),
-    );
-    release_transfer(&mut env, event, id, owner, true);
-    assert!(resources::resource(&env, pointer).unwrap().lock.is_none());
+    let event = env
+        .with_service_env(|e| retain_transfer(e, owner, id))
+        .unwrap();
+    env.with_service_env(|e| {
+        set_lock(
+            e,
+            id,
+            Some(pending(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                },
+                0,
+            )),
+        );
+    });
+    env.with_service_env(|e| release_transfer(e, event, id, owner, true));
+    assert!(env.with_service_env(|e| resources::resource(e, pointer).unwrap().lock.is_none()));
     assert_eq!(env.sys.objects.object_count(), objects);
 }
 
@@ -523,12 +582,20 @@ fn failed_second_retain_and_event_exhaustion_roll_back_existing_com_owners() {
     let mut m = super::super::tests::machine();
     let mut env = env(&mut m);
     let (_, owner, _, id) = fixture(&mut env);
-    assert!(com(&env).retain_internal(&mut env.sys.objects, id));
+    assert!(
+        env.ext
+            .get::<State>()
+            .com
+            .retain_internal(&mut env.sys.objects, id)
+    );
     let counts = (
         env.sys.objects.strong_count(owner),
         env.sys.objects.strong_count(id),
     );
-    assert_eq!(retain_transfer(&mut env, owner, id), Err(OUT_OF_MEMORY));
+    assert_eq!(
+        env.with_service_env(|e| retain_transfer(e, owner, id)),
+        Err(OUT_OF_MEMORY)
+    );
     assert_eq!(
         (
             env.sys.objects.strong_count(owner),
@@ -550,7 +617,10 @@ fn failed_second_retain_and_event_exhaustion_roll_back_existing_com_owners() {
         env.sys.objects.strong_count(owner),
         env.sys.objects.strong_count(id),
     );
-    assert_eq!(retain_transfer(&mut env, owner, id), Err(OUT_OF_MEMORY));
+    assert_eq!(
+        env.with_service_env(|e| retain_transfer(e, owner, id)),
+        Err(OUT_OF_MEMORY)
+    );
     assert_eq!(
         (
             env.sys.objects.strong_count(owner),
@@ -559,7 +629,7 @@ fn failed_second_retain_and_event_exhaustion_roll_back_existing_com_owners() {
         counts
     );
     assert_eq!(env.sys.objects.object_count(), 3);
-    assert!(resources::resource(&env, pointer).unwrap().lock.is_none());
+    assert!(env.with_service_env(|e| resources::resource(e, pointer).unwrap().lock.is_none()));
 }
 
 // spec: GFX-COPY-2, GFX-REC-2
@@ -974,14 +1044,15 @@ fn partial_readonly_unlock_releases_an_oversized_patch() {
     let locked = f.lock(surface, rect, 0x10);
     f.m.cpu.write_u32(locked.pBits, 0).unwrap();
     f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
-    let e = env(&mut f.m);
-    let shadow = resources::resource(&e, surface)
-        .unwrap()
-        .offscreen_shadow
-        .as_ref()
-        .unwrap();
-    assert!(shadow.tiles.iter().all(Option::is_none));
-    assert_eq!(shadow.bytes, bytemuck::cast_slice::<_, u8>(&pixels));
+    f.m.with_service_env(|e| {
+        let shadow = resources::resource(e, surface)
+            .unwrap()
+            .offscreen_shadow
+            .as_ref()
+            .unwrap();
+        assert!(shadow.tiles.iter().all(Option::is_none));
+        assert_eq!(shadow.bytes, bytemuck::cast_slice::<_, u8>(&pixels));
+    });
 }
 
 // spec: GFX-COPY-4, GFX-REC-1
@@ -1005,13 +1076,14 @@ fn independent_tile_updates_bound_mappings_and_preserve_every_pixel() {
         f.m.cpu.write_u32(part.pBits, pixels[x as usize]).unwrap();
         f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
     }
-    let e = env(&mut f.m);
-    let shadow = resources::resource(&e, surface)
-        .unwrap()
-        .offscreen_shadow
-        .as_ref()
-        .unwrap();
-    assert!(shadow.patches.len() <= MAX_OFFSCREEN_UPLOAD_RECTS);
+    f.m.with_service_env(|e| {
+        let shadow = resources::resource(e, surface)
+            .unwrap()
+            .offscreen_shadow
+            .as_ref()
+            .unwrap();
+        assert!(shadow.patches.len() <= MAX_OFFSCREEN_UPLOAD_RECTS);
+    });
     let commands = f.m.ext.get::<State>().frames.recorded_commands;
     let full = f.lock(surface, 0, 0);
     f.m.cpu
@@ -1035,16 +1107,15 @@ fn shared_upload_tiles_survive_partial_locks_and_replacement() {
         .write(first.pBits, bytemuck::cast_slice(&pixels))
         .unwrap();
     f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
-    {
-        let env = env(&mut f.m);
-        let shadow = resources::resource(&env, surface)
+    f.m.with_service_env(|env| {
+        let shadow = resources::resource(env, surface)
             .unwrap()
             .offscreen_shadow
             .as_ref()
             .unwrap();
         assert!(shadow.tiles.iter().all(Option::is_some) && !shadow.tiles.is_empty());
         assert_ne!(shadow.bytes, bytemuck::cast_slice::<_, u8>(&pixels));
-    }
+    });
 
     // Replace most of the first allocation, including the short bottom band.
     let next = f.lock(surface, 0, 0);
@@ -1195,12 +1266,11 @@ fn default_offscreen_unlock_failure_does_not_commit_stale_shadow() {
         Outcome::Return(UNAVAILABLE)
     ));
     f.m.ext.get_mut::<State>().gpu = gpu;
-    {
-        let e = env(&mut f.m);
-        let r = resources::resource(&e, offscreen).unwrap();
+    f.m.with_service_env(|e| {
+        let r = resources::resource(e, offscreen).unwrap();
         assert!(r.offscreen_shadow.is_none());
         assert!(r.lock.is_some_and(|l| l.ready));
-    }
+    });
 
     // Retrying UnlockRect succeeds and uploads the modified pixel to the GPU.
     f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);

@@ -9,17 +9,17 @@ pub(super) fn register(registry: &mut Registry) {
     }
 }
 
-fn current(env: &Env<'_>, this: u32) -> Result<Id, u32> {
+fn current(env: &ServiceEnv<'_>, this: u32) -> Result<Id, u32> {
     let d = device(env, this).ok_or(INVALID)?;
     d.render_target.or(d.chain.back_buffer).ok_or(INVALID)
 }
 
-pub(super) fn draw_target(env: &Env<'_>, this: u32) -> Result<Target, u32> {
+pub(super) fn draw_target(env: &ServiceEnv<'_>, this: u32) -> Result<Target, u32> {
     let d = device(env, this).ok_or(INVALID)?;
     draw_target_of(env, d)
 }
 
-fn target_surface(env: &Env<'_>, r: &Resource) -> Result<Target, u32> {
+fn target_surface(env: &ServiceEnv<'_>, r: &Resource) -> Result<Target, u32> {
     // Authored native D3D9 permits Clear/draw while a lockable back buffer is
     // locked. Other default-pool resource locks still prohibit GPU drawing.
     if dc::leased(env, r)
@@ -33,7 +33,7 @@ fn target_surface(env: &Env<'_>, r: &Resource) -> Result<Target, u32> {
         .ok_or(INVALID)
 }
 
-fn validate_surface(env: &Env<'_>, device_id: Id, address: u32) -> Result<Id, u32> {
+fn validate_surface(env: &ServiceEnv<'_>, device_id: Id, address: u32) -> Result<Id, u32> {
     let Some(r) = resources::resource(env, address) else {
         return Err(INVALID);
     };
@@ -42,20 +42,21 @@ fn validate_surface(env: &Env<'_>, device_id: Id, address: u32) -> Result<Id, u3
         return Err(INVALID);
     }
     Ok(com(env)
-        .identity::<Payload>(&env.sys.objects, address)
+        .identity::<Payload>(&env.services.objects, address.into())
         .unwrap())
 }
 
-pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
+pub(super) fn draw_target_of(env: &ServiceEnv<'_>, d: &Device) -> Result<Target, u32> {
     let id = d.render_target.or(d.chain.back_buffer).ok_or(INVALID)?;
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
         return Err(INVALID);
     };
     let target = target_surface(env, r)?;
     let Some(secondary_id) = d.secondary_render_target else {
         return Ok(target);
     };
-    let Some(Payload::Resource(sr)) = com(env).get_identity(&env.sys.objects, secondary_id) else {
+    let Some(Payload::Resource(sr)) = com(env).get_identity(&env.services.objects, secondary_id)
+    else {
         return Err(INVALID);
     };
     let secondary = target_surface(env, sr)?;
@@ -64,34 +65,34 @@ pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
         .map_err(|_| INVALID)
 }
 
-pub(super) fn release_binding(env: &mut Env<'_>, binding: Option<Id>) {
+pub(super) fn release_binding(env: &mut ServiceEnv<'_>, binding: Option<Id>) {
     if let Some(id) = binding {
         let owner = resources::binding_owner(env, id);
-        if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, owner) {
+        if let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, owner) {
             super::destroy(env, dead);
         }
     }
 }
 
-pub(super) fn primary_size(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
+pub(super) fn primary_size(env: &ServiceEnv<'_>, this: u32) -> Result<(u32, u32), u32> {
     let d = device(env, this).ok_or(INVALID)?;
     let id = d.render_target.or(d.chain.back_buffer).ok_or(INVALID)?;
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
         return Err(INVALID);
     };
     let target = target_surface(env, r)?;
     Ok((target.image.width(), target.image.height()))
 }
 
-pub(super) fn refresh_hot_id(env: &Env<'_>, device_id: Id) {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device_id) else {
+pub(super) fn refresh_hot_id(env: &ServiceEnv<'_>, device_id: Id) {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, device_id) else {
         return;
     };
     d.hot.borrow_mut().target_size = primary_size(env, d.pointer).ok();
 }
 
-pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {
-    let (old, secondary) = match com(env).get_identity_mut(&mut env.sys.objects, device) {
+pub(super) fn reset_binding(env: &mut ServiceEnv<'_>, device: Id) {
+    let (old, secondary) = match com(env).get_identity_mut(&mut env.services.objects, device) {
         Some(Payload::Device(d)) => (d.render_target.take(), d.secondary_render_target.take()),
         _ => (None, None),
     };
@@ -104,9 +105,13 @@ pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {
 /// Native GPU images begin with undefined contents (on Apple Silicon Metal,
 /// unwritten lossless-compressed render targets decode as opaque #FF00FF), so
 /// dispatch an initial clear for each newly allocated color level.
-pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>) -> Outcome {
+pub(super) fn clear_initial(
+    env: &mut ServiceEnv<'_>,
+    owner: Id,
+    mut views: Vec<Target>,
+) -> ServiceOutcome {
     let Some(target) = views.pop() else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     let rectangle = adv_device::surface::Rect {
         x: 0,
@@ -133,21 +138,19 @@ pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>
     }
 }
 
-#[win32(d3d9,name="IDirect3DDevice9::CreateRenderTarget",level=implement)]
-pub(super) fn create(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+pub(super) fn create_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
     width: u32,
     height: u32,
     format: u32,
     samples: i32,
     quality: u32,
     lockable: i32,
-    output: GuestPtr<u32>,
-    shared: GuestPtr<u32>,
-) -> Outcome {
-    if output.write(env.cpu, 0).is_err() || device(env, this.addr()).is_none() {
-        return Outcome::Return(INVALID);
+    shared: bool,
+) -> Result<(u32, Id, Target), u32> {
+    if device(env, this).is_none() {
+        return Err(INVALID);
     }
     if width == 0
         || height == 0
@@ -155,28 +158,33 @@ pub(super) fn create(
             .checked_mul(height)
             .is_none_or(|n| n > 16 * 1024 * 1024)
     {
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     }
-    if samples != 0 || quality != 0 || !shared.is_null() {
-        return Outcome::Return(UNAVAILABLE);
+    if samples != 0 || quality != 0 || shared {
+        return Err(UNAVAILABLE);
     }
     let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
-        return Outcome::Return(UNAVAILABLE);
+        return Err(UNAVAILABLE);
     };
     let Some(storage) = format::storage(gpu, format, format::Usage::RenderTarget) else {
-        return Outcome::Return(UNAVAILABLE);
+        return Err(UNAVAILABLE);
     };
     let target = match storage.allocate(gpu, width, height, 1) {
         Ok(target) => target,
-        Err(error) => return gpu_error(error),
+        Err(error) => {
+            return Err(match gpu_error(error) {
+                ServiceOutcome::Return(code) => code,
+                _ => DEVICE_LOST,
+            });
+        }
     };
     let provider = env.ext.get::<State>().provider;
     let surface = match (provider.insert)(env.ext, target.clone()) {
         Ok(surface) => surface,
-        Err(_) => return Outcome::Return(OUT_OF_MEMORY),
+        Err(_) => return Err(OUT_OF_MEMORY),
     };
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     let Some((pointer, _)) = resources::make(
         env,
@@ -210,37 +218,76 @@ pub(super) fn create(
             auto_filter: 2,
         },
     ) else {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     };
-    if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+    Ok((pointer, owner, target))
+}
+
+#[win32(d3d9,name="IDirect3DDevice9::CreateRenderTarget",level=implement)]
+pub(super) fn create(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    width: u32,
+    height: u32,
+    format: u32,
+    samples: i32,
+    quality: u32,
+    lockable: i32,
+    output: GuestPtr<u32>,
+    shared: GuestPtr<u32>,
+) -> Outcome {
+    if output.write(env.cpu, 0).is_err() {
         return Outcome::Return(INVALID);
     }
-    clear_initial(env, owner, vec![target])
+    let (pointer, owner, target) = match env.with_service_env(|env| {
+        create_op(
+            env,
+            this.addr(),
+            width,
+            height,
+            format,
+            samples,
+            quality,
+            lockable,
+            !shared.is_null(),
+        )
+    }) {
+        Ok(created) => created,
+        Err(code) => return Outcome::Return(code),
+    };
+    if output.write(env.cpu, pointer).is_err() {
+        env.with_service_env(|env| release(env, pointer));
+        return Outcome::Return(INVALID);
+    }
+    crate::run_service_with(env, |env| clear_initial(env, owner, vec![target]))
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::SetRenderTarget",level=state)]
 pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: GuestPtr<()>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    env.with_service_env(|env| set_op(env, this.addr(), index, surface.addr()))
+}
+
+pub(super) fn set_op(env: &mut ServiceEnv<'_>, this: u32, index: u32, surface: u32) -> u32 {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
-    if index >= 4 || (index == 0 && surface.is_null()) {
+    if index >= 4 || (index == 0 && surface == 0) {
         return INVALID;
     }
     if index >= 2 {
         // NumSimultaneousRTs is 2: still accept NULL on slots 2..=3 so engines
         // clearing all four D3D9 slots succeed, and reject non-null bindings.
-        return if surface.is_null() { 0 } else { INVALID };
+        return if surface == 0 { 0 } else { INVALID };
     }
     if index == 1 {
         let old = d.secondary_render_target;
         let device_id = com(env)
-            .identity::<Payload>(&env.sys.objects, this.addr())
+            .identity::<Payload>(&env.services.objects, this.into())
             .unwrap();
-        let new = if surface.is_null() {
+        let new = if surface == 0 {
             None
         } else {
-            match validate_surface(env, device_id, surface.addr()) {
+            match validate_surface(env, device_id, surface) {
                 Ok(id) => Some(id),
                 Err(error) => return error,
             }
@@ -248,12 +295,12 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
         if old != new {
             if let Some(new_id) = new {
                 let owner = resources::binding_owner(env, new_id);
-                if !com(env).retain_internal(&mut env.sys.objects, owner) {
+                if !com(env).retain_internal(&mut env.services.objects, owner) {
                     return OUT_OF_MEMORY;
                 }
             }
             if let Some(Payload::Device(d)) =
-                com(env).get_identity_mut(&mut env.sys.objects, device_id)
+                com(env).get_identity_mut(&mut env.services.objects, device_id)
             {
                 d.secondary_render_target = new;
                 d.hot.borrow_mut().target_version += 1;
@@ -264,23 +311,25 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     }
     let old = d.render_target;
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
-    let new = match validate_surface(env, device_id, surface.addr()) {
+    let new = match validate_surface(env, device_id, surface) {
         Ok(id) => id,
         Err(error) => return error,
     };
-    let Some(r) = resources::resource(env, surface.addr()) else {
+    let Some(r) = resources::resource(env, surface) else {
         return INVALID;
     };
     let (width, height) = (r.desc.Width, r.desc.Height);
     if old != Some(new) {
         let owner = resources::binding_owner(env, new);
-        if !com(env).retain_internal(&mut env.sys.objects, owner) {
+        if !com(env).retain_internal(&mut env.services.objects, owner) {
             return OUT_OF_MEMORY;
         }
     }
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
+    if let Some(Payload::Device(d)) =
+        com(env).get_identity_mut(&mut env.services.objects, device_id)
+    {
         d.render_target = Some(new);
         {
             let mut hot = d.hot.borrow_mut();
@@ -303,34 +352,42 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     0
 }
 
-#[win32(d3d9,name="IDirect3DDevice9::GetRenderTarget",level=implement)]
-pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() || index >= 4 {
-        return INVALID;
+pub(super) fn get_op(env: &mut ServiceEnv<'_>, this: u32, index: u32) -> Result<u32, u32> {
+    if index >= 4 {
+        return Err(INVALID);
     }
     let id = if index == 0 {
-        match current(env, this.addr()) {
-            Ok(id) => id,
-            Err(error) => return error,
-        }
+        current(env, this)?
     } else {
-        let Some(d) = device(env, this.addr()) else {
-            return INVALID;
+        let Some(d) = device(env, this) else {
+            return Err(INVALID);
         };
         match (index, d.secondary_render_target) {
             (1, Some(id)) => id,
-            _ => return resources::NOT_FOUND,
+            _ => return Err(resources::NOT_FOUND),
         }
     };
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return INVALID;
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
+        return Err(INVALID);
     };
     let pointer = r.pointer;
     if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
+    Ok(pointer)
+}
+
+#[win32(d3d9,name="IDirect3DDevice9::GetRenderTarget",level=implement)]
+pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match env.with_service_env(|env| get_op(env, this.addr(), index)) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0

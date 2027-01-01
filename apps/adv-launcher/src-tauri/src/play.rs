@@ -711,6 +711,7 @@ impl Playback {
         }
         options.install_dir = program_files;
         crate::drive::apply(app, &mut options)?;
+        crate::drive::require_dotnet(&options)?;
         if let Ok(cache_root) = app.path().app_cache_dir() {
             // tools/dev.py opts in just this launcher process via adb run-as.
             #[cfg(all(target_os = "android", debug_assertions))]
@@ -727,7 +728,7 @@ impl Playback {
         let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
         let game = id.to_owned();
         tauri::async_runtime::spawn_blocking(move || {
-            crate::distribution::prepare_for(&app_data, Some(&game), prediction.as_deref())
+            crate::drive::prepare_wine(&app_data, Some(&game), prediction.as_deref())
         })
         .await
         .map_err(|e| e.to_string())??;

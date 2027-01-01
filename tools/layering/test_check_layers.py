@@ -36,6 +36,12 @@ class LayeringTest(unittest.TestCase):
         with mock.patch.dict(TRANSITIONAL, stale):
             self.assertTrue(violations({"adv-machine", "adv-pe"}, []))
 
+    def test_cross_arch_crate_edges_fail(self):
+        errors = check(("adv-cpu-x86", "adv-cpu-amd64", "normal"))
+        self.assertTrue(any("cross-arch dependency (x86 -> amd64)" in e for e in errors))
+        reverse = check(("adv-abi-amd64", "adv-abi-x86", "build"))
+        self.assertTrue(any("cross-arch dependency (amd64 -> x86)" in e for e in reverse))
+
 
 if __name__ == "__main__":
     unittest.main()

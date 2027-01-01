@@ -103,7 +103,7 @@ impl Calls<'_> {
         }) = self
             .draw
             .com
-            .and_then(|com| com.get_mut::<Object>(self.objects, args[0]))
+            .and_then(|com| com.get_mut::<Object>(self.objects, args[0].into()))
         else {
             return Ok(INVALID);
         };
@@ -213,10 +213,10 @@ impl Calls<'_> {
                 let pointer = if let Some(iid) = iid.filter(|_| pointer != 0) {
                     match self.draw.com.unwrap().resolve_interface::<ddraw::ComState>(
                         self.objects,
-                        pointer,
+                        pointer.into(),
                         iid,
                     ) {
-                        Ok(pointer) => pointer,
+                        Ok(pointer) => pointer as u32,
                         Err(_) => return Ok(INVALID),
                     }
                 } else {
@@ -539,7 +539,7 @@ impl Calls<'_> {
         let (fvf, data) = if vb {
             let Some(Object::VertexBuffer {
                 desc, data, locked, ..
-            }) = com.get::<Object>(self.objects, args[2])
+            }) = com.get::<Object>(self.objects, args[2].into())
             else {
                 return Ok(INVALID);
             };

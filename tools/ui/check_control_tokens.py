@@ -91,7 +91,6 @@ LEGACY_CEILINGS: dict[str, int] = {
     "apps/adv-launcher/src/components/ResumeGame.svelte": 2,
     "apps/adv-launcher/src/components/SaveImportSheet.svelte": 4,
     "apps/adv-launcher/src/components/SaveStorageSetting.svelte": 1,
-    "apps/adv-launcher/src/components/ScanExe.svelte": 4,
     "apps/adv-launcher/src/components/SettingsAccent.svelte": 10,
     "apps/adv-launcher/src/components/SettingsAppearance.svelte": 2,
     "apps/adv-launcher/src/components/SettingsSeg.svelte": 6,

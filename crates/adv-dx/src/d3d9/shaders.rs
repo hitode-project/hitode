@@ -482,31 +482,31 @@ unknown!(
     "IDirect3DPixelShader9::AddRef",
     "IDirect3DPixelShader9::Release"
 );
-pub(super) fn bound<'a>(env: &'a Env<'_>, id: Id) -> Option<&'a Shader> {
-    match com(env).get_identity(&env.sys.objects, id)? {
+pub(super) fn bound<'a>(env: &'a ServiceEnv<'_>, id: Id) -> Option<&'a Shader> {
+    match com(env).get_identity(&env.services.objects, id)? {
         Payload::Shader(s) => Some(s),
         _ => None,
     }
 }
-fn shader<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Shader> {
+pub(super) fn shader<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<&'a Shader> {
     bound(
         env,
-        com(env).identity::<Payload>(&env.sys.objects, pointer)?,
+        com(env).identity::<Payload>(&env.services.objects, pointer.into())?,
     )
 }
-pub(super) fn parent_on_last_public_release(env: &Env<'_>, pointer: u32) -> Option<Id> {
+pub(super) fn parent_on_last_public_release(env: &ServiceEnv<'_>, pointer: u32) -> Option<Id> {
     let s = shader(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
-    (com(env).references(&env.sys.objects, id)? == 1).then_some(s.device)
+    let id = com(env).identity::<Payload>(&env.services.objects, pointer.into())?;
+    (com(env).references(&env.services.objects, id)? == 1).then_some(s.device)
 }
-pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Option<Id> {
+pub(super) fn parent_on_first_public_retain(env: &ServiceEnv<'_>, pointer: u32) -> Option<Id> {
     let s = shader(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
-    (com(env).references(&env.sys.objects, id)? == 0).then_some(s.device)
+    let id = com(env).identity::<Payload>(&env.services.objects, pointer.into())?;
+    (com(env).references(&env.services.objects, id)? == 0).then_some(s.device)
 }
-fn device_id(env: &Env<'_>, pointer: u32) -> Option<Id> {
+fn device_id(env: &ServiceEnv<'_>, pointer: u32) -> Option<Id> {
     device(env, pointer)?;
-    com(env).identity::<Payload>(&env.sys.objects, pointer)
+    com(env).identity::<Payload>(&env.services.objects, pointer.into())
 }
 fn read_tokens(env: &Env<'_>, input: GuestPtr<u32>) -> Result<Vec<u32>, u32> {
     // The frontend owns instruction framing so END-valued immediate/comment
@@ -514,36 +514,25 @@ fn read_tokens(env: &Env<'_>, input: GuestPtr<u32>) -> Result<Vec<u32>, u32> {
     crate::shader::read_bytecode(|offset| input.offset(offset as u32)?.read(env.cpu))
         .map_err(|_| INVALID)
 }
-fn create_shader(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    input: GuestPtr<u32>,
-    output: GuestPtr<u32>,
+pub(super) fn create_shader_tokens(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    tokens: &[u32],
     stage: Stage,
-) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
-    let Some(device) = device_id(env, this.addr()) else {
-        return INVALID;
+) -> Result<u32, u32> {
+    let Some(device) = device_id(env, this) else {
+        return Err(INVALID);
     };
-    let tokens = match read_tokens(env, input) {
-        Ok(v) => v,
-        Err(e) => {
-            env.ext.get_mut::<State>().shader_stats.malformed += 1;
-            return e;
-        }
-    };
-    let parsed = match crate::shader::Shader::parse(&tokens) {
+    let parsed = match crate::shader::Shader::parse(tokens) {
         Ok(s) if s.stage == stage => s,
         Ok(_) => {
             env.ext.get_mut::<State>().shader_stats.malformed += 1;
-            return INVALID;
+            return Err(INVALID);
         }
         Err(error) => {
             env.ext.get_mut::<State>().shader_stats.malformed += 1;
             log::warn!("D3D9 rejected {:?} shader bytecode: {error}", stage);
-            return INVALID;
+            return Err(INVALID);
         }
     };
     let state = env.ext.get_mut::<State>();
@@ -554,7 +543,7 @@ fn create_shader(
         (1, minor) => minor as usize - 1,
         (2, minor) => 4 + minor as usize,
         (3, 0) => 6,
-        _ => return INVALID,
+        _ => return Err(INVALID),
     };
     log::debug!(
         "D3D9 created {:?} shader {}.{} ({} tokens)",
@@ -564,10 +553,10 @@ fn create_shader(
         parsed.bytecode().len()
     );
     if com(env)
-        .add_ref_identity(&mut env.sys.objects, device)
+        .add_ref_identity(&mut env.services.objects, device)
         .is_none()
     {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
     let (interface, iid) = match stage {
         Stage::Vertex => ("IDirect3DVertexShader9", IID_VERTEX),
@@ -585,23 +574,50 @@ fn create_shader(
             sampling_coordinates: Default::default(),
         }),
     ) else {
-        let _ = com(env).release_identity(&mut env.sys.objects, device);
-        return OUT_OF_MEMORY;
+        let _ = com(env).release_identity(&mut env.services.objects, device);
+        return Err(OUT_OF_MEMORY);
     };
-    if let Some(Payload::Shader(s)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+    if let Some(Payload::Shader(s)) = com(env).get_identity_mut(&mut env.services.objects, id) {
         s.pointer = pointer;
     }
     direct::register_binding(env, device, id, pointer, direct::BindingKind::Shader(stage));
-    if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
-        return INVALID;
-    }
     let stats = &mut env.ext.get_mut::<State>().shader_stats;
     match stage {
         Stage::Vertex => stats.vertex[model] += 1,
         Stage::Pixel => stats.pixel[model] += 1,
     };
-    super::programmable::warm(env, this.addr(), Some((stage, id)));
+    super::programmable::warm(env, this, Some((stage, id)));
+    Ok(pointer)
+}
+fn create_shader(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    input: GuestPtr<u32>,
+    output: GuestPtr<u32>,
+    stage: Stage,
+) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    if env.with_service_env(|env| device_id(env, this.addr()).is_none()) {
+        return INVALID;
+    }
+    let tokens = match read_tokens(env, input) {
+        Ok(v) => v,
+        Err(e) => {
+            env.ext.get_mut::<State>().shader_stats.malformed += 1;
+            return e;
+        }
+    };
+    let pointer =
+        match env.with_service_env(|env| create_shader_tokens(env, this.addr(), &tokens, stage)) {
+            Ok(pointer) => pointer,
+            Err(code) => return code,
+        };
+    if output.write(env.cpu, pointer).is_err() {
+        env.with_service_env(|env| release(env, pointer));
+        return INVALID;
+    }
     0
 }
 #[win32(d3d9,name="IDirect3DDevice9::CreateVertexShader",level=implement)]
@@ -622,22 +638,29 @@ pub(super) fn create_pixel(
 ) -> u32 {
     create_shader(env, this, input, output, Stage::Pixel)
 }
+pub(super) fn get_device_op(env: &mut ServiceEnv<'_>, this: u32, stage: Stage) -> Result<u32, u32> {
+    let Some(s) = shader(env, this).filter(|s| s.parsed.stage == stage) else {
+        return Err(INVALID);
+    };
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, s.device) else {
+        return Err(INVALID);
+    };
+    let pointer = d.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
 fn get_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>, stage: Stage) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(s) = shader(env, this.addr()).filter(|s| s.parsed.stage == stage) else {
-        return INVALID;
+    let pointer = match env.with_service_env(|env| get_device_op(env, this.addr(), stage)) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, s.device) else {
-        return INVALID;
-    };
-    let pointer = d.pointer;
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
@@ -657,10 +680,22 @@ fn function(
     size: GuestPtr<u32>,
     stage: Stage,
 ) -> u32 {
-    let Some(s) = shader(env, this.addr()).filter(|s| s.parsed.stage == stage) else {
+    let Some((required, bytes)) = env.with_service_env(|env| {
+        let s = shader(env, this.addr()).filter(|s| s.parsed.stage == stage)?;
+        let required = s.parsed.bytecode().len() as u32 * 4;
+        let bytes: Vec<u8> = if output.is_null() {
+            Vec::new()
+        } else {
+            s.parsed
+                .bytecode()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
+        Some((required, bytes))
+    }) else {
         return INVALID;
     };
-    let required = s.parsed.bytecode().len() as u32 * 4;
     if adv_abi::guest::check_range(env.cpu, size.addr(), 4, Prot::WRITE).is_err() {
         return INVALID;
     }
@@ -672,12 +707,6 @@ fn function(
     if adv_abi::guest::check_range(env.cpu, output.addr(), required, Prot::WRITE).is_err() {
         return INVALID;
     }
-    let bytes: Vec<u8> = s
-        .parsed
-        .bytecode()
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
     if env.cpu.write(output.addr(), &bytes).is_err() {
         return INVALID;
     }
@@ -701,19 +730,24 @@ fn pixel_function(
 ) -> u32 {
     function(env, this, output, size, Stage::Pixel)
 }
-fn set_shader(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>, stage: Stage) -> u32 {
-    let Some(id) = device_id(env, this.addr()) else {
+pub(super) fn set_shader_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    pointer: u32,
+    stage: Stage,
+) -> u32 {
+    let Some(id) = device_id(env, this) else {
         return INVALID;
     };
-    let new = if pointer.is_null() {
+    let new = if pointer == 0 {
         None
     } else {
-        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr()) else {
+        let Some(new) = com(env).identity::<Payload>(&env.services.objects, pointer.into()) else {
             return INVALID;
         };
         Some(new)
     };
-    let d = device(env, this.addr()).unwrap();
+    let d = device(env, this).unwrap();
     let old = d.hot.borrow().shaders.binding(stage);
     if d.recording.is_none() && old == new {
         return 0;
@@ -732,10 +766,12 @@ fn set_shader(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>, stag
     if let Some(code) = stateblocks::record_shader(env, id, stage, new) {
         return code;
     }
-    if new != old && new.is_some_and(|new| !com(env).retain_internal(&mut env.sys.objects, new)) {
+    if new != old
+        && new.is_some_and(|new| !com(env).retain_internal(&mut env.services.objects, new))
+    {
         return OUT_OF_MEMORY;
     }
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, id) else {
         return INVALID;
     };
     d.hot.borrow_mut().bind_shader(stage, new, new_ptr);
@@ -744,25 +780,36 @@ fn set_shader(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>, stag
     }
     0
 }
+fn set_shader(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>, stage: Stage) -> u32 {
+    env.with_service_env(|env| set_shader_op(env, this.addr(), pointer.addr(), stage))
+}
+pub(super) fn get_shader_op(env: &mut ServiceEnv<'_>, this: u32, stage: Stage) -> Result<u32, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
+    let Some(id) = d.hot.borrow().shaders.binding(stage) else {
+        return Ok(0);
+    };
+    let Some(s) = bound(env, id) else {
+        return Err(INVALID);
+    };
+    let pointer = s.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
 fn get_shader(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>, stage: Stage) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
+    let pointer = match env.with_service_env(|env| get_shader_op(env, this.addr(), stage)) {
+        Ok(0) => return 0,
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(id) = d.hot.borrow().shaders.binding(stage) else {
-        return 0;
-    };
-    let Some(s) = bound(env, id) else {
-        return INVALID;
-    };
-    let pointer = s.pointer;
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
@@ -783,22 +830,22 @@ pub(super) fn set_pixel(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr
 pub(super) fn get_pixel(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
     get_shader(env, this, output, Stage::Pixel)
 }
-pub(super) fn release_binding(env: &mut Env<'_>, id: Option<Id>) {
+pub(super) fn release_binding(env: &mut ServiceEnv<'_>, id: Option<Id>) {
     if let Some(id) = id
-        && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id)
+        && let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, id)
     {
         destroy(env, dead);
     }
 }
-pub(super) fn release_bindings(env: &mut Env<'_>, bindings: Bindings) {
+pub(super) fn release_bindings(env: &mut ServiceEnv<'_>, bindings: Bindings) {
     release_binding(env, bindings.vertex);
     release_binding(env, bindings.pixel);
     for id in bindings.textures {
         release_binding(env, id);
     }
 }
-pub(super) fn reset_bindings(env: &mut Env<'_>, id: Id) {
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+pub(super) fn reset_bindings(env: &mut ServiceEnv<'_>, id: Id) {
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, id) else {
         return;
     };
     let (old, recording) = {
@@ -906,32 +953,64 @@ fn constants_set(
     stage: Stage,
     kind: ConstantKind,
 ) -> u32 {
-    let Some(id) = device_id(env, this.addr()) else {
+    env.with_service_env(|env| {
+        constants_set_op(
+            env,
+            this.addr(),
+            start,
+            u64::from(input.addr()),
+            count,
+            stage,
+            kind,
+        )
+    })
+}
+pub(super) fn constants_set_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    start: u32,
+    input: u64,
+    count: u32,
+    stage: Stage,
+    kind: ConstantKind,
+) -> u32 {
+    let Some(id) = device_id(env, this) else {
         return INVALID;
     };
     let Some(range) = constant_range(start, count, constant_limit(stage, kind)) else {
         return INVALID;
     };
     let bytes = count * constant_width(kind);
-    if adv_abi::guest::check_range(env.cpu, input.addr(), bytes, Prot::READ).is_err() {
+    if env.vm.mem().check_read(input, u64::from(bytes)).is_err() {
         return INVALID;
     }
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, id) else {
         return INVALID;
     };
     let mut storage;
     let data: &[u8] = if bytes == 0 {
         &[]
-    } else if let Some(shared) = env.cpu.shared_bytes(input.addr(), bytes as usize) {
+    } else if let Some(shared) = env.vm.mem().shared_bytes(input, bytes as usize) {
         shared
     } else {
         storage = [0u8; 4096];
         let data = &mut storage[..bytes as usize];
-        if env.cpu.read(input.addr(), data).is_err() {
+        if env.vm.mem().read(input, data).is_err() {
             return INVALID;
         }
         data
     };
+    change_constants(d, range, data, stage, kind);
+    0
+}
+/// Store the `data` of a [`constant_range`] in the device or its recording.
+pub(super) fn change_constants(
+    d: &mut Device,
+    range: std::ops::Range<usize>,
+    data: &[u8],
+    stage: Stage,
+    kind: ConstantKind,
+) {
     if let Some(recording) = d.recording.as_mut() {
         recording.mark_constants(stage, kind, range.clone());
         apply_constants(recording.shaders.constants_mut(stage), range, data, kind);
@@ -942,7 +1021,6 @@ fn constants_set(
             hot.touch(13 + usize::from(stage == Stage::Pixel));
         }
     }
-    0
 }
 fn constants_get(
     env: &mut Env<'_>,
@@ -953,7 +1031,28 @@ fn constants_get(
     stage: Stage,
     kind: ConstantKind,
 ) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    env.with_service_env(|env| {
+        constants_get_op(
+            env,
+            this.addr(),
+            start,
+            u64::from(output.addr()),
+            count,
+            stage,
+            kind,
+        )
+    })
+}
+pub(super) fn constants_get_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    start: u32,
+    output: u64,
+    count: u32,
+    stage: Stage,
+    kind: ConstantKind,
+) -> u32 {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
     let Some(range) = constant_range(start, count, constant_limit(stage, kind)) else {
@@ -967,14 +1066,15 @@ fn constants_get(
         &mut storage[..bytes],
         kind,
     );
-    if adv_abi::guest::check_range(env.cpu, output.addr(), bytes as u32, Prot::WRITE).is_err() {
+    if env.vm.mem().check_write(output, bytes as u64).is_err() {
         return INVALID;
     }
     if bytes == 0 {
         return 0;
     }
-    env.cpu
-        .write(output.addr(), &storage[..bytes])
+    env.vm
+        .mem_mut()
+        .write(output, &storage[..bytes])
         .map_or(INVALID, |()| 0)
 }
 macro_rules! constant_api {

@@ -8,20 +8,30 @@ pub(super) fn register(registry: &mut Registry) {
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::SetCursorProperties",level=safe_fail)]
-fn properties(
+pub(super) fn properties(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     hotspot_x: u32,
     hotspot_y: u32,
     bitmap: GuestPtr<()>,
 ) -> u32 {
-    if env.ext.try_get::<State>().is_none() || device(env, this.addr()).is_none() {
+    env.with_service_env(|env| properties_op(env, this.addr(), hotspot_x, hotspot_y, bitmap.addr()))
+}
+
+pub(super) fn properties_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    bitmap: u32,
+) -> u32 {
+    if env.ext.try_get::<State>().is_none() || device(env, this).is_none() {
         return INVALID;
     }
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
-    let Some(resource) = resources::resource(env, bitmap.addr()) else {
+    let Some(resource) = resources::resource(env, bitmap) else {
         return INVALID;
     };
     let (width, height) = (resource.desc.Width, resource.desc.Height);
@@ -44,7 +54,7 @@ fn properties(
     // current provider has neither a host cursor channel nor software cursor
     // composition. Keeping bytes privately would not fulfill that contract.
     // Refuse without retaining the surface or changing USER32 cursor state.
-    adv_abi::warn_unavailable(
+    adv_abi::warn_unavailable_service(
         env,
         "d3d9.dll!IDirect3DDevice9::SetCursorProperties",
         "custom cursor presentation is unavailable",
@@ -55,24 +65,33 @@ fn properties(
 #[cfg(test)]
 mod tests;
 
-#[win32(d3d9, name = "IDirect3DDevice9::ShowCursor", level = implement)]
-fn show(env: &mut Env<'_>, this: GuestPtr<()>, visible: i32) -> i32 {
-    let Some(d) = device_mut(env, this.addr()) else {
+pub(super) fn show_op(env: &mut ServiceEnv<'_>, this: u32, visible: i32) -> i32 {
+    let Some(d) = device_mut(env, this) else {
         return 0;
     };
     i32::from(std::mem::replace(&mut d.misc.cursor_visible, visible != 0))
 }
-#[win32(d3d9, name = "IDirect3DDevice9::SetCursorPosition", level = implement)]
-fn position(env: &mut Env<'_>, this: GuestPtr<()>, x: i32, y: i32, flags: u32) {
+
+#[win32(d3d9, name = "IDirect3DDevice9::ShowCursor", level = implement)]
+pub(super) fn show(env: &mut Env<'_>, this: GuestPtr<()>, visible: i32) -> i32 {
+    env.with_service_env(|env| show_op(env, this.addr(), visible))
+}
+
+pub(super) fn position_op(env: &mut ServiceEnv<'_>, this: u32, x: i32, y: i32, flags: u32) {
     if flags & !1 != 0 {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::SetCursorPosition",
             "cursor flags other than D3DCURSOR_IMMEDIATE_UPDATE are unsupported",
         );
         return;
     }
-    if let Some(d) = device_mut(env, this.addr()) {
+    if let Some(d) = device_mut(env, this) {
         d.misc.cursor_position = (x, y);
     }
+}
+
+#[win32(d3d9, name = "IDirect3DDevice9::SetCursorPosition", level = implement)]
+pub(super) fn position(env: &mut Env<'_>, this: GuestPtr<()>, x: i32, y: i32, flags: u32) {
+    env.with_service_env(|env| position_op(env, this.addr(), x, y, flags));
 }

@@ -1,5 +1,6 @@
 import type { Codepage, FolderInspection, Novel, ScanFound, Work } from "./host";
 import { fakeLibrary } from "./fake";
+import { fakeArch } from "./fake-settings";
 import { library } from "./library.svelte";
 import type { Game } from "./types";
 
@@ -61,7 +62,7 @@ export function previewEnrich(game: Pick<Game, "vndb">, sources: readonly Work["
 export const FAKE_SCAN_ROOT = "[所选文件夹]/ADV";
 
 function exe(path: string, codepage: 932 | 936 = 932): NonNullable<ScanFound["exe"]> {
-  return { path, size: 3_400_000, arch: "x86", codepage, inLibrary: null };
+  return { path, size: 3_400_000, arch: fakeArch(path), codepage, inLibrary: null };
 }
 
 const FAKE_FOUND: ScanFound[] = [
@@ -74,7 +75,7 @@ const FAKE_FOUND: ScanFound[] = [
 ].map((f) => ({
   ...f,
   folder: `${FAKE_SCAN_ROOT}/${f.relative}`,
-  exes: f.exe ? [f.exe, ...(f.depth === 2 ? [exe("Config.exe"), exe("Launcher.exe")] : [])] : [],
+  exes: f.exe ? [f.exe, ...(f.depth === 2 ? [exe("Config.exe"), exe("Launcher64.exe")] : [])] : [],
 }));
 
 /** What library_scan would find under the fake root, `depth` levels down. */

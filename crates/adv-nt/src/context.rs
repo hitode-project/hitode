@@ -1,5 +1,9 @@
 //! The i386 CONTEXT record (716 bytes) that NtContinue and exception
 //! delivery exchange with ntdll.dll, independent of host pointer size.
+
+#[path = "arch/amd64/context.rs"]
+pub mod amd64;
+
 use adv_cpu::backend::ArchitecturalState;
 use adv_cpu::{X87Register, X87State};
 
@@ -222,10 +226,30 @@ pub fn load_debug(env: &mut adv_machine::Env<'_>, target: adv_machine::CtxId, by
     bytes[4..28].copy_from_slice(&registers);
 }
 
+/// The size of the server's context_data.
+const WIRE: usize = 1720;
+
+/// A context_data of `machine` that holds no registers.
+pub(crate) fn empty(machine: u16) -> [u8; WIRE] {
+    let mut wire = [0; WIRE];
+    put(&mut wire, 0, u32::from(machine));
+    wire
+}
+
+/// The i386 registers among the contexts a server returned. A win64 server
+/// puts the native ones first.
+pub(crate) fn i386_of(contexts: &[u8]) -> Option<&[u8]> {
+    contexts
+        .as_chunks::<WIRE>()
+        .0
+        .iter()
+        .find(|wire| get(&wire[..], 0) == u32::from(crate::server::MACHINE_I386))
+        .map(|wire| &wire[..])
+}
+
 /// Wine's i386 fields within context_data's architecture unions.
-pub(crate) fn to_server(image: &[u8; SIZE]) -> [u8; 1720] {
-    let mut wire = [0; 1720];
-    put(&mut wire, 0, 0x14c);
+pub(crate) fn to_server(image: &[u8; SIZE]) -> [u8; WIRE] {
+    let mut wire = empty(crate::server::MACHINE_I386);
     put(&mut wire, 4, get(image, 0) & 0x3f);
     for (to, from, len) in [
         (8, 0xb8, 4),
@@ -302,6 +326,17 @@ mod tests {
         }
         cpu.capture_architecture()
     }
+    // spec: PROC-CREATE-2
+    #[test]
+    fn i386_registers_are_found_behind_the_native_ones() {
+        let image = encode(&state());
+        let wire = to_server(&image);
+        let native = empty(crate::section::MACHINE_AMD64);
+        assert_eq!(i386_of(&wire), Some(&wire[..]));
+        assert_eq!(i386_of(&[native, wire].concat()), Some(&wire[..]));
+        assert_eq!(i386_of(&native), None);
+    }
+
     #[test]
     fn full_image_keeps_physical_top_empty_payloads_and_ignores_legacy_when_extended_present() {
         let original = state();

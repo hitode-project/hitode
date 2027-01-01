@@ -17,7 +17,9 @@ mod recognition;
 mod rows;
 mod run_ahead;
 mod sandbox;
+pub mod service;
 mod theora;
+pub mod theora64;
 mod theora_proof;
 pub mod vorbisfile;
 

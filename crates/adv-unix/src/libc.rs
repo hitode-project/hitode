@@ -233,14 +233,39 @@ fn asprintf(env: &mut Env<'_>) -> Outcome {
 /// integer, fixed-point, character, string and pointer conversions.
 fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, String> {
     let format = string(env, format, MAX_STRING)?;
-    let mut next = |env: &Env<'_>| {
-        let value = env
-            .cpu
-            .read_u32(args)
-            .map_err(|error| format!("argument at {args:#x}: {error}"));
-        args += 4;
-        value
-    };
+    format_args(
+        env,
+        &format,
+        false,
+        |env, wide, _| {
+            let mut word = || {
+                let value = env
+                    .cpu
+                    .read_u32(args)
+                    .map_err(|error| format!("argument at {args:#x}: {error}"));
+                args += 4;
+                value.map(u64::from)
+            };
+            let low = word()?;
+            Ok(if wide { low | word()? << 32 } else { low })
+        },
+        |env, ptr, limit| string(env, ptr as u32, limit),
+        |env, ptr, count| {
+            env.cpu
+                .write_u32(ptr as u32, count)
+                .map_err(|error| format!("%n at {ptr:#x}: {error}"))
+        },
+    )
+}
+
+pub(crate) fn format_args<T>(
+    env: &mut T,
+    format: &[u8],
+    lp64: bool,
+    mut next: impl FnMut(&T, bool, bool) -> Result<u64, String>,
+    string: impl Fn(&T, u64, usize) -> Result<Vec<u8>, String>,
+    store: impl Fn(&mut T, u64, u32) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(&c) = format.get(at) {
@@ -274,7 +299,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
         };
         let width = if format.get(at) == Some(&b'*') {
             at += 1;
-            let width = next(env)? as i32;
+            let width = next(env, false, false)? as i32;
             left |= width < 0;
             width.unsigned_abs() as usize
         } else {
@@ -284,7 +309,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
             at += 1;
             if format.get(at) == Some(&b'*') {
                 at += 1;
-                usize::try_from(next(env)? as i32).ok()
+                usize::try_from(next(env, false, false)? as i32).ok()
             } else {
                 Some(number(&mut at))
             }
@@ -296,7 +321,8 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
             at += 1;
         }
         let length = &format[start..at];
-        let wide = matches!(length, b"ll" | b"L" | b"q" | b"j");
+        let wide = matches!(length, b"ll" | b"L" | b"q" | b"j")
+            || lp64 && matches!(length, b"l" | b"z" | b"t");
         let Some(&conversion) = format.get(at) else {
             break;
         };
@@ -321,8 +347,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
         match conversion {
             b'%' => out.push(b'%'),
             b'f' | b'F' if length.is_empty() || length == b"l" => {
-                let low = next(env)?;
-                let value = f64::from_bits(u64::from(low) | u64::from(next(env)?) << 32);
+                let value = f64::from_bits(next(env, true, true)?);
                 let format = format!(
                     "%{}{}{}{}{}*.*{}\0",
                     if left { "-" } else { "" },
@@ -362,12 +387,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
                 out.extend_from_slice(&text[..size]);
             }
             b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
-                let raw = if wide {
-                    let low = next(env)?;
-                    u64::from(low) | u64::from(next(env)?) << 32
-                } else {
-                    u64::from(next(env)?)
-                };
+                let raw = next(env, wide, false)?;
                 let signed = matches!(conversion, b'd' | b'i');
                 let value: i128 = match (length, signed) {
                     (b"hh", true) => (raw as i8).into(),
@@ -407,11 +427,11 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
                 pad(&mut out, &digits, prefix, zero && precision.is_none());
             }
             b'c' => {
-                let c = next(env)? as u8;
+                let c = next(env, false, false)? as u8;
                 pad(&mut out, &[c], b"", false);
             }
             b's' => {
-                let address = next(env)?;
+                let address = next(env, false, false)?;
                 let mut text = if address == 0 {
                     b"(null)".to_vec()
                 } else {
@@ -423,7 +443,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
                 pad(&mut out, &text, b"", false);
             }
             b'p' => {
-                let address = next(env)?;
+                let address = next(env, false, false)?;
                 if address == 0 {
                     pad(&mut out, b"(nil)", b"", false);
                 } else {
@@ -431,10 +451,8 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
                 }
             }
             b'n' => {
-                let address = next(env)?;
-                env.cpu
-                    .write_u32(address, out.len() as u32)
-                    .map_err(|error| format!("%n at {address:#x}: {error}"))?;
+                let address = next(env, false, false)?;
+                store(env, address, out.len() as u32)?;
             }
             other => return Err(format!("unsupported conversion %{}", other as char)),
         }
@@ -486,13 +504,8 @@ fn classes(c: u8) -> u16 {
     classes
 }
 
-fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
-    if let Some(&ctype) = env.ext.try_get::<Ctype>() {
-        return Ok(ctype);
-    }
-    // Both tables, then the two pointers.
-    let (upper_at, pointers_at) = (384 * 2, 384 * 6);
-    let mut bytes = vec![0; pointers_at + 8];
+pub(crate) fn fill_ctype(bytes: &mut [u8]) {
+    let upper_at = 384 * 2;
     for index in 0..384 {
         let c = (index as i32 - 128) as u8;
         bytes[index * 2..index * 2 + 2].copy_from_slice(&classes(c).to_le_bytes());
@@ -503,6 +516,16 @@ fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
         };
         bytes[upper_at + index * 4..upper_at + index * 4 + 4].copy_from_slice(&upper.to_le_bytes());
     }
+}
+
+fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
+    if let Some(&ctype) = env.ext.try_get::<Ctype>() {
+        return Ok(ctype);
+    }
+    // Both tables, then the two pointers.
+    let (upper_at, pointers_at) = (384 * 2, 384 * 6);
+    let mut bytes = vec![0; pointers_at + 8];
+    fill_ctype(&mut bytes);
     let memory = env.ext.get_or_default::<Memory>();
     let base = memory::allocate_committed(env.cpu, &mut env.sys.vm, memory, bytes.len() as u32)
         .ok_or("no memory for the character tables")?;
@@ -597,11 +620,11 @@ fn gethostname(env: &mut Env<'_>) -> Outcome {
 }
 
 /// glibc's `EAI_NONAME`.
-const EAI_NONAME: i32 = -2;
+pub const EAI_NONAME: i32 = -2;
 /// glibc's `HOST_NOT_FOUND`.
-const HOST_NOT_FOUND: i32 = 1;
+pub(crate) const HOST_NOT_FOUND: i32 = 1;
 /// glibc's `EFAULT`.
-const EFAULT: u32 = 14;
+pub(crate) const EFAULT: u32 = 14;
 
 /// A session resolves no names: the guest sees a machine without a network.
 fn getaddrinfo(_: &mut Env<'_>) -> Outcome {

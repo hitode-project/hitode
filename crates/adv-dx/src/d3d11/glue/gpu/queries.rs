@@ -5,7 +5,7 @@ use adv_device::gpu::{DispatchArguments, ModernShader, QuerySlot, SlotBindings, 
 use adv_gpu::queue::QueryKind;
 use std::sync::{Arc, OnceLock};
 
-fn query_mut<'a>(env: &'a mut Env<'_>, pointer: u32) -> Result<&'a mut Query, Error> {
+fn query_mut<'a>(env: &'a mut ServiceEnv<'_>, pointer: u32) -> Result<&'a mut Query, Error> {
     ops::object_mut(env, table(env), pointer)?
         .query_mut()
         .ok_or(Error::InvalidArgument)
@@ -19,7 +19,16 @@ fn query_slot(gpu: &Gpu, kind: QueryKind, count: u32) -> Result<QuerySlot, Error
 }
 
 pub(in crate::d3d11::glue) fn begin_query(env: &mut Env<'_>) -> Result<(), Error> {
-    let pointer = env.arg(1);
+    let (context, pointer) = (env.arg(0), env.arg(1));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| begin_query_args(env, pointer))
+    })
+}
+
+pub(in crate::d3d11::glue) fn begin_query_args(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+) -> Result<(), Error> {
     let query = context::owned(env, pointer)
         .and_then(Object::query)
         .ok_or(Error::InvalidArgument)?;
@@ -30,19 +39,28 @@ pub(in crate::d3d11::glue) fn begin_query(env: &mut Env<'_>) -> Result<(), Error
     query.result = None;
     query.active = Some(Active::default());
     if !null_device(env)? {
-        let id = table(env).key(&env.sys.objects, pointer).unwrap();
+        let id = table(env).key(&env.services.objects, pointer).unwrap();
         execution(env.ext)?.active_queries.insert(id, pointer);
     }
     Ok(())
 }
 
 pub(in crate::d3d11::glue) fn end_query(env: &mut Env<'_>) -> Result<(), Error> {
-    let pointer = env.arg(1);
+    let (context, pointer) = (env.arg(0), env.arg(1));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| end_query_args(env, pointer))
+    })
+}
+
+pub(in crate::d3d11::glue) fn end_query_args(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+) -> Result<(), Error> {
     let query = context::owned(env, pointer)
         .and_then(Object::query)
         .ok_or(Error::InvalidArgument)?;
     let kind = query.kind;
-    let id = table(env).key(&env.sys.objects, pointer).unwrap();
+    let id = table(env).key(&env.services.objects, pointer).unwrap();
     let mut active = query_mut(env, pointer)?.active.take().unwrap_or_default();
     let pending = if null_device(env)? {
         active.counters[0] = u64::from(kind == Kind::Event);
@@ -260,29 +278,53 @@ pub(in crate::d3d11::glue) fn end_query(env: &mut Env<'_>) -> Result<(), Error> 
 }
 
 pub(in crate::d3d11::glue) fn get_data(env: &mut Env<'_>) -> Result<u32, Error> {
-    let (pointer, output, size, flags) = (env.arg(1), env.arg(2), env.arg(3), env.arg(4));
+    let (context, pointer, output, size, flags) =
+        (env.arg(0), env.arg(1), env.arg(2), env.arg(3), env.arg(4));
+    let (status, bytes) = env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            get_data_args(env, pointer, output != 0, size, flags)
+        })
+    })?;
+    if let Some(bytes) = bytes {
+        env.cpu
+            .write(output, &bytes)
+            .map_err(|_| Error::InvalidArgument)?;
+    }
+    Ok(status)
+}
+
+pub(in crate::d3d11::glue) fn get_data_args(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    wants_output: bool,
+    size: u32,
+    flags: u32,
+) -> Result<(u32, Option<Vec<u8>>), Error> {
     let query = context::owned(env, pointer)
         .and_then(Object::query)
         .ok_or(Error::InvalidArgument)?;
-    if flags & !1 != 0 || (output != 0 && size != query.kind.size()) || (output == 0 && size != 0) {
+    if flags & !1 != 0
+        || (wants_output && size != query.kind.size())
+        || (!wants_output && size != 0)
+    {
         return Err(Error::InvalidArgument);
     }
     let kind = query.kind;
     let table = table(env);
     let Some(result) = table
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .unwrap()
         .query_mut()
         .unwrap()
         .result
         .as_mut()
     else {
-        return Ok(1);
+        return Ok((1, None));
     };
     if let Some(completion) = &result.completion {
         match completion.try_recv() {
             Ok(()) => result.completion = None,
-            Err(TryRecvError::Empty) => return Ok(1),
+            Err(TryRecvError::Empty) => return Ok((1, None)),
             Err(TryRecvError::Disconnected) => return Err(Error::Device),
         }
     }
@@ -320,24 +362,20 @@ pub(in crate::d3d11::glue) fn get_data(env: &mut Env<'_>) -> Result<u32, Error> 
         }
     }
 
-    if output != 0 {
+    let bytes = if wants_output {
         if matches!(kind, Kind::OcclusionPredicate | Kind::StreamOverflow(_)) {
-            let value = u32::from(result.words[0] != 0);
-            write(env, output, value)?;
+            Some(u32::from(result.words[0] != 0).to_le_bytes().to_vec())
         } else {
-            env.cpu
-                .write(
-                    output,
-                    &bytemuck::cast_slice(&result.words)[..size as usize],
-                )
-                .map_err(|_| Error::InvalidArgument)?;
+            Some(bytemuck::cast_slice(&result.words)[..size as usize].to_vec())
         }
-    }
-    Ok(0)
+    } else {
+        None
+    };
+    Ok((0, bytes))
 }
 
 pub(super) fn draw_slots(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     rasterize: bool,
     native_statistics: bool,
 ) -> Result<(Option<QuerySlot>, Option<QuerySlot>), Error> {
@@ -347,7 +385,7 @@ pub(super) fn draw_slots(
     let features = exec.gpu.device().caps().features;
     let mut occlusion = None::<QuerySlot>;
     let mut statistics = None::<QuerySlot>;
-    let objects = &mut env.sys.objects;
+    let objects = &mut env.services.objects;
     exec.active_queries
         .retain(|&id, pointer| table.key(objects, *pointer) == Some(id));
     for &pointer in exec.active_queries.values() {
@@ -388,11 +426,11 @@ pub(super) fn draw_slots(
     Ok((occlusion, statistics))
 }
 
-pub(super) fn stream_queries(env: &mut Env<'_>) -> Result<Option<BufferRange>, Error> {
+pub(super) fn stream_queries(env: &mut ServiceEnv<'_>) -> Result<Option<BufferRange>, Error> {
     let device = context_device(env)?;
     let table = table(env);
     let exec = execution(env.ext)?;
-    let objects = &mut env.sys.objects;
+    let objects = &mut env.services.objects;
     exec.active_queries
         .retain(|&id, pointer| table.key(objects, *pointer) == Some(id));
     let mut counters: Option<Buffer> = None;
@@ -427,7 +465,7 @@ pub(super) fn stream_queries(env: &mut Env<'_>) -> Result<Option<BufferRange>, E
     }))
 }
 
-pub(super) fn predicate(env: &Env<'_>, pointer: u32) -> Option<BufferRange> {
+pub(super) fn predicate(env: &ServiceEnv<'_>, pointer: u32) -> Option<BufferRange> {
     context::owned(env, pointer)?
         .query()?
         .result
@@ -436,15 +474,15 @@ pub(super) fn predicate(env: &Env<'_>, pointer: u32) -> Option<BufferRange> {
         .clone()
 }
 
-pub(super) fn active_statistics(env: &Env<'_>) -> Result<bool, Error> {
+pub(super) fn active_statistics(env: &ServiceEnv<'_>) -> Result<bool, Error> {
     let device = context_device(env)?;
     let Some(exec) = env.ext.get::<State>().execution.as_ref() else {
         return Ok(false);
     };
     Ok(exec.active_queries.iter().any(|(&key, &pointer)| {
-        table(env).key(&env.sys.objects, pointer) == Some(key)
+        table(env).key(&env.services.objects, pointer) == Some(key)
             && table(env)
-                .get(&env.sys.objects, pointer)
+                .get(&env.services.objects, pointer)
                 .is_some_and(|object| {
                     object.device() == Some(device)
                         && object
@@ -455,14 +493,14 @@ pub(super) fn active_statistics(env: &Env<'_>) -> Result<bool, Error> {
 }
 
 pub(super) fn record_statistics(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     counters: [u64; 11],
     sample: Option<(BufferRange, Sample)>,
 ) -> Result<(), Error> {
     let device = context_device(env)?;
     let table = table(env);
     let exec = execution(env.ext)?;
-    let objects = &mut env.sys.objects;
+    let objects = &mut env.services.objects;
     exec.active_queries
         .retain(|&id, pointer| table.key(objects, *pointer) == Some(id));
     for &pointer in exec.active_queries.values() {
@@ -490,7 +528,7 @@ pub(super) fn counter_buffer(gpu: &Gpu, size: u64) -> Result<BufferRange, Error>
 }
 
 pub(super) fn count_indirect(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     arguments: &BufferRange,
     count: statistics::Indirect,
     reads: &[ResourceKey],
@@ -540,9 +578,7 @@ pub(super) fn count_indirect(
             arguments: DispatchArguments::Direct([1, 1, 1]),
         })),
         Effects {
-            extent,
             bounds: extent,
-            key: 0,
             reads,
             writes: &[],
             retained_bytes: 0,
@@ -647,9 +683,7 @@ pub(super) fn gate_arguments(
             arguments: DispatchArguments::Direct([1, 1, 1]),
         })),
         Effects {
-            extent,
             bounds: extent,
-            key: 0,
             reads,
             writes: &[],
             retained_bytes: 0,

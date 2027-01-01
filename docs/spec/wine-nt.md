@@ -42,6 +42,10 @@ NT services follow Wine 11.0's argument checks, server requests and status codes
 **Rule**: File flushing, deletion, mailslot creation and queries, and scatter/gather I/O MUST follow Wine 11's checks, statuses, server requests, and side effects.
 **Verification**: Test
 
+For sequential buffered reads on a synchronous read-only handle, the AMD64 file worker can read ahead by up to 128 KiB. The extra bytes do not advance the file position. A later read can consume them only at the expected offset on the same open file with unchanged size, timestamps and file revision. A live writable view of the file suspends read-ahead, because its stores do not change the revision.
+
+A context without a user APC names a completion packet, which only an asynchronous handle posts. `ReadFile` and `WriteFile` pass their `OVERLAPPED` there, so a synchronous handle accepts and ignores it.
+
 ### NT-FILE-2 File waits and cancellation
 
 **Rule**: File locks, directory notifications, and I/O cancellation MUST follow Wine 11. Their waits MUST use the machine's scheduler.
@@ -49,7 +53,7 @@ NT services follow Wine 11.0's argument checks, server requests and status codes
 
 ### NT-FILE-3 Device controls
 
-**Rule**: Disk-family device controls MUST return Wine's results without host disk devices. Other device controls MUST reach the server.
+**Rule**: Disk-family device controls MUST return Wine's results without host disk devices. Other device controls MUST reach the server. Wine's built-in mouse and keyboard interfaces MUST return the same raw input handles that the server puts in `WM_INPUT`.
 **Verification**: Test
 
 ### NT-FILE-4 File stubs
@@ -95,15 +99,16 @@ The token integrity query returns Wine's fixed high mandatory label.
 
 ### NT-PROC-1 Registry hive operations
 
-**Rule**: Registry rename, transacted opens, and hive operations MUST follow Wine's argument checks and server requests. Hive files MUST use the guest's file handles.
+**Rule**: Registry rename, change notifications, transacted opens, and hive operations MUST follow Wine's argument checks and server requests. Hive files MUST use the guest's file handles.
 **Verification**: Test
 
 ### NT-PROC-2 Process and thread operations
 
-**Rule**: Process enumeration, session queries, `ThreadZeroTlsCell`, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
+**Rule**: Process enumeration, session queries, `ThreadAmILastThread`, `ThreadZeroTlsCell`, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
 **Verification**: Test
 
 `ThreadZeroTlsCell` (class 10) on the current thread clears the selected TLS slot in every live thread of the process.
+For the current process, `ProcessVmCounters` MUST report reserved and committed guest bytes in the caller's native `VM_COUNTERS` or `VM_COUNTERS_EX` layout. Wine's `GlobalMemoryStatusEx` uses these counters to compute available virtual memory.
 When importing extended x86 context registers, reserved x87 control-word bits are ignored. The supported fields restore without changing the current reserved bits.
 
 ### NT-PROC-5 Static TLS replacement

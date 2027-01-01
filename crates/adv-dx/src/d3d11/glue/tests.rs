@@ -3,7 +3,7 @@ use crate::d3d11::{
     caps::{FeatureLevel, tests::fixture_report},
     desc::{Bind, Texture},
 };
-use adv_abi::{Conv, gfx_iids::*};
+use adv_abi::{Conv, GuestPtr, gfx_iids::*};
 use adv_cpu::{
     JitCpu,
     backend::{Guest, asm::Asm},
@@ -19,13 +19,19 @@ const OUT: u32 = DATA + 0x120;
 const LENGTH: u32 = DATA + 0x140;
 const RESULT: u32 = DATA + 0x180;
 
-fn machine() -> Machine<JitCpu> {
+pub(super) fn machine() -> Machine<JitCpu> {
+    machine_with_limits(Default::default())
+}
+pub(super) fn machine_with_limits(limits: adv_machine::ObjectLimits) -> Machine<JitCpu> {
     let mut registry = Registry::default();
     register_children(&mut registry);
     crate::dxgi::register(&mut registry);
     #[cfg(feature = "gpu")]
     {
         crate::ddraw::register(&mut registry);
+        registry.add("fixture", "pause", Conv::Stdcall { argc: 0 }, |_| {
+            Outcome::host_request(|_| Outcome::Return(0))
+        });
         registry.add("fixture", "alt_enter", Conv::Stdcall { argc: 1 }, |env| {
             Outcome::Return(u32::from(crate::dxgi::alt_enter(env, env.arg(0))))
         });
@@ -66,34 +72,37 @@ fn machine() -> Machine<JitCpu> {
         "create_resource_view",
         Conv::Stdcall { argc: 0 },
         |env| {
-            let table = table(env);
-            let report = Arc::new(fixture_report(FeatureLevel::L11_0));
-            table
-                .attach_device(&mut env.sys.objects, DEVICE, report.clone())
-                .unwrap();
-            let texture = Resource::Texture(
-                Texture::new_2d(
-                    D3D11_TEXTURE2D_DESC {
-                        Width: 16,
-                        Height: 16,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: 28,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
+            let (texture, view) = env.with_service_env(|env| {
+                let table = table(env);
+                let report = Arc::new(fixture_report(FeatureLevel::L11_0));
+                table
+                    .attach_device(&mut env.services.objects, DEVICE, report.clone())
+                    .unwrap();
+                let texture = Resource::Texture(
+                    Texture::new_2d(
+                        D3D11_TEXTURE2D_DESC {
+                            Width: 16,
+                            Height: 16,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: 28,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            BindFlags: Bind::RENDER_TARGET,
+                            ..Default::default()
                         },
-                        BindFlags: Bind::RENDER_TARGET,
-                        ..Default::default()
-                    },
-                    false,
-                    &report,
-                )
-                .unwrap(),
-            );
-            let view = View::new(ViewKind::RenderTarget, texture, None, &report).unwrap();
-            let texture = attach_resource(env, DEVICE, texture).unwrap();
-            let view = attach_view(env, texture, view).unwrap();
+                        false,
+                        &report,
+                    )
+                    .unwrap(),
+                );
+                let view = View::new(ViewKind::RenderTarget, texture, None, &report).unwrap();
+                let texture = attach_resource(env, DEVICE, texture).unwrap();
+                let view = attach_view(env, texture, view).unwrap();
+                (texture, view)
+            });
             env.cpu.write_u32(OUT, texture).unwrap();
             env.cpu.write_u32(OUT + 4, view).unwrap();
             Outcome::Return(0)
@@ -105,6 +114,7 @@ fn machine() -> Machine<JitCpu> {
         Clock::virtual_time(),
     )
     .unwrap();
+    machine.sys.objects = adv_machine::Objects::with_limits(limits);
     crate::test_support::install(&mut machine);
     machine.cpu.map(CODE, 4096, Prot::RX).unwrap();
     machine.cpu.map(DATA, 4096, Prot::RW).unwrap();
@@ -383,6 +393,25 @@ fn forced_d3d9_refuses_all_d3d11_device_creation_exports() {
     }
 }
 
+// spec: GFX-DXGI-1
+#[test]
+fn a_device_without_its_swap_chain_leaves_nothing_behind() {
+    // Nothing here makes swap chains.
+    let mut machine = machine();
+    let name = "D3D11CreateDeviceAndSwapChain";
+    let entry = machine.resolve_import(DLL, name).unwrap();
+    let mut left = |sdk: u32| {
+        let before = machine.sys.objects.object_count();
+        let (desc, chain) = (DATA + 0x200, OUT + 4);
+        let arguments = [0, 1, 0, 0, 0, 0, sdk, desc, chain, OUT, LEVEL, CONTEXT];
+        assert_eq!(guest_call(&mut machine, entry, &arguments), 0x80070057);
+        machine.sys.objects.object_count() - before
+    };
+    // One refused for its version makes no device; only its thread remains.
+    let thread = left(6);
+    assert_eq!(left(7), thread);
+}
+
 // spec: GFX-CAP-4 GFX-DXGI-1
 #[test]
 fn device_entry_negotiates_levels_and_retains_its_immediate_context() {
@@ -432,6 +461,86 @@ fn device_entry_negotiates_levels_and_retains_its_immediate_context() {
     assert_eq!(method(&mut machine, device, 2, &[]), 2);
     assert_eq!(method(&mut machine, context, 2, &[]), 0);
     assert_eq!(method(&mut machine, device, 2, &[]), 0);
+}
+
+/// Call `name` directly, giving its result and what it read of `len` bytes at
+/// `at`.
+fn reads_within(
+    machine: &mut Machine<JitCpu>,
+    name: &str,
+    arguments: &[u32],
+    (at, len): (u32, u32),
+) -> (u32, Vec<(u32, u32)>) {
+    const STACK: u32 = DATA + 0xf00;
+    machine.resolve_import(DLL, name).unwrap();
+    let thunk = machine.sys.thunks.published_index(DLL, name).unwrap();
+    let handler = machine.sys.thunks.get(thunk).f.handler;
+    machine.cpu.set_reg(adv_cpu::backend::Reg::Esp, STACK);
+    machine
+        .cpu
+        .write(STACK + 4, bytemuck::cast_slice(arguments))
+        .unwrap();
+    let mut cpu = crate::test_support::ReadLog::new(&mut machine.cpu);
+    let outcome = handler(&mut Env {
+        context: machine.sys.current,
+        cpu: &mut cpu,
+        sys: &mut machine.sys,
+        ext: &mut machine.ext,
+        thunk,
+    });
+    let Outcome::Return(result) = outcome else {
+        panic!("{name} did not return");
+    };
+    (result, cpu.within(at, len))
+}
+
+// spec: GFX-INTEROP-1
+#[test]
+fn receivers_are_validated_before_the_caller_arrays_are_read() {
+    const INVALID: u32 = 0x8007_0057;
+    const ARRAY: u32 = DATA + 0x700;
+    const BYTECODE: u32 = DATA + 0x2000;
+    let mut machine = machine();
+    let (device, context) = create(&mut machine, 5, 0, &[0xb000]);
+    let bytecode = include_bytes!("../../../tests/fixtures/shader-core/vs_5_0.dxbc");
+    let size = bytecode.len() as u32;
+    machine
+        .cpu
+        .map(BYTECODE, size.next_multiple_of(4096), Prot::RW)
+        .unwrap();
+    machine.cpu.write(BYTECODE, bytecode).unwrap();
+    let args = [BYTECODE, size, 0, OUT];
+    assert_eq!(method(&mut machine, device, 12, &args), 0);
+    let shader = machine.cpu.read_u32(OUT).unwrap();
+
+    let name = "ID3D11Device2::CreateDeviceContextState";
+    machine.cpu.write(IID, &IID_ID3D11DEVICE1).unwrap();
+    machine.cpu.write_u32(ARRAY, 0xb000).unwrap();
+    let mut create_state = |device| {
+        let args = [device, 0, ARRAY, 1, 7, IID, LEVEL, 0];
+        reads_within(&mut machine, name, &args, (ARRAY, 4))
+    };
+    for receiver in [0, DATA, context, shader] {
+        assert_eq!(create_state(receiver), (INVALID, vec![]), "{receiver:#x}");
+    }
+    let (result, reads) = create_state(device);
+    assert_eq!(result, 1);
+    assert!(!reads.is_empty());
+
+    // The shader is a child of the device too, so it resolves from itself.
+    let name = "ID3D11DeviceContext2::VSSetShader";
+    machine.cpu.write_u32(ARRAY, 0).unwrap();
+    let mut set_shader = |context| {
+        let args = [context, shader, ARRAY, 1];
+        reads_within(&mut machine, name, &args, (ARRAY, 4))
+    };
+    for receiver in [0, DATA, device, shader] {
+        assert_eq!(set_shader(receiver), (INVALID, vec![]), "{receiver:#x}");
+    }
+    // This shader has no linkage to take the instance.
+    let (result, reads) = set_shader(context);
+    assert_eq!(result, INVALID);
+    assert!(!reads.is_empty());
 }
 
 #[cfg(feature = "gpu")]

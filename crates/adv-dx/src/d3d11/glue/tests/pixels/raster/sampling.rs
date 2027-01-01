@@ -876,6 +876,41 @@ fn copy_rows(r: &mut Raster, source: u32, staging: u32, row: usize, height: usiz
     bytes
 }
 
+// spec: GFX-SAMPLER-4 GFX-CTX-1
+#[test]
+fn updates_stage_only_the_named_guest_rows() {
+    let mut r = Raster::new();
+    let texture = r.texture(64, 2, 28, Bind::SHADER, 0);
+    let staging = r.texture(64, 2, 28, 0, 0);
+    let deferred = create_object(&mut r.machine, r.device, 27, &[0]);
+    // Two full staging rows, each at the end of a separate guest mapping.
+    let pitch = 0x3000;
+    let data = CODE_BYTES + 4096 - 256;
+    r.machine
+        .cpu
+        .map(CODE_BYTES + pitch, 4096, Prot::RW)
+        .unwrap();
+    let pixels: [u8; 512] = std::array::from_fn(|i| (i / 2) as u8);
+    r.machine.cpu.write(data, &pixels[..256]).unwrap();
+    r.machine.cpu.write(data + pitch, &pixels[256..]).unwrap();
+    let update = [texture, 0, 0, data, pitch, 0];
+    for context in [r.context, deferred] {
+        assert_eq!(method(&mut r.machine, context, 48, &update), 0);
+        let missing = [texture, 0, 0, data, pitch + 1, 0];
+        assert_eq!(method(&mut r.machine, context, 48, &missing), 0x8007_0057);
+    }
+    let list = create_object(&mut r.machine, deferred, 114, &[0]);
+    r.machine.cpu.write(data, &[0; 256]).unwrap();
+    assert_eq!(copy_rows(&mut r, texture, staging, 256, 2), pixels);
+    r.machine.cpu.write(CODE_BYTES, &[0; 512]).unwrap();
+    for _ in 0..2 {
+        r.call(48, &[texture, 0, 0, CODE_BYTES, 256, 0]);
+        assert_eq!(copy_rows(&mut r, texture, staging, 256, 2), [0; 512]);
+        r.call(58, &[list, 0]);
+        assert_eq!(copy_rows(&mut r, texture, staging, 256, 2), pixels);
+    }
+}
+
 // spec: GFX-CAP-5 GFX-RES-1
 #[test]
 fn rgb32_typed_views_and_staging_keep_guest_texel_stride() {

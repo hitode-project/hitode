@@ -7,9 +7,10 @@ use adv_machine::vm::align_up;
 use adv_machine::{Env, Outcome};
 use adv_pe::{Pe, file_flags};
 
+use crate::host::{Caller, Host, Reply};
 use crate::image;
 use crate::memory::{self, Memory};
-use crate::object::{Attributes, read_u32, write_bytes, write_u32};
+use crate::object::{Attributes, read_i64, read_u32, write_bytes, write_handle, write_u32};
 use crate::protocol::{
     CreateMappingRequest, GetImageMapAddressRequest, GetMappingInfoRequest, IsSameMappingRequest,
     MapImageViewRequest, MapViewRequest, OpenMappingRequest, UnmapViewRequest,
@@ -33,15 +34,20 @@ const SECTION_MAP_EXECUTE: u32 = 0x0008;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
 const IMAGE_NOT_AT_BASE: Status = 0x4000_0003;
-const IMAGE_MACHINE_TYPE_MISMATCH: Status = 0x4000_002e;
+pub(crate) const IMAGE_MACHINE_TYPE_MISMATCH: Status = 0x4000_000e;
 const SECTION_NOT_IMAGE: Status = 0xc000_0049;
 const MAPPED_ALIGNMENT: Status = 0xc000_0220;
 /// Views of data sections start at multiples of this.
 const ALLOCATION_GRANULARITY: u32 = 0x1_0000;
 const MACHINE_I386: u16 = 0x014c;
-const MACHINE_AMD64: u16 = 0x8664;
+pub(crate) const MACHINE_AMD64: u16 = 0x8664;
 const MACHINE_ARM64: u16 = 0xaa64;
 const IMAGE_DYNAMICALLY_RELOCATED: u8 = 0x04;
+const COMPLUS_NATIVE_READY: u8 = 0x01;
+
+/// The server selected its native architecture for an AnyCPU executable,
+/// while the process is running through the i386 loader.
+pub(crate) struct AnyCpu;
 
 /// The parts of `struct pe_image_info` the platform reads.
 pub struct ImageInfo {
@@ -61,7 +67,7 @@ pub struct ImageInfo {
 pub const PE_IMAGE_INFO_SIZE: usize = 96;
 
 impl ImageInfo {
-    fn parse(bytes: &[u8]) -> ImageInfo {
+    pub(crate) fn parse(bytes: &[u8]) -> ImageInfo {
         let u32_at =
             |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
         let u16_at = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
@@ -119,6 +125,18 @@ pub fn image_information(pe_info: &[u8]) -> [u8; IMAGE_INFORMATION_SIZE] {
 
 pub const IMAGE_INFORMATION_SIZE: usize = 0x30;
 
+/// The machine of the image that the section `mapping` holds.
+pub(crate) fn image_machine(env: &mut Env<'_>, mapping: u32) -> Result<u16, Error> {
+    let mut request = GetMappingInfoRequest {
+        handle: mapping,
+        ..Default::default()
+    };
+    let mut pe_info = [0; PE_IMAGE_INFO_SIZE];
+    let (reply, _) = server::request(env, &mut request, &[], &mut pe_info)?;
+    status::check(reply.header.error)?;
+    Ok(ImageInfo::parse(&pe_info).machine)
+}
+
 /// A mapped image view.
 pub struct View {
     pub base: u32,
@@ -129,10 +147,11 @@ pub struct View {
 }
 
 /// NtCreateSection(*handle, access, *attributes, *size, protection, flags, file)
-pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn create<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes, size, protection, flags, file] = args else {
         unreachable!()
     };
+    let [access, protection, flags, file] = [access, protection, flags, file].map(|arg| arg as u32);
     // A writable view shares the host file's pages, so they must all be there.
     if file != 0
         && flags & SEC_IMAGE == 0
@@ -141,7 +160,10 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             crate::memory::PAGE_READWRITE | crate::memory::PAGE_EXECUTE_READWRITE
         )
         && let Ok(fd) = server::handle_fd(env, file)
-        && let Some(outcome) = crate::file::network::guest::before_change(env, fd.fd, args, create)
+        && let Some(outcome) =
+            crate::file::network::guest::before_change(env, fd.fd, args, |env, args| {
+                create(env, args)
+            })
     {
         return outcome;
     }
@@ -149,7 +171,9 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         && flags & SEC_IMAGE != 0
         && let Ok(fd) = server::handle_fd(env, file)
     {
-        match crate::file::network::guest::before_image(env, fd.fd, args, create) {
+        match crate::file::network::guest::before_image(env, fd.fd, args, |env, args| {
+            create(env, args)
+        }) {
             Ok(hold) => hold,
             Err(outcome) => return outcome,
         }
@@ -157,10 +181,10 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         None
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
+        write_handle(env, handle, 0)?;
         let size = match size {
             0 => 0,
-            size => u64::from(read_u32(env, size)?) | u64::from(read_u32(env, size + 4)?) << 32,
+            size => read_i64(env, size)? as u64,
         };
         let attributes = match attributes {
             0 => None,
@@ -175,27 +199,31 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             flags,
             file,
         )?;
-        write_u32(env, handle, created)?;
+        write_handle(env, handle, created)?;
         status::check(status)
     })())
 }
 
 /// NtOpenSection(*handle, access, *attributes)
-pub fn open(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
+        write_handle(env, handle, 0)?;
         let attributes = Attributes::read(env, attributes)?;
-        let opened = open_mapping(env, access, &attributes)?;
-        write_u32(env, handle, opened)?;
+        let opened = open_mapping(env, access as u32, &attributes)?;
+        write_handle(env, handle, opened)?;
         Ok(())
     })())
 }
 
 /// Opens a named section and returns its handle.
-pub fn open_mapping(env: &mut Env<'_>, access: u32, attributes: &Attributes) -> Result<u32, Error> {
+pub fn open_mapping(
+    env: &mut impl Caller,
+    access: u32,
+    attributes: &Attributes,
+) -> Result<u32, Error> {
     let mut request = OpenMappingRequest {
         access,
         attributes: attributes.attributes,
@@ -300,17 +328,17 @@ struct SectionState {
 }
 
 impl SectionState {
-    fn revoke(&self, cpu: &mut dyn adv_cpu::backend::Guest) {
+    fn revoke(&self, cpu: Option<&mut dyn adv_cpu::backend::Guest>) {
         self.coherent.set(false);
-        if let Some(file) = self.file.get() {
+        if let Some((file, cpu)) = self.file.get().zip(cpu) {
             cpu.revoke_shared_file_coherence(file);
         }
     }
 }
 
 /// Query current handle flags immediately before an inheriting child is created.
-pub(crate) fn revoke_inherited_coherence(env: &mut Env<'_>) {
-    let Some(sections) = env.ext.try_get::<SectionProtections>() else {
+pub(crate) fn revoke_inherited_coherence(env: &mut impl Caller) {
+    let Some(sections) = env.ext().try_get::<SectionProtections>() else {
         return;
     };
     let sections: Vec<_> = sections
@@ -330,21 +358,21 @@ pub(crate) fn revoke_inherited_coherence(env: &mut Env<'_>) {
         match server::request(env, &mut request, &[], &mut []) {
             Ok((reply, _))
                 if status::check(reply.header.error).is_ok() && reply.old_flags & 1 == 0 => {}
-            _ => section.revoke(env.cpu),
+            _ => section.revoke(env.ext_and_guest().1),
         }
     }
 }
 
 /// Forgets tracked section protection state when `handle` closes.
-pub fn forget(env: &mut Env<'_>, handle: u32) {
-    if let Some(sections) = env.ext.try_get_mut::<SectionProtections>() {
+pub fn forget(env: &mut impl Caller, handle: u32) {
+    if let Some(sections) = env.ext_mut().try_get_mut::<SectionProtections>() {
         sections.0.remove(&handle);
     }
 }
 
 /// Copies section state locally, or revokes coherence when a handle leaves.
 pub(crate) fn duplicate_handle(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     src_process: u32,
     src_handle: u32,
     dst_process: u32,
@@ -352,7 +380,7 @@ pub(crate) fn duplicate_handle(
     options: u32,
 ) {
     let Some(section) = env
-        .ext
+        .ext()
         .try_get::<SectionProtections>()
         .and_then(|sections| sections.0.get(&src_handle).cloned())
     else {
@@ -364,12 +392,12 @@ pub(crate) fn duplicate_handle(
     let local = dst_handle != 0 && crate::information::current_process(env, dst_process).is_ok();
     if dst_handle != 0 {
         if local {
-            env.ext
+            env.ext_mut()
                 .get_or_default::<SectionProtections>()
                 .0
                 .insert(dst_handle, section);
         } else {
-            section.revoke(env.cpu);
+            section.revoke(env.ext_and_guest().1);
         }
     }
     if options & 1 != 0 && !(local && src_handle == dst_handle) {
@@ -380,7 +408,7 @@ pub(crate) fn duplicate_handle(
 /// Creates a section in the server and returns its handle, with
 /// OBJECT_NAME_EXISTS when a named section was opened instead.
 pub fn create_mapping(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     access: u32,
     attributes: Option<&Attributes>,
     size: u64,
@@ -421,17 +449,20 @@ pub fn create_mapping(
                 crate::journal::commit_writable_section(env, candidate, size)
             });
             if flags & SEC_IMAGE == 0 && reply.header.error == status::SUCCESS {
-                env.ext.get_or_default::<SectionProtections>().0.insert(
-                    reply.handle,
-                    std::rc::Rc::new(SectionState {
-                        caps,
-                        coherent: std::cell::Cell::new(
-                            file == 0 && attributes.is_none_or(|a| a.name.is_none()),
-                        ),
-                        file: std::cell::Cell::new(None),
-                        journal_candidate,
-                    }),
-                );
+                env.ext_mut()
+                    .get_or_default::<SectionProtections>()
+                    .0
+                    .insert(
+                        reply.handle,
+                        std::rc::Rc::new(SectionState {
+                            caps,
+                            coherent: std::cell::Cell::new(
+                                file == 0 && attributes.is_none_or(|a| a.name.is_none()),
+                            ),
+                            file: std::cell::Cell::new(None),
+                            journal_candidate,
+                        }),
+                    );
             }
             Ok((reply.handle, reply.header.error))
         }
@@ -525,7 +556,7 @@ pub fn map_view(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// The section access a view with `protection` needs.
-fn view_access(protection: u32) -> Result<u32, Error> {
+pub(crate) fn view_access(protection: u32) -> Result<u32, Error> {
     use crate::memory::*;
     Ok(match protection {
         PAGE_NOACCESS => SECTION_MAP_READ,
@@ -537,6 +568,24 @@ fn view_access(protection: u32) -> Result<u32, Error> {
         PAGE_EXECUTE_READWRITE => SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
         _ => return Err(status::INVALID_PAGE_PROTECTION.into()),
     })
+}
+
+pub(crate) fn check_protection(
+    env: &impl Caller,
+    mapping: u32,
+    protection: u32,
+) -> Result<(), Error> {
+    use crate::memory::*;
+    let view_caps = protection_caps(protection)?;
+    if let Some(sec_caps) = env
+        .ext()
+        .try_get::<SectionProtections>()
+        .and_then(|sections| sections.0.get(&mapping).map(|s| s.caps))
+        && view_caps & !sec_caps != 0
+    {
+        return Err(SECTION_PROTECTION.into());
+    }
+    Ok(())
 }
 
 /// Maps a view of `requested` bytes, or the rest of the section, from
@@ -553,15 +602,7 @@ fn map_data(
     (address, kind, low, high): (u32, u32, u32, u32),
 ) -> Result<(u32, u32), Error> {
     use crate::memory::*;
-    let view_caps = protection_caps(protection)?;
-    if let Some(sec_caps) = env
-        .ext
-        .try_get::<SectionProtections>()
-        .and_then(|sections| sections.0.get(&mapping).map(|s| s.caps))
-        && view_caps & !sec_caps != 0
-    {
-        return Err(SECTION_PROTECTION.into());
-    }
+    check_protection(env, mapping, protection)?;
     let alignment = if kind & 0x4000 != 0 || kind & 0x800_0000 != 0 {
         PAGE
     } else {
@@ -683,7 +724,11 @@ fn map_data(
 
 /// Reads only the requested `[offset, offset + size)` range from a host file
 /// descriptor without reading the rest of the file or moving its file offset.
-fn read_fd_range(fd: std::os::fd::RawFd, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_fd_range(
+    fd: std::os::fd::RawFd,
+    offset: u64,
+    size: usize,
+) -> std::io::Result<Vec<u8>> {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::FileExt;
     if size == 0 {
@@ -923,7 +968,19 @@ fn map_image_inner(
         ..Default::default()
     };
     let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-    if reply.header.error != 0 && reply.header.error != IMAGE_NOT_AT_BASE {
+    // For an AnyCPU main image the server selects its native machine.
+    // The WoW64 process still uses its i386 loader and i386 DLL views.
+    if reply.header.error == IMAGE_MACHINE_TYPE_MISMATCH
+        && info.machine == MACHINE_I386
+        && env.ext.try_get::<crate::process::Wow64>().is_some()
+    {
+        if info.image_flags & COMPLUS_NATIVE_READY != 0 && info.image_charact & file_flags::DLL == 0
+        {
+            env.ext.insert(AnyCpu);
+        } else if env.ext.try_get::<AnyCpu>().is_none() {
+            return Err(reply.header.error.into());
+        }
+    } else if reply.header.error != 0 && reply.header.error != IMAGE_NOT_AT_BASE {
         return Err(reply.header.error.into());
     }
     for (rva, size) in builtin_code(&file, &pe) {
@@ -1062,7 +1119,7 @@ pub(crate) fn file_path(fd: std::os::fd::RawFd) -> Option<std::path::PathBuf> {
 
 /// NtCreateSectionEx ignores extended parameters in Wine 11.0.
 pub fn create_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    create(env, &args[..7])
+    create(env, &std::array::from_fn::<u64, 7, _>(|i| args[i].into()))
 }
 
 /// NtMapViewOfSectionEx(section, process, *base, *offset, *size, type,

@@ -25,14 +25,21 @@ DynamicShiftJISCodec *dynamiccodec = &codec;
 
 namespace {
 struct Entry {
-    DWORD id, address;
+    DWORD id;
+    uintptr_t address;
     int offset, index;
-    DWORD padding;
+    uintptr_t padding;
     int split;
     DWORD revision;
     int length_offset;
     DWORD codepage, flags;
     const char *name;
+
+    // Win64 aligns the pointers on eight-byte boundaries. Ignore the gaps.
+    auto fields() const {
+        return std::tie(id, address, offset, index, padding, split, revision, length_offset,
+                        codepage, flags, name);
+    }
 };
 struct Registry {
     DWORD magic, revision, count;
@@ -40,16 +47,27 @@ struct Registry {
 };
 struct Reading {
     const BYTE *data;
-    DWORD size, flags, codepage, context, split;
+    DWORD size, flags, codepage;
+    uintptr_t context, split;
 };
+#ifdef _WIN64
+constexpr DWORD magic = 0x3641484c;
+static_assert(regoffset(rax) == -16 && regoffset(rcx) == -32 && regoffset(r15) == -136);
+static_assert(sizeof(Entry) == 64 && sizeof(Registry) == 24 && sizeof(Reading) == 40);
+static_assert(offsetof(Entry, address) == 8 && offsetof(Entry, padding) == 24 &&
+              offsetof(Entry, name) == 56 && offsetof(Registry, entries) == 16 &&
+              offsetof(Reading, context) == 24);
+#else
+constexpr DWORD magic = 0x3241484c;
 static_assert(regoffset(eax) == -8 && regoffset(edi) == -36);
 static_assert(sizeof(Entry) == 44 && sizeof(Registry) == 16 && sizeof(Reading) == 24);
+#endif
 
 // Upstream engine callbacks share mutable HookParams and filter state.
 // They may register another hook synchronously while holding this lock.
 std::mutex engine;
 Entry entries[MAX_HOOK];
-Registry registry{0x3241484c, 0, 0, entries};
+Registry registry{magic, 0, 0, entries};
 struct Source {
     HookParam hp;
     std::vector<BYTE> previous;
@@ -78,11 +96,11 @@ DWORD flags(const HookParam &hp) {
     return result;
 }
 
-void publish(DWORD i, DWORD address, bool registration = false) {
+void publish(DWORD i, uintptr_t address, bool registration = false) {
     const auto &hp = sources[i].hp;
     Entry entry{i + 1, address, hp.offset, hp.index, hp.padding, hp.split, entries[i].revision,
                 hp.length_offset, hp.codepage, flags(hp), hp.name};
-    if (!registration && memcmp(&entries[i], &entry, sizeof entry) == 0) return;
+    if (!registration && entries[i].fields() == entry.fields()) return;
     entry.revision = ++registry.revision;
     entries[i] = entry;
     if (registry.count == i) ++registry.count;
@@ -97,15 +115,15 @@ void syncTrigger() {
     for (DWORD i = 0; i < registry.count; ++i) publish(i, entries[i].address);
 }
 
-DWORD addressOf(const HookParam &hp) {
-    DWORD address = static_cast<DWORD>(hp.address);
+uintptr_t addressOf(const HookParam &hp) {
+    uintptr_t address = static_cast<uintptr_t>(hp.address);
     if (!(hp.type & MODULE_OFFSET)) return address;
     HMODULE module = GetModuleHandleW(hp.module);
     if (!module) return 0;
-    if (!(hp.type & FUNCTION_OFFSET)) return address + reinterpret_cast<DWORD>(module);
+    if (!(hp.type & FUNCTION_OFFSET)) return address + reinterpret_cast<uintptr_t>(module);
     auto ordinal = atoi(hp.function);
     auto symbol = GetProcAddress(module, ordinal ? MAKEINTRESOURCEA(ordinal) : hp.function);
-    return symbol ? address + reinterpret_cast<DWORD>(symbol) : 0;
+    return symbol ? address + reinterpret_cast<uintptr_t>(symbol) : 0;
 }
 }
 
@@ -113,7 +131,7 @@ DWORD addressOf(const HookParam &hp) {
 bool NewHook(HookParam hp, LPCSTR name) {
     if (hp.jittype != JITTYPE::PC && hp.jittype != JITTYPE::UNITY) return false;
     if (hp.type & DIRECT_READ) hp.type |= FULL_STRING | NO_CONTEXT;
-    const DWORD address = addressOf(hp);
+    const uintptr_t address = addressOf(hp);
     if (!address) return false;
     if (name && *name) strncpy_s(hp.name, name, _TRUNCATE);
     if (hp.type & FULL_STRING) hp.type |= USING_STRING;
@@ -145,11 +163,30 @@ extern "C" __declspec(dllexport) const Registry *__cdecl HitodeAttach() {
 namespace {
 struct Frame {
     hook_context context;
-    DWORD arguments[127]; // Waffle reads a split at ESP + 0x1e8.
+    uintptr_t arguments[127]; // Waffle reads a split at ESP + 0x1e8.
 };
 
-bool snapshot(Frame &frame, const DWORD *regs) {
+bool snapshot(Frame &frame, const uintptr_t *regs) {
     auto &c = frame.context;
+#ifdef _WIN64
+    c.rax = regs[0];
+    c.rcx = regs[1];
+    c.rdx = regs[2];
+    c.rbx = regs[3];
+    c.rsp = regs[4];
+    c.rbp = regs[5];
+    c.rsi = regs[6];
+    c.rdi = regs[7];
+    c.r8 = regs[8];
+    c.r9 = regs[9];
+    c.r10 = regs[10];
+    c.r11 = regs[11];
+    c.r12 = regs[12];
+    c.r13 = regs[13];
+    c.r14 = regs[14];
+    c.r15 = regs[15];
+    c.eflags = regs[16];
+#else
     c.eax = regs[0];
     c.ecx = regs[1];
     c.edx = regs[2];
@@ -159,14 +196,15 @@ bool snapshot(Frame &frame, const DWORD *regs) {
     c.esi = regs[6];
     c.edi = regs[7];
     c.eflags = c._eflags = regs[8];
+#endif
 
-    const auto stack = reinterpret_cast<const void *>(c.esp);
+    const auto stack = reinterpret_cast<const void *>(regs[4]);
     MEMORY_BASIC_INFORMATION info;
     if (!VirtualQuery(stack, &info, sizeof(info)) || info.State != MEM_COMMIT ||
         info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
-    const auto available = info.RegionSize - (c.esp - reinterpret_cast<DWORD>(info.BaseAddress));
+    const auto available = info.RegionSize - (regs[4] - reinterpret_cast<uintptr_t>(info.BaseAddress));
     memcpy(c.base, stack, min(available, sizeof(Frame) - offsetof(hook_context, base)));
-    return available >= sizeof(DWORD);
+    return available >= sizeof(uintptr_t);
 }
 
 size_t terminatedBytes(uint64_t type, uintptr_t value) {
@@ -187,7 +225,7 @@ size_t byteCount(const HookParam &hp, const hook_context &context, uintptr_t val
         return IsDBCSLeadByteEx(hp.codepage ? hp.codepage : SHIFT_JIS, BYTE(lead)) ? 2 : 1;
     }
     if (!value) return 0;
-    const int length = hp.length_offset ? context.stack[hp.length_offset] : -1;
+    const int length = hp.length_offset ? static_cast<int>(context.stack[hp.length_offset]) : -1;
     if (length != -1) {
         const int width = type & CODEC_UTF16 ? 2 : type & CODEC_UTF32 ? 4 : 1;
         return length > 0 ? min(length, TEXT_BUFFER_SIZE / width) * width : 0;
@@ -220,7 +258,7 @@ const Reading *readDirect(DWORD index) {
     memset(data + buffer.size, 0, sizeof(DWORD));
     if (hp.filter_fun) hp.filter_fun(&buffer, &hp);
     if (!buffer.size || buffer.size > TEXT_BUFFER_SIZE) return nullptr;
-    reading = {data, buffer.size, flags(hp), hp.codepage, 0, 0};
+    reading = {data, static_cast<DWORD>(buffer.size), flags(hp), hp.codepage, 0, 0};
     return &reading;
 }
 
@@ -291,12 +329,12 @@ const Reading *readText(DWORD index, hook_context &context) {
             StringCharReplacer(&buffer, separator.c_str(), separator.size(), '\n');
         }
     }
-    const DWORD caller = hp.type & (NO_CONTEXT | FIXING_SPLIT) ? 0 : context.retaddr;
-    reading = {data, buffer.size, flags(hp), hp.codepage, caller, split};
+    const uintptr_t caller = hp.type & (NO_CONTEXT | FIXING_SPLIT) ? 0 : context.retaddr;
+    reading = {data, static_cast<DWORD>(buffer.size), flags(hp), hp.codepage, caller, split};
     return &reading;
 }
 
-const Reading *readGuarded(DWORD index, const DWORD *regs) {
+const Reading *readGuarded(DWORD index, const uintptr_t *regs) {
     __try {
         if (sources[index].hp.type & DIRECT_READ) return regs ? nullptr : readDirect(index);
         if (!regs) return nullptr;
@@ -308,7 +346,7 @@ const Reading *readGuarded(DWORD index, const DWORD *regs) {
 }
 }
 
-extern "C" __declspec(dllexport) const Reading *__cdecl HitodeRead(DWORD id, const DWORD *regs) {
+extern "C" __declspec(dllexport) const Reading *__cdecl HitodeRead(DWORD id, const uintptr_t *regs) {
     std::lock_guard lock(engine);
     if (!id || id > registry.count) return nullptr;
     const DWORD index = id - 1;

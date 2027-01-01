@@ -1,5 +1,6 @@
 //! Wine's system APCs run in the target process, through its ordinary NT services.
 use crate::{
+    host::Host,
     memory,
     object::{read_u32, write_bytes, write_u32},
     protocol, section, server,
@@ -24,11 +25,16 @@ fn outcome(out: Outcome) -> Result<u32, Error> {
     }
 }
 
+/// Runs the APC the server handed to a `select`, and returns its result.
+pub(crate) fn serve(env: &mut impl Host, call: &[u8; 64]) -> Result<[u8; 40], Error> {
+    if get(call, 0) == 2 {
+        return crate::file::complete_async(env, call);
+    }
+    env.system_apc(call, false)
+}
+
 pub(crate) fn invoke(env: &mut Env<'_>, call: &[u8], own: bool) -> Result<[u8; 40], Error> {
     let kind = get(call, 0);
-    if kind == 2 {
-        return crate::file::complete_async(env, call.try_into().unwrap());
-    }
     let scratch = env.cpu.reg(Reg::Esp) - 512;
     let mut saved = [0; 512];
     env.cpu
@@ -158,13 +164,13 @@ pub(crate) fn invoke(env: &mut Env<'_>, call: &[u8], own: bool) -> Result<[u8; 4
             15 => outcome(crate::object::duplicate(
                 env,
                 &[
-                    u32::MAX,
-                    get(call, 4),
-                    get(call, 8),
-                    scratch + 8,
-                    get(call, 12),
-                    get(call, 16),
-                    get(call, 20),
+                    u32::MAX.into(),
+                    get(call, 4).into(),
+                    get(call, 8).into(),
+                    (scratch + 8).into(),
+                    get(call, 12).into(),
+                    get(call, 16).into(),
+                    get(call, 20).into(),
                 ],
             ))?,
             _ => return Err(Error::Unsupported(format!("system APC type {kind}"))),

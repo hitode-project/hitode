@@ -162,7 +162,13 @@ fn request(
     machine
         .ext
         .get_mut::<adv_nt::server::Link>()
-        .call_raw(machine.context, machine.cpu, &mut fixed, &[bytes], &mut [])
+        .call_raw(
+            machine.context,
+            Some(machine.cpu),
+            &mut fixed,
+            &[bytes],
+            &mut [],
+        )
         .unwrap();
     assert_eq!(
         u32::from_ne_bytes(fixed[..4].try_into().unwrap()),

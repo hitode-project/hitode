@@ -444,7 +444,7 @@ pub async fn network_add_shared(
         let (id, folder) =
             stage_copy(&home, origin, listing, Box::new(source), &cancelled, report)?;
         let add = || {
-            if library::machine(&folder.join(&item.exe)) != "x86" {
+            if !library::translated(library::machine(&folder.join(&item.exe))) {
                 return Err("network_unsupported".into());
             }
             if cancelled.load(Ordering::Acquire) {
@@ -578,7 +578,7 @@ pub async fn network_update_shared(
             return Err("cancelled".into());
         }
         if store.of_path(&game.folder.join(&game.exe)).is_none()
-            || library::machine(&game.folder.join(&game.exe)) != "x86"
+            || !library::translated(library::machine(&game.folder.join(&game.exe)))
         {
             return Err("network_unsupported".into());
         }

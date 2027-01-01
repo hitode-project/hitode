@@ -193,9 +193,10 @@ impl<B: Backend> Machine<B> {
                     });
             }
             if let Some(started) = trace {
-                sys.schedule_trace.event(
+                let current = sys.current;
+                sys.services.schedule_trace.event(
                     "compute_round",
-                    sys.current,
+                    current,
                     round.offered.len() as u64,
                     started.elapsed().as_nanos() as u64,
                     u64::from(result.0.count_ones()),

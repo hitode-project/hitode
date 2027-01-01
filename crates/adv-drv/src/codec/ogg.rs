@@ -27,22 +27,44 @@ pub(super) struct Packet {
     pub packetno: i64,
 }
 
+/// Read all of a guest range, or nothing.
+type Read<'a> = &'a dyn Fn(u64, &mut [u8]) -> Option<()>;
+
+fn guest_read(cpu: &dyn Guest) -> impl Fn(u64, &mut [u8]) -> Option<()> + '_ {
+    |at, bytes| cpu.read(at.try_into().ok()?, bytes).ok()
+}
+
+fn read_word(read: Read<'_>, at: Option<u64>) -> Option<u32> {
+    let mut bytes = [0; 4];
+    read(at?, &mut bytes)?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_wide(read: Read<'_>, at: Option<u64>) -> Option<u64> {
+    let mut bytes = [0; 8];
+    read(at?, &mut bytes)?;
+    Some(u64::from_le_bytes(bytes))
+}
+
 impl Packet {
-    pub(super) fn read(cpu: &dyn Guest, address: u32) -> Result<Self, String> {
-        let mut raw = [0; 32];
-        cpu.read(address, &mut raw).map_err(|err| err.to_string())?;
+    /// The `ogg_packet` at `address`, whose data pointer has `width` bytes.
+    pub(super) fn read(read: Read<'_>, address: u64, width: usize) -> Result<Self, String> {
+        let mut raw = [0; 40];
+        let raw = &mut raw[..if width == 8 { 40 } else { 32 }];
+        read(address, raw).ok_or("unreadable Ogg packet")?;
         let word = |offset| u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
-        let wide = |offset| i64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
-        let length = usize::try_from(word(4) as i32).map_err(|_| "negative packet length")?;
+        let wide = |offset| u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
+        let length = usize::try_from(word(width) as i32).map_err(|_| "negative packet length")?;
         let mut bytes = vec![0; length];
-        cpu.read(word(0), &mut bytes)
-            .map_err(|err| err.to_string())?;
+        let data = if width == 8 { wide(0) } else { word(0).into() };
+        read(data, &mut bytes).ok_or("unreadable Ogg packet data")?;
+        let granule = raw.len() - 16;
         Ok(Self {
             bytes,
-            bos: word(8),
-            eos: word(12),
-            granulepos: wide(16),
-            packetno: wide(24),
+            bos: word(width + 4),
+            eos: word(width + 8),
+            granulepos: wide(granule) as i64,
+            packetno: wide(granule + 8) as i64,
         })
     }
 }
@@ -55,6 +77,8 @@ pub(super) struct Source {
 
 #[derive(Clone, Copy)]
 struct Layout {
+    /// Pointer size in bytes.
+    pointer: u32,
     body_data: u32,
     body_fill: u32,
     body_returned: u32,
@@ -74,6 +98,7 @@ impl Layout {
                 .ok_or_else(|| format!("missing Ogg field {key}"))
         };
         Ok(Self {
+            pointer: 4,
             body_data: field("body_data")?,
             body_fill: field("body_fill")?,
             body_returned: field("body_returned")?,
@@ -85,35 +110,40 @@ impl Layout {
         })
     }
 
-    fn cursor(self, cpu: &dyn Guest, stream: u32) -> Option<Cursor> {
-        let word = |offset| cpu.read_u32(stream.checked_add(offset)?).ok();
+    fn cursor(self, read: Read<'_>, stream: u64) -> Option<Cursor> {
+        let at = |offset: u32| stream.checked_add(offset.into());
+        let word = |offset| read_word(read, at(offset));
+        let pointer = |offset| match self.pointer {
+            8 => read_wide(read, at(offset)),
+            _ => word(offset).map(u64::from),
+        };
         let cursor = Cursor {
-            body: word(self.body_data)?,
+            body: pointer(self.body_data)?,
             filled: word(self.body_fill)?,
             returned: word(self.body_returned)?,
-            laces: word(self.lacing_vals)?,
-            granules: word(self.granule_vals)?,
+            laces: pointer(self.lacing_vals)?,
+            granules: pointer(self.granule_vals)?,
             end: word(self.lacing_packet)?,
             lace: word(self.lacing_returned)?,
-            packetno: read_i64(cpu, stream.checked_add(self.packetno)?)?,
+            packetno: read_wide(read, at(self.packetno))? as i64,
         };
         (cursor.body != 0 && cursor.laces != 0 && cursor.granules != 0).then_some(cursor)
     }
 }
 
 struct Cursor {
-    body: u32,
+    body: u64,
     filled: u32,
     returned: u32,
-    laces: u32,
-    granules: u32,
+    laces: u64,
+    granules: u64,
     end: u32,
     lace: u32,
     packetno: i64,
 }
 
 impl Cursor {
-    fn next(&mut self, cpu: &dyn Guest) -> Option<Packet> {
+    fn next(&mut self, read: Read<'_>) -> Option<Packet> {
         let mut length = 0u32;
         let mut lace = self.lace;
         let mut flags = 0;
@@ -121,9 +151,7 @@ impl Cursor {
             if lace >= self.end {
                 return None;
             }
-            let val = cpu
-                .read_u32(self.laces.checked_add(lace.checked_mul(4)?)?)
-                .ok()?;
+            let val = read_word(read, self.laces.checked_add(u64::from(lace) * 4))?;
             if val & 0x400 != 0 {
                 return None;
             }
@@ -142,10 +170,10 @@ impl Cursor {
         if end > self.filled || length > i32::MAX as u32 {
             return None;
         }
-        let data = self.body.checked_add(self.returned)?;
-        let granulepos = read_i64(cpu, self.granules.checked_add(lace.checked_mul(8)?)?)?;
+        let data = self.body.checked_add(self.returned.into())?;
+        let granulepos = read_wide(read, self.granules.checked_add(u64::from(lace) * 8))? as i64;
         let mut bytes = vec![0; length as usize];
-        cpu.read(data, &mut bytes).ok()?;
+        read(data, &mut bytes)?;
         let packet = Packet {
             bytes,
             bos: flags & 0x100,
@@ -158,12 +186,77 @@ impl Cursor {
         self.packetno = self.packetno.wrapping_add(1);
         Some(packet)
     }
+
+    /// The first segments of a packet that continues on the next page, and
+    /// its start flag, once every complete packet was taken.
+    fn partial(&self, read: Read<'_>) -> Option<(Vec<u8>, u32)> {
+        if self.lace != self.end {
+            return None;
+        }
+        let mut bytes = vec![0; self.filled.checked_sub(self.returned)? as usize];
+        read(self.body.checked_add(self.returned.into())?, &mut bytes)?;
+        let bos = if bytes.is_empty() {
+            0
+        } else {
+            read_word(read, self.laces.checked_add(u64::from(self.lace) * 4))? & 0x100
+        };
+        Some((bytes, bos))
+    }
 }
 
-fn read_i64(cpu: &dyn Guest, address: u32) -> Option<i64> {
-    let mut bytes = [0; 8];
-    cpu.read(address, &mut bytes).ok()?;
-    Some(i64::from_le_bytes(bytes))
+/// `ogg_stream_state` where `long` has four bytes and pointers have eight.
+const AMD64: Layout = Layout {
+    pointer: 8,
+    body_data: 0,
+    body_fill: 12,
+    body_returned: 16,
+    lacing_vals: 24,
+    granule_vals: 32,
+    lacing_packet: 48,
+    lacing_returned: 52,
+    packetno: 360,
+};
+
+const AMD64_SERIAL: u64 = 352;
+const AMD64_PAGE: u64 = 356;
+
+/// Finds the last accepted page on a worker, then reads the packets after it.
+type FilePackets = Box<dyn FnMut() -> Option<Packet> + Send>;
+
+/// The packets that follow `next - 1` in an AMD64 stream: the complete ones it
+/// still holds, then those of its file.
+pub(super) fn predict64(
+    read: Read<'_>,
+    reads: &RecentReads,
+    stream: u64,
+    next: i64,
+    depth: usize,
+) -> (Vec<Packet>, Option<FilePackets>) {
+    let Some(mut cursor) = AMD64.cursor(read, stream).filter(|c| c.packetno == next) else {
+        return (Vec::new(), None);
+    };
+    let packets = (0..depth).map_while(|_| cursor.next(read)).collect();
+    let file = (|| {
+        let (partial, bos) = cursor.partial(read)?;
+        let serial = read_word(read, stream.checked_add(AMD64_SERIAL))?;
+        // The stream holds the sequence number that must follow its last page.
+        let page = read_word(read, stream.checked_add(AMD64_PAGE))?.checked_sub(1)?;
+        let ranges = reads.ranges();
+        if ranges.is_empty() {
+            return None;
+        }
+        let packetno = cursor.packetno;
+        let mut start = Some((ranges, partial));
+        let mut file = None;
+        Some(Box::new(move || {
+            if let Some((ranges, partial)) = start.take() {
+                file = Tail::after(&ranges, serial, page)
+                    .map(|tail| readahead::Packets::new(tail, packetno, partial, bos));
+            }
+            file.as_mut()?.next()
+        }) as FilePackets)
+    })();
+    (packets, file)
 }
 
 struct Binding {
@@ -283,7 +376,7 @@ fn observe_page(e: &Env<'_>, page: u32) -> Option<(Page, Option<ReadSource>)> {
     e.cpu.read(header, &mut fields).ok()?;
     let page = Page::new(&fields, len)?;
     let direct = (header.checked_add(header_len)? == body)
-        .then(|| e.ext.get::<RecentReads>().direct(header, len))
+        .then(|| e.ext.get::<RecentReads>().direct(header.into(), len))
         .flatten();
     Some((page, direct))
 }
@@ -331,7 +424,7 @@ pub(super) fn locate_page(ext: &mut Ext, source: Source) {
     } else if adv_device::codec_workers::available() {
         let (send, result) = mpsc::channel();
         lookup.result = Some(result);
-        let ranges: Vec<_> = ext.get::<RecentReads>().ranges().collect();
+        let ranges = ext.get::<RecentReads>().ranges();
         adv_device::codec_workers::submit_speculation(move || {
             let _ = send.send(page.locate(&ranges));
         });
@@ -450,6 +543,11 @@ fn invalidate(ext: &mut Ext, source: Source) {
     super::theora::invalidate_sources(ext, |seen| seen == source);
 }
 
+/// The i386 `ogg_packet` at `address`.
+pub(super) fn packet32(cpu: &dyn Guest, address: u32) -> Result<Packet, String> {
+    Packet::read(&guest_read(cpu), address.into(), 4)
+}
+
 pub(super) fn take(ext: &mut Ext, output: u32) -> Option<(Source, bool)> {
     ext.get_mut::<Streams>().observed.remove(&output)
 }
@@ -475,39 +573,28 @@ pub(super) fn predict(
     {
         return (Vec::new(), None);
     }
-    let Some(mut cursor) = binding.layout.cursor(cpu, source.stream) else {
+    let read = &guest_read(cpu);
+    let Some(mut cursor) = binding.layout.cursor(read, source.stream.into()) else {
         return (Vec::new(), None);
     };
     if cursor.packetno != next {
         return (Vec::new(), None);
     }
-    let packets: Vec<_> = (0..depth).map_while(|_| cursor.next(cpu)).collect();
-    let tail = (cursor.lace == cursor.end)
-        .then(|| {
-            let page = ext.get::<Streams>().pages.get(&source)?;
-            let tail = page
-                .tail
-                .as_ref()
-                .filter(|tail| !tail.eos && page.lookup.is_none())?;
-            let len = cursor.filled.checked_sub(cursor.returned)? as usize;
-            let start = cursor.body.checked_add(cursor.returned)?;
-            let mut partial = vec![0; len];
-            cpu.read(start, &mut partial).ok()?;
-            let bos = if len == 0 {
-                0
-            } else {
-                cpu.read_u32(cursor.laces.checked_add(cursor.lace.checked_mul(4)?)?)
-                    .ok()?
-                    & 0x100
-            };
-            Some(readahead::Packets::new(
-                tail.clone(),
-                cursor.packetno,
-                partial,
-                bos,
-            ))
-        })
-        .flatten();
+    let packets: Vec<_> = (0..depth).map_while(|_| cursor.next(read)).collect();
+    let tail = (|| {
+        let page = ext.get::<Streams>().pages.get(&source)?;
+        let tail = page
+            .tail
+            .as_ref()
+            .filter(|tail| !tail.eos && page.lookup.is_none())?;
+        let (partial, bos) = cursor.partial(read)?;
+        Some(readahead::Packets::new(
+            tail.clone(),
+            cursor.packetno,
+            partial,
+            bos,
+        ))
+    })();
     (packets, tail)
 }
 

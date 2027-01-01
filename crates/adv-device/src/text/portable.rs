@@ -4027,10 +4027,18 @@ fn clipped(
     }
     r
 }
-fn blend(pixels: &mut Pixels<'_>, x: i64, y: i64, color: [u8; 3], coverage: u32) {
+pub(super) fn blend(pixels: &mut Pixels<'_>, x: i64, y: i64, color: [u8; 3], coverage: u32) {
+    let row = (y - i64::from(pixels.bounds.y)) as usize * pixels.pitch as usize;
+    let column = (x - i64::from(pixels.bounds.x)) as u32;
+    if pixels.format.indexed() {
+        // Indexed paints resolve both colours up front and only supply full coverage.
+        pixels
+            .format
+            .put_index(&mut pixels.bytes[row..], column, color[0]);
+        return;
+    }
     let bytes = pixels.format.bytes() as usize;
-    let at = (y - i64::from(pixels.bounds.y)) as usize * pixels.pitch as usize
-        + (x - i64::from(pixels.bounds.x)) as usize * bytes;
+    let at = row + column as usize * bytes;
     let target = &mut pixels.bytes[at..at + bytes];
     let mut pixel = pixels.format.decode(target);
     for (slot, source) in pixel[..3].iter_mut().zip(color.into_iter().rev()) {

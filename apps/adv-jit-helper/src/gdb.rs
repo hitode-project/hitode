@@ -4,38 +4,58 @@
 //! and returns it in x0; 0 detaches.
 
 use idevice::{ReadWrite, debug_proxy::DebugProxyClient};
+use tokio::time::{Duration, Instant, timeout_at};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type Debugger = DebugProxyClient<Box<dyn ReadWrite>>;
+
+const WINDOW: usize = 16;
+
+struct Session<'a> {
+    debugger: &'a mut Debugger,
+    deadline: Instant,
+    pending: usize,
+    sending: bool,
+}
 
 pub async fn attach(
     debugger: &mut Debugger,
     pid: u32,
     script: bool,
     progress: &impl Fn(&str),
+    deadline: Instant,
 ) -> Result<()> {
-    debugger.send_ack().await?;
-    debugger.send_ack().await?;
-    // StikJIT's handshake: debugserver takes `;thread:` suffixes without
-    // QThreadSuffixSupported, and neither reply decides anything.
-    command(debugger, "QStartNoAckMode").await?;
-    debugger.set_ack_mode(false);
-    // Keeps the player running if this helper dies while it is stopped.
-    command(debugger, "QSetDetachOnError:1").await?;
+    let mut session = Session {
+        debugger,
+        deadline,
+        pending: 0,
+        sending: false,
+    };
+    timeout_at(deadline, async {
+        session.debugger.send_ack().await?;
+        session.debugger.send_ack().await?;
+        session.expect_ok("QSetDetachOnError:1").await?;
+        session.expect_ok("QStartNoAckMode").await?;
+        session.debugger.set_ack_mode(false);
+        Result::Ok(())
+    })
+    .await??;
     progress("attaching");
-    let stop = command(debugger, &format!("vAttach;{pid:x}")).await?;
-    let result: Result<()> = async {
+    // Never interrupt a partially received packet at the work deadline.
+    // The hard drain limit bounds a silent peer, leaving time to send D.
+    let drain = deadline + Duration::from_secs(5);
+    let result = timeout_at(drain, async {
+        let stop = session.command(&format!("vAttach;{pid:x}")).await?;
         stopped_thread(&stop)?;
         if script {
             progress("preparing");
-            serve(debugger).await?;
+            session.serve().await?;
         }
-        Ok(())
-    }
+        session.check_time()
+    })
     .await;
-    // A failed JIT request must not leave the player suspended.
-    let detach = expect_ok(debugger, "D").await;
-    result?;
-    detach
+    let detach = timeout_at(drain + Duration::from_secs(3), session.detach()).await;
+    result??;
+    detach?
 }
 
 /// `brk #0xf00d`.
@@ -102,76 +122,132 @@ pub fn write_register(tid: &str, number: u32, value: u64) -> String {
     format!("P{number:x}={bytes};thread:{tid};")
 }
 
-async fn command(debugger: &mut Debugger, body: &str) -> Result<String> {
-    debugger.send_raw(packet(body).as_bytes()).await?;
-    debugger
-        .read_response()
-        .await?
-        .ok_or_else(|| "missing debugger response".into())
-}
-
-async fn expect_ok(debugger: &mut Debugger, body: &str) -> Result<()> {
-    let reply = command(debugger, body).await?;
-    if reply != "OK" {
-        return Err(format!("{body}: {reply}").into());
+impl Session<'_> {
+    fn check_time(&self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err("JIT helper timed out".into());
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-async fn register(debugger: &mut Debugger, tid: &str, number: u32) -> Result<u64> {
-    let reply = command(debugger, &format!("p{number:x};thread:{tid};")).await?;
-    le_value(&reply).ok_or_else(|| "invalid debugger register value".into())
-}
+    async fn send(&mut self, packets: &str, count: usize) -> Result<()> {
+        self.check_time()?;
+        // A cancelled write may have sent any prefix of the window. Mark
+        // the stream unsynchronized until the entire send has completed.
+        self.pending = count;
+        self.sending = true;
+        self.debugger.send_raw(packets.as_bytes()).await?;
+        self.sending = false;
+        Ok(())
+    }
 
-async fn serve(debugger: &mut Debugger) -> Result<()> {
-    let info = command(debugger, "qHostInfo").await?;
-    let bits: u32 = info
-        .split(';')
-        .find_map(|f| f.strip_prefix("addressing_bits:"))
-        .unwrap_or("47")
-        .parse()?;
-    let mask = u64::MAX
-        .checked_shr(64 - bits)
-        .ok_or("invalid address width")?;
-    let mut resume = "c".to_owned();
-    loop {
-        let stop = command(debugger, &resume).await?;
-        let tid = stopped_thread(&stop)?;
-        let pc = register(debugger, tid, PC).await?;
-        let word = command(debugger, &format!("m{:x},4", pc & mask)).await?;
-        if le_value(&word) != Some(u64::from(BRK_F00D)) {
-            // Not a JIT request: the player gets its signal, as without a debugger.
-            resume = forward(&stop, tid);
-            continue;
+    async fn detach(&mut self) -> Result<()> {
+        self.debugger.send_raw(packet("D").as_bytes()).await?;
+        if self.sending || self.pending != 0 {
+            return Err("debugger replies outstanding at detach".into());
         }
-        resume = "c".to_owned();
-        let operation = register(debugger, tid, X16).await?;
-        if operation > 1 {
-            return Err(format!("unknown JIT request {operation}").into());
+        if self.debugger.read_response().await?.as_deref() != Some("OK") {
+            return Err("debugger detach failed".into());
         }
-        expect_ok(debugger, &write_register(tid, PC, pc + 4)).await?;
-        if operation == 0 {
-            return Ok(());
+        Ok(())
+    }
+
+    async fn reply(&mut self) -> Result<String> {
+        let response = self
+            .debugger
+            .read_response()
+            .await?
+            .ok_or("missing debugger response")?;
+        self.pending -= 1;
+        Ok(response)
+    }
+
+    async fn command(&mut self, body: &str) -> Result<String> {
+        self.send(&packet(body), 1).await?;
+        self.reply().await
+    }
+
+    async fn expect_ok(&mut self, body: &str) -> Result<()> {
+        let reply = self.command(body).await?;
+        if reply != "OK" {
+            return Err(format!("{body}: {reply}").into());
         }
-        let mut address = register(debugger, tid, X0).await?;
-        let size = register(debugger, tid, X1).await?;
-        if address == 0 {
-            let reply = command(debugger, &format!("_M{size:x},rx")).await?;
-            if reply.starts_with('E') {
-                return Err(format!("JIT allocation failed: {reply}").into());
+        Ok(())
+    }
+
+    async fn prepare(&mut self, address: u64, size: u64) -> Result<()> {
+        let mut pages = page_writes(address, size).peekable();
+        while pages.peek().is_some() {
+            let mut packets = String::new();
+            let mut count = 0;
+            for page in pages.by_ref().take(WINDOW) {
+                packets.push_str(&page);
+                count += 1;
             }
-            address = u64::from_str_radix(&reply, 16)?;
-        }
-        for packet in page_writes(address, size) {
-            debugger.send_raw(packet.as_bytes()).await?;
-            if debugger.read_response().await?.as_deref() != Some("OK") {
-                return Err("debugger could not prepare a code page".into());
+            self.send(&packets, count).await?;
+            let mut failed = None;
+            while self.pending != 0 {
+                let response = self.reply().await?;
+                if response != "OK" && failed.is_none() {
+                    failed = Some(response);
+                }
+            }
+            if let Some(reply) = failed {
+                return Err(format!("debugger could not prepare a code page: {reply}").into());
             }
         }
-        expect_ok(debugger, &write_register(tid, X0, address)).await?;
+        Ok(())
+    }
+
+    async fn register(&mut self, tid: &str, number: u32) -> Result<u64> {
+        let reply = self.command(&format!("p{number:x};thread:{tid};")).await?;
+        le_value(&reply).ok_or_else(|| "invalid debugger register value".into())
+    }
+
+    async fn serve(&mut self) -> Result<()> {
+        let info = self.command("qHostInfo").await?;
+        let bits: u32 = info
+            .split(';')
+            .find_map(|f| f.strip_prefix("addressing_bits:"))
+            .unwrap_or("47")
+            .parse()?;
+        let mask = u64::MAX
+            .checked_shr(64 - bits)
+            .ok_or("invalid address width")?;
+        let mut resume = "c".to_owned();
+        loop {
+            let stop = self.command(&resume).await?;
+            let tid = stopped_thread(&stop)?;
+            let pc = self.register(tid, PC).await?;
+            let word = self.command(&format!("m{:x},4", pc & mask)).await?;
+            if le_value(&word) != Some(u64::from(BRK_F00D)) {
+                // Not a JIT request: the player gets its signal, as without a debugger.
+                resume = forward(&stop, tid);
+                continue;
+            }
+            resume = "c".to_owned();
+            let operation = self.register(tid, X16).await?;
+            if operation > 1 {
+                return Err(format!("unknown JIT request {operation}").into());
+            }
+            self.expect_ok(&write_register(tid, PC, pc + 4)).await?;
+            if operation == 0 {
+                return Ok(());
+            }
+            let mut address = self.register(tid, X0).await?;
+            let size = self.register(tid, X1).await?;
+            if address == 0 {
+                let reply = self.command(&format!("_M{size:x},rx")).await?;
+                if reply.starts_with('E') {
+                    return Err(format!("JIT allocation failed: {reply}").into());
+                }
+                address = u64::from_str_radix(&reply, 16)?;
+            }
+            self.prepare(address, size).await?;
+            self.expect_ok(&write_register(tid, X0, address)).await?;
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,33 +305,62 @@ mod session_tests {
             let mut hello = [0; 2];
             server.read_exact(&mut hello).await.unwrap();
             assert_eq!(&hello, b"++");
-            for (body, response) in exchanges {
+            let mut exchanges = exchanges.into_iter().peekable();
+            let mut replies = String::new();
+            let mut count = 0;
+            while let Some((body, response)) = exchanges.next() {
                 let expected = packet(&body);
                 let mut received = vec![0; expected.len()];
                 server.read_exact(&mut received).await.unwrap();
                 assert_eq!(received, expected.as_bytes());
-                if body == "QStartNoAckMode" {
+                if body.starts_with('Q') {
                     server.write_all(b"+").await.unwrap();
                 }
-                server
-                    .write_all(packet(&response).as_bytes())
-                    .await
-                    .unwrap();
-                if body == "QStartNoAckMode" {
+                if response == "late" {
+                    server.write_all(replies.as_bytes()).await.unwrap();
+                    replies.clear();
+                    server.write_all(b"$O").await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(31)).await;
+                    server.write_all(b"K#9a").await.unwrap();
+                } else {
+                    replies.push_str(&packet(&response));
+                }
+                count += 1;
+                // Withhold all replies until the whole window arrives.
+                if body.starts_with('M')
+                    && count < 16
+                    && exchanges
+                        .peek()
+                        .is_some_and(|(next, _)| next.starts_with('M'))
+                {
+                    continue;
+                }
+                server.write_all(replies.as_bytes()).await.unwrap();
+                count = 0;
+                replies.clear();
+                if body.starts_with('Q') {
                     assert_eq!(server.read_u8().await.unwrap(), b'+');
                 }
             }
         });
         let mut debugger = Debugger::new(Box::new(client));
-        let result = attach(&mut debugger, 42, script, &|_| {}).await;
+        let result = attach(
+            &mut debugger,
+            42,
+            script,
+            &|_| {},
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        drop(debugger);
         peer.await.unwrap();
         result
     }
 
     fn handshake() -> Vec<(&'static str, &'static str)> {
         vec![
+            ("QSetDetachOnError:1", "OK"),
             ("QStartNoAckMode", "OK"),
-            ("QSetDetachOnError:1", ""),
             ("vAttach;2a", "T05thread:1;"),
         ]
     }
@@ -268,9 +373,7 @@ mod session_tests {
         session(false, exchanges).await.unwrap();
     }
 
-    // spec: IOS-JIT-1
-    #[tokio::test]
-    async fn universal_call_allocates_touches_each_page_and_detaches() {
+    async fn batch(failure: Option<&str>) -> Result<()> {
         let mut exchanges = handshake();
         exchanges.extend([
             ("qHostInfo", "addressing_bits:47;"),
@@ -280,19 +383,112 @@ mod session_tests {
             ("p10;thread:1;", "0100000000000000"),
             ("P20=0410000000000000;thread:1;", "OK"),
             ("p0;thread:1;", "0000000000000000"),
-            ("p1;thread:1;", "0140000000000000"),
-            ("_M4001,rx", "100000000"),
-            ("M100000000,1:00", "OK"),
-            ("M100004000,1:00", "OK"),
-            ("P0=0000000001000000;thread:1;", "OK"),
-            ("c", "T05thread:1;"),
-            ("p20;thread:1;", "0020000000000000"),
-            ("m2000,4", "a0013ed4"),
-            ("p10;thread:1;", "0000000000000000"),
-            ("P20=0420000000000000;thread:1;", "OK"),
-            ("D", "OK"),
+            ("p1;thread:1;", "0100040000000000"),
+            ("_M40001,rx", "100000000"),
         ]);
-        session(true, exchanges).await.unwrap();
+        let writes: Vec<_> = (0..17u64)
+            .map(|i| format!("M{:x},1:00", 0x1_0000_0000 + i * PAGE))
+            .collect();
+        for (index, body) in writes[..16].iter().enumerate() {
+            exchanges.push((
+                body,
+                if index == 7 {
+                    failure.unwrap_or("OK")
+                } else {
+                    "OK"
+                },
+            ));
+        }
+        if failure.is_none() {
+            exchanges.extend([
+                (writes[16].as_str(), "OK"),
+                ("P0=0000000001000000;thread:1;", "OK"),
+                ("c", "T05thread:1;"),
+                ("p20;thread:1;", "0020000000000000"),
+                ("m2000,4", "a0013ed4"),
+                ("p10;thread:1;", "0000000000000000"),
+                ("P20=0420000000000000;thread:1;", "OK"),
+            ]);
+        }
+        exchanges.push(("D", "OK"));
+        session(true, exchanges).await
+    }
+
+    // spec: IOS-JIT-1, IOS-JIT-2
+    #[tokio::test(start_paused = true)]
+    async fn universal_call_allocates_touches_each_page_and_detaches() {
+        batch(None).await.unwrap();
+    }
+
+    // spec: IOS-JIT-2
+    #[tokio::test(start_paused = true)]
+    async fn error_drains_the_batch_before_detach() {
+        assert!(
+            batch(Some("E09"))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("E09")
+        );
+    }
+
+    // spec: IOS-JIT-2
+    #[tokio::test(start_paused = true)]
+    async fn deadline_during_a_reply_drains_then_detaches() {
+        assert!(
+            batch(Some("late"))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+    }
+
+    // spec: IOS-JIT-2
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_window_send_cannot_acknowledge_detach() {
+        // Only the first packet fits. Its OK remains unread even after D.
+        let first = packet("M10000,1:00");
+        let (client, mut peer) = tokio::io::duplex(first.len());
+        let mut debugger = Debugger::new(Box::new(client));
+        debugger.set_ack_mode(false);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut session = Session {
+            debugger: &mut debugger,
+            deadline,
+            pending: 0,
+            sending: false,
+        };
+        assert!(
+            timeout_at(deadline, session.prepare(0x10000, PAGE * 16))
+                .await
+                .is_err()
+        );
+        assert_eq!(session.pending, 16);
+        assert!(session.sending);
+        let mut received = vec![0; first.len()];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, first.as_bytes());
+        peer.write_all(packet("OK").as_bytes()).await.unwrap();
+        assert!(session.detach().await.is_err());
+        let mut received = vec![0; packet("D").len()];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, packet("D").as_bytes());
+        assert_eq!(
+            debugger.read_response().await.unwrap().as_deref(),
+            Some("OK")
+        );
+    }
+
+    // spec: IOS-JIT-2
+    #[tokio::test]
+    async fn negotiation_failures_prevent_attach() {
+        for index in 0..2 {
+            let mut exchanges = handshake();
+            exchanges.truncate(index + 1);
+            exchanges[index].1 = "";
+            assert!(session(false, exchanges).await.is_err());
+        }
     }
 
     // spec: IOS-JIT-2

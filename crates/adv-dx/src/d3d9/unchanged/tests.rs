@@ -36,11 +36,7 @@ fn create(f: &mut Fixture, name: &str, mut args: Vec<u32>) -> u32 {
     f.m.cpu.read_u32(output).unwrap()
 }
 fn versions(f: &mut Fixture) -> [u64; 15] {
-    device(&env(&mut f.m, 0), f.device)
-        .unwrap()
-        .hot
-        .borrow()
-        .versions
+    f.m.with_service_env(|e| device(e, f.device).unwrap().hot.borrow().versions)
 }
 
 #[test]
@@ -127,14 +123,16 @@ fn rebinding_changes_nothing_and_switches_run_the_setter() {
         assert_eq!(versions(&mut f), before);
         assert!(!unchanged(&mut f, &name, &args(b)));
         f.okay(&name, &args(b));
-        assert_eq!(release(&mut env(&mut f.m, 0), b), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, b)), 0);
         assert!(unchanged(&mut f, &name, &args(b)));
         // The switch releases the last reference through the setter.
         assert!(!unchanged(&mut f, &name, &args(a)));
         f.okay(&name, &args(a));
         assert!(
-            com(&env(&mut f.m, 0))
-                .get::<Payload>(&f.m.sys.objects, b)
+            f.m.ext
+                .get::<State>()
+                .com
+                .get::<Payload>(&f.m.sys.objects, b.into())
                 .is_none()
         );
     }
@@ -153,7 +151,7 @@ fn rebinding_changes_nothing_and_switches_run_the_setter() {
     f.okay("IDirect3DDevice9::SetFVF", &[d, 0x104]);
     f.okay("IDirect3DStateBlock9::Apply", &[block]);
     assert_eq!(
-        device(&env(&mut f.m, 0), d).unwrap().hot.borrow().fixed.fvf,
+        f.m.with_service_env(|e| device(e, d).unwrap().hot.borrow().fixed.fvf),
         0x44
     );
 }
@@ -163,7 +161,7 @@ fn redundant_zero_fvf_keeps_the_unavailable_result() {
     let mut f = Fixture::new();
     let d = f.device;
     assert_eq!(
-        device(&env(&mut f.m, 0), d).unwrap().hot.borrow().fixed.fvf,
+        f.m.with_service_env(|e| device(e, d).unwrap().hot.borrow().fixed.fvf),
         0
     );
     assert!(!unchanged(&mut f, "IDirect3DDevice9::SetFVF", &[d, 0]));
@@ -209,13 +207,13 @@ fn state_blocks_equal_to_the_device_transfer_nothing() {
     f.okay("IDirect3DDevice9::SetVertexShader", &[d, b]);
     assert!(!unchanged(&mut f, "IDirect3DStateBlock9::Apply", &[block]));
     f.okay("IDirect3DStateBlock9::Apply", &[block]);
-    let bound = device(&env(&mut f.m, 0), d)
-        .unwrap()
-        .hot
-        .borrow()
-        .shaders
-        .vertex;
-    let a = com(&env(&mut f.m, 0)).identity::<Payload>(&f.m.sys.objects, a);
+    let bound =
+        f.m.with_service_env(|e| device(e, d).unwrap().hot.borrow().shaders.vertex);
+    let a =
+        f.m.ext
+            .get::<State>()
+            .com
+            .identity::<Payload>(&f.m.sys.objects, a.into());
     assert_eq!(bound, a);
 }
 

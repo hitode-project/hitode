@@ -145,9 +145,19 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
             thunk: 0,
         };
         let (pointer, owner, _, back) = super::super::tests::setup(&mut env);
-        let factory = device(&env, pointer).unwrap().factory;
-        let factory = com(&env).canonical(&env.sys.objects, factory).unwrap();
-        if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, back) {
+        let factory = env.with_service_env(|e| device(e, pointer).unwrap().factory);
+        let factory = env
+            .ext
+            .get::<State>()
+            .com
+            .canonical(&env.sys.objects, factory)
+            .unwrap() as u32;
+        if let Some(Payload::Resource(r)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, back)
+        {
             r.surface = Some(1);
             r.desc.Format = 21;
             r.desc.Pool = 0;
@@ -155,32 +165,47 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
             r.desc.Height = 12;
         }
         let depth = depth.map(|depth| {
-            let (_, id) = object(
-                &mut env,
-                "IDirect3DSurface9",
-                resources::IID_SURFACE,
-                Payload::Resource(Resource::new_depth(
-                    owner,
-                    adv_abi::types::D3DSURFACE_DESC {
-                        Format: format,
-                        Type: 1,
-                        Usage: 2,
-                        Pool: 0,
-                        Width: 16,
-                        Height: 12,
-                        ..Default::default()
-                    },
-                    depth,
-                )),
-            )
-            .unwrap();
-            assert!(com(&env).retain_internal(&mut env.sys.objects, id));
-            com(&env)
+            let (_, id) = env
+                .with_service_env(|e| {
+                    object(
+                        e,
+                        "IDirect3DSurface9",
+                        resources::IID_SURFACE,
+                        Payload::Resource(Resource::new_depth(
+                            owner,
+                            adv_abi::types::D3DSURFACE_DESC {
+                                Format: format,
+                                Type: 1,
+                                Usage: 2,
+                                Pool: 0,
+                                Width: 16,
+                                Height: 12,
+                                ..Default::default()
+                            },
+                            depth,
+                        )),
+                    )
+                })
+                .unwrap();
+            assert!(
+                env.ext
+                    .get::<State>()
+                    .com
+                    .retain_internal(&mut env.sys.objects, id)
+            );
+            env.ext
+                .get::<State>()
+                .com
                 .release_identity::<Payload>(&mut env.sys.objects, id)
                 .unwrap();
             id
         });
-        if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
+        if let Some(Payload::Device(d)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, owner)
+        {
             d.hot.borrow_mut().scene = true;
             d.render_target = Some(back);
             d.depth_stencil = depth;
@@ -196,7 +221,7 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
         assert_eq!(set_render(&mut env, this, 7, u32::from(z_never)), 0);
         assert_eq!(set_render(&mut env, this, 23, 1), 0); // depth NEVER
         assert_eq!(set_render(&mut env, this, 195, bias.to_bits()), 0); // DEPTHBIAS
-        let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+        let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
         assert_eq!(get_render(&mut env, this, 52, output), 0);
         assert_eq!(
             output.read(env.cpu).unwrap(),
@@ -219,9 +244,14 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
                 .flat_map(u32::to_le_bytes)
             })
             .collect();
-        let vertices = alloc(&mut env, bytes.len() as u32).unwrap();
+        let vertices = env
+            .with_service_env(|e| alloc(e, bytes.len() as u32))
+            .unwrap();
         env.cpu.write(vertices, &bytes).unwrap();
-        let aliases = env.sys.objects.alias_count(com(&env).namespace());
+        let aliases = env
+            .sys
+            .objects
+            .alias_count(env.ext.get::<State>().com.namespace());
         let refs = env.sys.objects.strong_count(owner);
         assert!(
             matches!(
@@ -230,7 +260,12 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
             ),
             "format={format}, z_never={z_never}"
         );
-        assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), aliases);
+        assert_eq!(
+            env.sys
+                .objects
+                .alias_count(env.ext.get::<State>().com.namespace()),
+            aliases
+        );
         assert_eq!(env.sys.objects.strong_count(owner), refs);
         assert!(env.ext.get::<State>().pending.is_empty());
         super::super::tests::flush_recordings(&mut env);
@@ -254,10 +289,10 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
             env.ext.get::<State>().gpu.as_ref().unwrap().stats().draws,
             draws_before + 1
         );
-        free(&mut env, vertices);
-        free(&mut env, output.addr());
-        assert_eq!(release(&mut env, pointer), 0);
-        assert_eq!(release(&mut env, factory), 0);
+        env.with_service_env(|e| free(e, vertices));
+        env.with_service_env(|e| free(e, output.addr()));
+        assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
+        assert_eq!(env.with_service_env(|e| release(e, factory)), 0);
         assert_eq!(env.sys.objects.object_count(), 0);
         gpu = env.ext.get_mut::<State>().gpu.take().unwrap();
     }
@@ -283,16 +318,31 @@ fn untransformed_vertices_cover_d3d9_pixel_centres() {
         thunk: 0,
     };
     let (pointer, owner, _, back) = super::super::tests::setup(&mut env);
-    let factory = device(&env, pointer).unwrap().factory;
-    let factory = com(&env).canonical(&env.sys.objects, factory).unwrap();
-    if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, back) {
+    let factory = env.with_service_env(|e| device(e, pointer).unwrap().factory);
+    let factory = env
+        .ext
+        .get::<State>()
+        .com
+        .canonical(&env.sys.objects, factory)
+        .unwrap() as u32;
+    if let Some(Payload::Resource(r)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, back)
+    {
         r.surface = Some(1);
         r.desc.Format = 21;
         r.desc.Pool = 0;
         r.desc.Width = 16;
         r.desc.Height = 12;
     }
-    if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
+    if let Some(Payload::Device(d)) = env
+        .ext
+        .get::<State>()
+        .com
+        .get_identity_mut(&mut env.sys.objects, owner)
+    {
         d.hot.borrow_mut().scene = true;
         d.render_target = Some(back);
     }
@@ -312,7 +362,9 @@ fn untransformed_vertices_cover_d3d9_pixel_centres() {
                 .flat_map(u32::to_le_bytes)
         })
         .collect();
-    let vertices = alloc(&mut env, bytes.len() as u32).unwrap();
+    let vertices = env
+        .with_service_env(|e| alloc(e, bytes.len() as u32))
+        .unwrap();
     env.cpu.write(vertices, &bytes).unwrap();
     assert!(matches!(
         draw_up(&mut env, this, 5, 2, GuestPtr::new(vertices), 16),
@@ -334,7 +386,7 @@ fn untransformed_vertices_cover_d3d9_pixel_centres() {
     let covered: Vec<bool> = (0..16).map(|x| pixels[x * 4 + 2] == 255).collect();
     let expected: Vec<bool> = (0..16).map(|x| (1..=4).contains(&x)).collect();
     assert_eq!(covered, expected);
-    free(&mut env, vertices);
-    assert_eq!(release(&mut env, pointer), 0);
-    assert_eq!(release(&mut env, factory), 0);
+    env.with_service_env(|e| free(e, vertices));
+    assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
+    assert_eq!(env.with_service_env(|e| release(e, factory)), 0);
 }

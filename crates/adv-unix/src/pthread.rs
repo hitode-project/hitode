@@ -169,7 +169,7 @@ fn direct_unlock<M: Mem>(mem: &mut M, [mutex, ..]: [u32; 7]) -> Result<Ret, Stop
 }
 
 #[derive(Default)]
-struct Rwlock {
+pub struct Rwlock {
     writer: Option<CtxId>,
     readers: u32,
 }
@@ -315,15 +315,12 @@ fn rwlock_rdlock(env: &mut Env<'_>) -> Outcome {
 
 fn read_lock(env: &mut Env<'_>, rwlock: u32) -> Outcome {
     let context = env.context;
-    let lock = locks(env).rwlocks.entry(rwlock).or_default();
-    match lock.writer {
-        None => {
-            lock.readers += 1;
-            Outcome::Return(0)
-        }
-        Some(writer) if writer == context => Outcome::Return(EDEADLK),
-        Some(_) => retry(read_lock, rwlock),
-    }
+    locks(env)
+        .rwlocks
+        .entry(rwlock)
+        .or_default()
+        .acquire(context, false)
+        .map_or_else(|| retry(read_lock, rwlock), Outcome::Return)
 }
 
 fn rwlock_wrlock(env: &mut Env<'_>) -> Outcome {
@@ -332,28 +329,47 @@ fn rwlock_wrlock(env: &mut Env<'_>) -> Outcome {
 
 fn write_lock(env: &mut Env<'_>, rwlock: u32) -> Outcome {
     let context = env.context;
-    let lock = locks(env).rwlocks.entry(rwlock).or_default();
-    match lock.writer {
-        None if lock.readers == 0 => {
-            lock.writer = Some(context);
-            Outcome::Return(0)
-        }
-        Some(writer) if writer == context => Outcome::Return(EDEADLK),
-        _ => retry(write_lock, rwlock),
-    }
+    locks(env)
+        .rwlocks
+        .entry(rwlock)
+        .or_default()
+        .acquire(context, true)
+        .map_or_else(|| retry(write_lock, rwlock), Outcome::Return)
 }
 
 fn rwlock_unlock(env: &mut Env<'_>) -> Outcome {
     let (rwlock, context) = (env.arg(0), env.context);
-    let lock = locks(env).rwlocks.entry(rwlock).or_default();
-    if lock.writer == Some(context) {
-        lock.writer = None;
-    } else if lock.readers > 0 {
-        lock.readers -= 1;
-    } else {
-        return Outcome::Return(EPERM);
+    Outcome::Return(
+        locks(env)
+            .rwlocks
+            .entry(rwlock)
+            .or_default()
+            .unlock(context),
+    )
+}
+
+impl Rwlock {
+    /// None lets the scheduler run the owner before retrying the call.
+    pub fn acquire(&mut self, context: CtxId, write: bool) -> Option<u32> {
+        match self.writer {
+            None if !write => self.readers += 1,
+            None if self.readers == 0 => self.writer = Some(context),
+            Some(writer) if writer == context => return Some(EDEADLK),
+            _ => return None,
+        }
+        Some(0)
     }
-    Outcome::Return(0)
+
+    pub fn unlock(&mut self, context: CtxId) -> u32 {
+        if self.writer == Some(context) {
+            self.writer = None;
+        } else if self.readers > 0 {
+            self.readers -= 1;
+        } else {
+            return EPERM;
+        }
+        0
+    }
 }
 
 /// pthread_once(once, init): the control word goes from 0 through running

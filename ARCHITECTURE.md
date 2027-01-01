@@ -1,9 +1,9 @@
 # Architecture
 
-Hitode runs x86-32 Windows games on AArch64 macOS, iOS/iPadOS and Android.
+Hitode runs x86-32 and AMD64 Windows games on AArch64 macOS, iOS/iPadOS and Android.
 Wine supplies Windows userland. Hitode runs guest code, provides the NT
 platform and connects devices to the host. Windows is the reference for
-compatibility. x64 guests and OpenGL are out of scope.
+compatibility. OpenGL is out of scope.
 
 ## Code map
 
@@ -16,7 +16,7 @@ Start with the layer that owns the behavior. For individual files, see
 |---|---|---|
 | Host | `adv-shell`, `adv-run`, `adv-launcher`, `adv-jit-helper` | Platform lifecycle, windows, input, audio output and reports |
 | Assembly | `adv-runtime` | Wire Wine sessions to native API fronts and devices |
-| DirectX | `adv-dx` | COM objects, parameters and API behavior |
+| Graphics and audio fronts | `adv-dx` | DirectX objects, Win64 Vulkan handles, parameters and API behavior |
 | System | `adv-os`, `adv-codepage` | Heaps, files, COM activation, NLS, code pages and key mapping |
 | ABI | `adv-abi`, `adv-abi-macros` | Signatures, stubs, COM identities, vtables and native binding contracts |
 | NT | `adv-nt` | Image mapping, startup, system calls, server client and native body admission |
@@ -64,6 +64,9 @@ across platforms. Android layers the webview over a SurfaceView. On iOS,
    [D3D9 front](crates/adv-dx/src/d3d9.rs). D3D10 and 10.1 share the
    [D3D11 core](crates/adv-dx/src/d3d11.rs) with
    [DXGI](crates/adv-dx/src/dxgi.rs) swap chains.
+   The [Win64 Vulkan front](crates/adv-dx/src/vulkan/mod.rs) exposes a PE32+
+   loader, imports SPIR-V into Naga and submits command lists through the same
+   GPU worker. Its swap chains publish native images through the surface store.
 4. **Present.** The shell maps [frames](crates/adv-device/src/frame.rs)
    to the [display planner](crates/adv-display/src/display.rs). The GPU owner
    submits through Metal on Apple and Vulkan elsewhere. Dropping a host frame
@@ -88,7 +91,7 @@ fast path must check that its binding still holds.
 | Stop on blocked access | [`Stop`](crates/adv-cpu-core/src/body.rs), [`Translator::body`](crates/adv-cpu-a64/src/translate/jit/ops.rs) |
 | Dispatch through the full path | [`run_inner`](crates/adv-cpu-a64/src/executor.rs), [`Dispatch::on_host_call`](crates/adv-machine/src/lib.rs), [`run`](crates/adv-nt/src/native.rs), [`run_body`](crates/adv-nt/src/native.rs), [`run_full`](crates/adv-nt/src/native.rs), [`GuestMem`](crates/adv-cpu-core/src/body.rs) |
 | Return, raise or resume guest code | [`Outcome::Raise`](crates/adv-machine/src/outcome.rs), [`apply`](crates/adv-machine/src/lib.rs), [`exception`](crates/adv-machine/src/lib.rs), [`resume_original`](crates/adv-nt/src/native.rs), [`trampoline`](crates/adv-nt/src/native.rs) |
-| Access host services | [`Services`](crates/adv-cpu-core/src/body.rs), [`TrapHandler::body_services`](crates/adv-cpu-core/src/backend/mod.rs), [`Sys::add_body_services`](crates/adv-machine/src/lib.rs), [`services::bodies`](crates/adv-nt/src/native/services.rs), [`body_services`](crates/adv-dx/src/d3d9/direct.rs) |
+| Access host services | [`Services`](crates/adv-cpu-core/src/body.rs), [`TrapHandler::body_services`](crates/adv-cpu-core/src/backend/mod.rs), [`Services::add_body_services`](crates/adv-machine/src/services.rs), [`services::bodies`](crates/adv-nt/src/native/services.rs), [`body_services`](crates/adv-dx/src/d3d9/direct.rs) |
 | Dispatch a call without a body | [`call`](crates/adv-cpu-a64/src/native.rs), [`Dispatch::on_host_call`](crates/adv-machine/src/lib.rs) |
 
 ## Core crates, by module
@@ -106,11 +109,14 @@ fast path must check that its binding still holds.
 | `translate::opt` in [`opt`](crates/adv-cpu-a64/src/translate/opt/mod.rs) | Resident and worker lowering | Executable memory |
 | [`facts`](crates/adv-cpu-a64/src/facts.rs) | Tier-1 and resident entry keys, key guards and page range guards (A64A-ROLE-3) | Code placement |
 | [`native::store` module](crates/adv-cpu-a64/src/native/store.rs) | Native code placement and fault sites, shared resident and Tier-1 version chains, links and page watches | Guest semantics |
-| [`native::compile` module](crates/adv-cpu-a64/src/native/compile.rs) | Reusable Tier-1 build buffers and the optimized compile pool | Code placement |
+| [`native::compile` module](crates/adv-cpu-a64/src/native/compile.rs) | Reusable Tier-1 build buffers and the optimized compile pool. Both modes share [worker sizing and result delivery](crates/adv-cpu-a64/src/native/compile/workers.rs). | Code placement |
 | [`policy`](crates/adv-cpu-a64/src/policy.rs) | Translation limits, sampling budgets and static prices by evidence gate | Runtime state and code emission |
 | [`native::plan` module](crates/adv-cpu-a64/src/native/plan.rs) | Site plans and tier, version, configuration and offload decisions on plan events (A64A-ROLE-6) | Host code emission |
 | [`native::offload` module](crates/adv-cpu-a64/src/native/offload.rs) | Admission and execution of placed worker jobs using core CPU state and the runtime handoff | Tier selection |
 | [`native::run` module](crates/adv-cpu-a64/src/native/run.rs) and [`native`](crates/adv-cpu-a64/src/native.rs) | Native entry, host calls and fault recovery | Choosing guest instructions |
+| [`executor::amd64::plan` module](crates/adv-cpu-a64/src/executor/amd64/plan.rs) | Loop promotion, relinking, backoff and parallel work sizing | Guest state, code emission and placement |
+| [`executor::amd64::compile` module](crates/adv-cpu-a64/src/executor/amd64/compile.rs) | Background builds of immutable long-mode units | Code placement |
+| [`executor::amd64::store` module](crates/adv-cpu-a64/src/executor/amd64/store.rs) | Long-mode entry placement, links, invalidation and dispatch of installed forms | Instruction selection |
 | [`executor`](crates/adv-cpu-a64/src/executor.rs) | The engine's execution owner: core interpreter runs, exits, traps, fuel and deadlines. The arbiter selects first visits (A64-TR-2). | Code generation |
 | [`cpu`](crates/adv-cpu-a64/src/cpu.rs) | `Backend` and `Engine` over the executor, as the machine layer drives them | Scheduling |
 | [`runtime`](crates/adv-cpu-a64/src/runtime.rs) | The execution thread's runtime context and generated-code ABI (A64-REG-1). Native entries return the reason, remaining countdown, shadow pointer and recall deferrals in registers. Plan events arrive in stub arguments or exit payloads (A64A-ROLE-8). |  |
@@ -126,10 +132,11 @@ fast path must check that its binding still holds.
 | [`quick`](crates/adv-cpu-core/src/quick.rs) | Common instruction decoding and the fetch window used by first visits and the AArch64 front end | Executing decoded instructions |
 | [`interpreter`](crates/adv-cpu-core/src/interpreter.rs) | Tier 0: predecoded integer execution with restartable faults, also the oracle for differential tests | x87 and SSE arithmetic |
 | [`spin`](crates/adv-cpu-core/src/spin.rs) | Proof of spin backedges shared by Tier 0 and a64 | Scheduling |
+| [`poll_witness`](crates/adv-cpu-core/src/poll_witness.rs) | Tracks the original values of words written during a polling round (PROC-CLOCK-6) | Deciding when to wait, which `adv-machine` owns |
 | [`floating`](crates/adv-cpu-core/src/floating.rs), [`state`](crates/adv-cpu-core/src/state.rs) | Exact, transactional x87, SSE and packed-integer execution; executor-independent floating state |  |
 | [`integer`](crates/adv-cpu-core/src/integer.rs), [`strings`](crates/adv-cpu-core/src/strings.rs) | Integer operand and flag semantics shared by execution and preparation-time analysis; guarded REP copies, fills, comparisons and scans |  |
 | [`architecture`](crates/adv-cpu-core/src/architecture.rs) | Guest architectural state | OS context layouts, which `adv-nt::context` owns |
-| [`memory`](crates/adv-cpu-core/src/memory.rs) | The guest window: page permissions and classes, watched code, dirty ranges and host ranges | Address-space policy, which `adv-machine::vm` owns |
+| [`memory`](crates/adv-cpu-core/src/memory.rs), [`memory_access`](crates/adv-cpu-core/src/memory_access.rs) | The guest window: page permissions and classes, watched code, dirty ranges and host ranges; architecture-neutral 64-bit `GuestMem` adapters | Address-space policy, which `adv-machine::vm` owns |
 | [`virtual_memory`](crates/adv-cpu-core/src/virtual_memory.rs), [`dual_view`](crates/adv-cpu-core/src/dual_view.rs), [`shared_memory`](crates/adv-cpu-core/src/shared_memory.rs) | Stable host reservations and coherent aliased views for code, devices and shared guest storage |  |
 | [`data_breakpoint`](crates/adv-cpu-core/src/data_breakpoint.rs) | The pages that armed data breakpoints watch, and the breakpoints an instruction hits (A64-MEM-15) | Trapping the pages, which `memory` does |
 | [`body`](crates/adv-cpu-core/src/body.rs) | Direct bodies: the `body!` macro, `BodyContext`, and the `Window` and `GuestMem` accesses shared by both paths (A64-CALL-2, NAT-BODY-17) | Which functions have bodies, which `adv-nt::native` decides |
@@ -153,8 +160,8 @@ fast path must check that its binding still holds.
 | [`computation`](crates/adv-machine/src/computation.rs), [`frame_load`](crates/adv-machine/src/frame_load.rs) | Bounded collection of prepared contexts, owner and worker dispatch, and the drain before ordinary execution; the share of a frame's splittable loop work handed to workers | Translation proofs and memory admission |
 | [`clock`](crates/adv-machine/src/clock.rs), [`frame_spin`](crates/adv-machine/src/frame_spin.rs), [`poll_progress`](crates/adv-machine/src/poll_progress.rs) | The single guest time source; frame spin and productive polling (PROC-CLOCK-4, PROC-CLOCK-5) | Host presentation timing |
 | [`exception`](crates/adv-machine/src/exception.rs) | Delivery of precise CPU stops through the continuation stack | Exception records and handler search, which `adv-nt::exception` owns |
-| [`vm`](crates/adv-machine/src/vm.rs), [`layout`](crates/adv-machine/src/layout.rs), [`guest_words`](crates/adv-machine/src/guest_words.rs) | Guest address-space bookkeeping and the layout of host-owned regions; words shared with authored guest code | Mapping pages, which `adv-cpu-core::memory` does |
-| [`process`](crates/adv-machine/src/process.rs), [`objects`](crates/adv-machine/src/objects.rs), [`ext`](crates/adv-machine/src/ext.rs) | The process facts the machine needs, owned payloads and alias namespaces, and per-subsystem state by type | Image loading; API handle semantics |
+| [`vm`](crates/adv-machine/src/vm.rs), [`guest_vm`](crates/adv-machine/src/guest_vm.rs), [`layout`](crates/adv-machine/src/layout.rs), [`guest_words`](crates/adv-machine/src/guest_words.rs) | Guest address-space bookkeeping, architecture-neutral `GuestVm` storage and shared mappings, and words shared with authored guest code | Mapping pages, which `adv-cpu-core::memory` does |
+| [`process`](crates/adv-machine/src/process.rs), [`services`](crates/adv-machine/src/services.rs), [`objects`](crates/adv-machine/src/objects.rs), [`ext`](crates/adv-machine/src/ext.rs) | The process facts and architecture-independent `Services`/`ServiceEnv` the machine shares across Win32 and Win64, owned payloads and alias namespaces, and per-subsystem state by type | Image loading; API handle semantics |
 | [`trace`](crates/adv-machine/src/trace.rs), [`stats`](crates/adv-machine/src/stats.rs), [`frame_budget`](crates/adv-machine/src/frame_budget.rs), [`schedule_trace`](crates/adv-machine/src/schedule_trace.rs), [`wait_diagnostics`](crates/adv-machine/src/wait_diagnostics.rs) | Diagnostics: the host-call trace, cost accounting, frame budgets, and scheduler and wait observations |  |
 | [`text_records`](crates/adv-machine/src/text_records.rs) | Text records (WINE-UNIX-8): where host fonts draw text, where host devices move its pixels, and probe hits, shared with direct bodies | Finding text that guest code draws; turning records into extracted text |
 | [`probes`](crates/adv-machine/src/probes.rs) | Binding probes named by image instance and RVA to guest instructions, and installing them in the CPU with their hits going to the text records (EXEC-PROBE-1) | Naming images, which the OS layer does; choosing what to probe |
@@ -164,6 +171,7 @@ fast path must check that its binding still holds.
 | Modules | Responsible for | Not responsible for |
 |---|---|---|
 | [`dispatch`](crates/adv-nt/src/dispatch.rs), [`syscalls`](crates/adv-nt/src/syscalls.rs), [`unix`](crates/adv-nt/src/unix.rs), [`unixlib`](crates/adv-nt/src/unixlib.rs), [`win32k`](crates/adv-nt/src/win32k.rs) | Where ntdll.dll leaves the guest: system calls, Unix calls, builtin Unix libraries, win32k calls and user-mode callbacks | What `win32u.so` does with its calls |
+| [`host`](crates/adv-nt/src/host.rs) | What a system call body needs of its caller, so that one body serves i386 and AMD64 processes | Guest memory, which the caller's machine holds |
 | [`native`](crates/adv-nt/src/native.rs), [`identity`](crates/adv-nt/src/identity.rs) | Native bodies of distribution functions, and the code identity that admits them | Guest memory access inside bodies, which `adv-cpu-core::body` owns |
 | [`process`](crates/adv-nt/src/process.rs), [`thread`](crates/adv-nt/src/thread.rs), [`params`](crates/adv-nt/src/params.rs), [`environment`](crates/adv-nt/src/environment.rs), [`apc`](crates/adv-nt/src/apc.rs) | Process startup and exit, threads, the parameters block, the initial environment and system APCs |  |
 | [`memory`](crates/adv-nt/src/memory.rs), [`section`](crates/adv-nt/src/section.rs), [`image`](crates/adv-nt/src/image.rs) | Virtual memory services, sections and image views |  |

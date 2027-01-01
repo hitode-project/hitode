@@ -168,7 +168,7 @@ pub(super) fn command(index: usize, p: &key::Prepared, reused: bool, contents: &
         push(detail);
     }
 }
-pub(in crate::d3d9) fn readback(env: &Env<'_>, id: Id) {
+pub(in crate::d3d9) fn readback(env: &ServiceEnv<'_>, id: Id) {
     if capturing() {
         push(format!(
             "GetRenderTargetData of {}",

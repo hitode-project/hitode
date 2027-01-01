@@ -20,7 +20,8 @@ use adv_nt::process::{module_base, module_export};
 use adv_pe::{ImportModule, ImportName};
 
 mod byte_stream;
-const MF: &str = "mf.dll";
+pub(super) const MF: &str = "mf.dll";
+pub(super) const ORIGINAL_MF: &str = "winemf.dll";
 // MF combines native entries and forwarders using the installed PE ordinals.
 const FROM_IMAGE: u16 = 0;
 const MF_EXPORTS: &[ExportSpec] = &[
@@ -132,7 +133,7 @@ const MODULES: &[(&str, &str, &[ExportSpec])] = &[
     (WMVCORE, ORIGINAL_WMVCORE, WMVCORE_EXPORTS),
     (QASF, ORIGINAL_QASF, QASF_EXPORTS),
     (EVR, ORIGINAL_EVR, EVR_EXPORTS),
-    (MF, "winemf.dll", MF_EXPORTS),
+    (MF, ORIGINAL_MF, MF_EXPORTS),
 ];
 
 pub(super) fn register(registry: &mut Registry) {
@@ -241,7 +242,7 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
             if set {
                 let _ = adv_nt::sync::set_audio_event(env, handle);
             } else {
-                let _ = adv_nt::sync::reset_event(env, &[handle, 0]);
+                let _ = adv_nt::sync::reset_event(env, &[handle.into(), 0]);
             }
         },
     });
@@ -271,7 +272,7 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
             completed: super::frame_completed,
         },
     );
-    let directory = drive.join("windows/system32");
+    let directory = adv_unix::builtin::system_directory(drive);
     for &(module, original, exports) in MODULES {
         let path = directory.join(module);
         let retained = directory.join(original);
@@ -290,7 +291,7 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
             }
             wine
         } else {
-            fs::read(&retained).map_err(|e| e.to_string())?
+            fs::read(&retained).map_err(|e| format!("{}: {e}", retained.display()))?
         };
         let imports = [ImportModule {
             dll: original.into(),

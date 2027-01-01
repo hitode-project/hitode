@@ -1,5 +1,8 @@
 //! Native presentation and deadline-driven input for a guest PE process.
+mod arch;
 mod audio;
+mod code_cache;
+mod code_pool;
 mod control;
 mod debug;
 #[cfg(host_view)]
@@ -8,6 +11,26 @@ mod frame_pacer;
 mod frontend;
 #[cfg(target_os = "android")]
 pub use adv_device::android_asset;
+#[cfg(host_view)]
+pub use arch::lacks_dotnet;
+pub use arch::{
+    GuestArch, MISSING_WINE_MONO, MISSING_WINE_X64, PeInspectionError, PeMetadata, PeSubsystem,
+    TargetRoute, WIN64_DIST_MANIFEST_PATH, check_win64_wine_dist, inspect_pe_bytes,
+    inspect_pe_file, launch_arch, route_target,
+};
+pub use code_cache::{
+    CACHE_FORMAT_VERSION, CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheError, CacheLookup, CacheStats,
+    CodeCacheKey, CodeIndexCache, CodeIndexLoadStatus, CodeIndexTelemetry, CorruptReason,
+    DEFAULT_MAX_CACHE_BYTES, ENTRY_FLAG_COMPILED, ENTRY_FLAG_WARM_HINT, ENTRY_KIND_CALLER_SITE,
+    ENTRY_KIND_DIRECT_BODY, ENTRY_KIND_IMAGE_ENTRY, ENTRY_KIND_INTERPRETED, ENTRY_KIND_NATIVE,
+    ENTRY_KIND_REDIRECT, IndexedEntry, MAX_INDEX_ENTRIES, TranslationIndex, WarmIndexConsumer,
+    WarmIndexHints, current_compact_window, current_host_page_size, hash_image_file, hex_digest,
+    sha256_bytes,
+};
+pub use code_pool::{
+    CodePoolFailure, CodePoolSnapshot, CodePoolStatus, CodePoolTelemetry,
+    merge_helper_and_pool_errors,
+};
 pub mod gamepad;
 mod heap;
 mod host_error;
@@ -34,6 +57,8 @@ pub use adv_runtime::{
     code_pool_state, guest_address_space, prepare_code_pool_after_attach,
     prepare_code_pool_if_debugged, reserve_guest_window,
 };
+#[cfg(target_os = "ios")]
+pub use code_pool::{code_pool_snapshot, code_pool_telemetry};
 #[cfg(mobile)]
 pub use logging::init_system_log;
 #[cfg(any(host_view, feature = "gpu"))]
@@ -334,7 +359,7 @@ pub struct Options {
     row_workers: Option<usize>,
     row_batching: bool,
     /// The game; none when only a program such as a disc's setup runs.
-    exe: Option<PathBuf>,
+    pub exe: Option<PathBuf>,
     /// The command line after the game executable when it starts normally.
     pub main_arguments: String,
     /// Started instead of the game.
@@ -343,6 +368,9 @@ pub struct Options {
     pub console: Option<Console>,
     data_dir: PathBuf,
     no_code_cache: bool,
+    /// Optional programmatic consumer notified at session startup when a validated
+    /// persistent translation index is loaded for the launch target.
+    pub warm_code_index_observer: Option<WarmIndexConsumer>,
     pub cdroms: Vec<(char, PathBuf)>,
     /// Supplies the bytes of a game folder whose files are on a server.
     pub network: Option<std::sync::Arc<network::Store>>,
@@ -356,6 +384,8 @@ pub struct Options {
     pub wine_prefix: Option<PathBuf>,
     /// Where the prefix keeps drive C:, when not inside it.
     pub wine_drive: Option<PathBuf>,
+    /// A Wine Mono package, or a folder of them, that .NET programs run on.
+    pub mono_dir: Option<PathBuf>,
     compile_strategy: CompileStrategy,
     region_linking: bool,
     async_compilation: bool,
@@ -450,17 +480,38 @@ impl Options {
             .unwrap_or_else(|| self.gpu_cache_dir())
     }
 
-    /// Host execution policy, shared by both personalities before guest execution.
-    fn configure_machine(
+    /// Directory for the bounded persistent translation metadata / code-index cache.
+    pub fn code_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("artifacts/code-index")
+    }
+
+    /// Opens the persistent code-index cache when enabled (on by default, bypassed
+    /// by `--no-code-cache`), falling back safely to `None` if the directory is
+    /// unwritable or unsafe.
+    pub fn open_code_cache(&self) -> Option<CodeIndexCache> {
+        if self.no_code_cache {
+            return None;
+        }
+        CodeIndexCache::open_or_fallback(self.code_cache_dir(), DEFAULT_MAX_CACHE_BYTES)
+    }
+
+    /// Builds the persistent code-index cache key for the configured host executable,
+    /// returning `None` for missing files, scripts, or guest disc paths.
+    pub(crate) fn target_code_cache_key(&self, arch: GuestArch) -> Option<CodeCacheKey> {
+        let path = arch::host_target_path(self)?;
+        let image_hash = code_cache::hash_image_file(path).ok()?;
+        Some(CodeCacheKey::current(arch, image_hash))
+    }
+
+    fn time_skip_source(
         &self,
-        machine: &mut adv_machine::Machine<adv_runtime::Cpu>,
         wake: &adv_sync::WakeEvent,
         keys: &std::sync::Arc<adv_sync::input::KeyState>,
-    ) -> Result<(), String> {
-        if self.time_skip {
+    ) -> Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>> {
+        self.time_skip.then(|| {
             let skip_keys = keys.clone();
             let pending_input = wake.interrupt_flag();
-            machine.set_time_skip_source(Some(std::sync::Arc::new(move |startup_poll| {
+            std::sync::Arc::new(move |startup_poll: bool| {
                 // Pending input/audio notifications must be drained before jumping.
                 pending_input.load(std::sync::atomic::Ordering::Acquire)
                     & adv_sync::pending::INTERRUPT
@@ -469,8 +520,15 @@ impl Options {
                         || [0x11, 0xa2, 0xa3]
                             .iter()
                             .any(|key| skip_keys.get(*key) & 0x80 != 0))
-            })));
-        }
+            }) as _
+        })
+    }
+
+    /// Host execution policy, shared by both personalities before guest execution.
+    fn configure_machine(
+        &self,
+        machine: &mut adv_machine::Machine<adv_runtime::Cpu>,
+    ) -> Result<(), String> {
         machine.cpu.configure(&EngineOptions {
             compile_strategy: self.compile_strategy,
             tiered_compilation: self.tiered_compilation,
@@ -592,7 +650,7 @@ impl Options {
 }
 
 const HELP: &str = "adv-run <EXE> [options]\n\
-  --exe PATH              guest executable (also accepted positionally)\n\
+  --exe PATH              guest executable: x86 (PE32) or AMD64 (PE32+) (also accepted positionally)\n\
   --program PATH          start PATH instead, on the EXE's drives: a DOS path on a\n\
                           --cdrom disc, or a host file; the EXE may then be left out\n\
   --arguments TEXT        the program's command line after its path\n\
@@ -612,18 +670,19 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --hidden                create a hidden host window for frontend tests\n\
   --gpu-software          select a software GPU adapter for diagnostics\n\
   --headless-gpu         opt in to a GPU frontend without a window\n\
-  --wine DIST             the Wine userland installed in DIST (required)\n\
+  --wine DIST             the Wine userland in DIST (required; unified Win64+WoW64 for AMD64)\n\
   --wine-prefix PATH      the Wine prefix games share (default: beside the data dir)\n\
+  --mono-dir PATH         a Wine Mono package, or a folder of wine-mono-* packages\n\
   --d3d9-sm3             opt in to the SM3 capability milestone (default: off)\n\
   --d3d9-shader-cache PATH opt in to a bounded local WGSL disk cache\n\
   --width N --height N    initial guest canvas (default: 640 x 480)\n\
   --frames N              stop after N presented guest frames\n\
   --seconds N             stop after N seconds of host wall time\n\
   --data-dir PATH         guest write overlay (default: target/adv-data/<exe>)\n\
-  --no-code-cache         troubleshoot startup: bypass native cache and image precompilation\n\
+  --no-code-cache         troubleshoot startup: bypass persistent translation-index cache\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
   --install-dir DIR       back guest C:\\Program Files with DIR, written in place\n\
-  --report PATH           write a JSON execution report\n\
+  --report PATH           write a JSON execution report (arch, host_features, code_index, metrics)\n\
   --screenshot PATH       write the final frame as PNG\n\
   --trace PATH            write every completed guest API call to a local trace\n\
   --host-profile PATH     opt-in API service time CSV (also supports N=2)\n\
@@ -673,6 +732,7 @@ impl Options {
             console: None,
             data_dir,
             no_code_cache: false,
+            warm_code_index_observer: None,
             cdroms: Vec::new(),
             network: None,
             install_dir: None,
@@ -681,6 +741,7 @@ impl Options {
             wine: None,
             wine_prefix: None,
             wine_drive: None,
+            mono_dir: None,
             compile_strategy: CompileStrategy::Fast,
             region_linking: true,
             async_compilation: true,
@@ -797,6 +858,10 @@ impl Options {
                     options.wine = Some(std::path::absolute(value()?).map_err(|e| e.to_string())?)
                 }
                 "--wine-prefix" => options.wine_prefix = Some(PathBuf::from(value()?)),
+                "--mono-dir" => {
+                    options.mono_dir =
+                        Some(std::path::absolute(value()?).map_err(|e| e.to_string())?)
+                }
                 "--install-dir" => options.install_dir = Some(PathBuf::from(value()?)),
                 "--no-time-skip" => options.time_skip = false,
                 "--backend" => {
@@ -943,8 +1008,9 @@ fn debug_hotkey(keys: &adv_sync::input::KeyState, message: u32, key: u32) -> boo
 
 /// What `info` reports about this session; fixed for its lifetime.
 fn debug_info(options: &Options, windowed: bool) -> String {
+    let guest_arch = arch::launch_arch(options).map_or("unknown", GuestArch::as_str);
     format!(
-        "pid={}\nstack={}\nbuild={}\nplatform={}-{}\nmedia={}\ngpu={}\nwindow={}\nexe={}\ndata_dir={}\nstarted_unix_us={}",
+        "pid={}\nstack={}\nbuild={}\nplatform={}-{}\nguest_arch={}\nmedia={}\ngpu={}\nwindow={}\nexe={}\ndata_dir={}\nstarted_unix_us={}",
         std::process::id(),
         if options.wine.is_some() {
             "wine"
@@ -954,6 +1020,7 @@ fn debug_info(options: &Options, windowed: bool) -> String {
         env!("ADV_SHELL_BUILD"),
         std::env::consts::OS,
         std::env::consts::ARCH,
+        guest_arch,
         cfg!(feature = "media"),
         cfg!(any(host_view, feature = "gpu")),
         windowed,
@@ -1157,6 +1224,16 @@ fn classify_host_error(message: &str) -> Option<(&'static str, String, Option<St
         })
 }
 
+fn extract_machine_hex(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    let (_, tail) = lower
+        .split_once("machine ")
+        .or_else(|| lower.split_once("machine="))?;
+    let hex = tail.strip_prefix("0x")?;
+    let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    (!digits.is_empty() && digits.len() <= 8).then(|| format!("0x{digits}"))
+}
+
 /// Host errors recognized by subsystem phrases, ahead of GPU errors.
 fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Option<String>)> {
     let lower = message.to_ascii_lowercase();
@@ -1164,6 +1241,25 @@ fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Opti
     if lower.contains("address space") || lower.contains("guest window") || lower.contains("4 gib")
     {
         return Some(("address_space", "window_reservation_failed", errno));
+    }
+    if lower.contains("cannot launch dll image") {
+        return Some(("loader", "pe_is_dll", extract_machine_hex(message)));
+    }
+    if lower.contains("unsupported pe architecture") {
+        return Some((
+            "loader",
+            "pe_unsupported_arch",
+            extract_machine_hex(message),
+        ));
+    }
+    if lower.contains("unified win64+wow64") || lower.contains("amd64 requires both x86_64-windows")
+    {
+        return Some(("loader", "wine_dist_missing_win64", Some("0x8664".into())));
+    }
+    if lower.contains("amd64 requires a #arch=win64 prefix")
+        || lower.contains("expected a #arch=win64 wine prefix")
+    {
+        return Some(("loader", "wine_prefix_arch_mismatch", Some("0x8664".into())));
     }
     if lower.contains("not an x86 pe32") || lower.contains("0x8664") {
         return Some(("loader", "pe_not_x86", None));
@@ -1572,13 +1668,21 @@ fn write_report(path: &std::path::Path, report: &str, cpu: &impl Engine) -> Resu
     cpu.write_report_extras(path)
 }
 
-fn run(options: Options) -> Result<u8, String> {
+/// Runs `options` on this thread, as the command-line shell does, and returns
+/// the program's exit code. A process can serve only one Wine prefix.
+pub fn run(options: Options) -> Result<u8, String> {
     if options.frame_budget && !options.headless {
         return Err("--frame-budget requires headless execution".into());
     }
     let Some(dist) = options.wine.clone() else {
         return Err(format!("--wine DIST is required\n{HELP}"));
     };
+    match arch::route_target(&options)? {
+        TargetRoute::Win32(_) => {}
+        TargetRoute::Win64(meta) => {
+            arch::check_win64_wine_dist(&dist, &meta)?;
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "android"))]
     if options.headless {
         return wine::run(&options, &dist);
@@ -1747,6 +1851,105 @@ fn report_failures_are_classified_without_host_text() {
         (FailureKind::Runtime, None, None)
     );
     assert_eq!(report_failure(None, Some(0), fault(), None, minute), None);
+
+    let amd64 = report_failure(
+        Some("AMD64 (PE32+) executable (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b) requires a unified Win64+WoW64 Wine distribution with both lib/wine/x86_64-windows and lib/wine/i386-windows modules (this Wine distribution is i386-only)"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (amd64.kind, amd64.source, amd64.op, amd64.code),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("wine_dist_missing_win64".into()),
+            Some("0x8664".into()),
+        )
+    );
+    let wide_child =
+        report_failure(Some(&arch::wide_child_error()), None, None, None, minute).unwrap();
+    assert_eq!(wide_child.op.as_deref(), Some("wine_dist_missing_win64"));
+    let amd64_unix = report_failure(
+        Some("AMD64 (PE32+) executable (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b) requires lib/wine/x86_64-unix modules in this unified Win64+WoW64 Wine distribution (missing win32u.so required by share/hitode/win64-dist.json)"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            amd64_unix.kind,
+            amd64_unix.source,
+            amd64_unix.op,
+            amd64_unix.code,
+        ),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("wine_dist_missing_win64".into()),
+            Some("0x8664".into()),
+        )
+    );
+    let prefix_mismatch = report_failure(
+        Some("expected a #arch=win64 Wine prefix"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            prefix_mismatch.kind,
+            prefix_mismatch.source,
+            prefix_mismatch.op,
+            prefix_mismatch.code,
+        ),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("wine_prefix_arch_mismatch".into()),
+            Some("0x8664".into()),
+        )
+    );
+    let arm64 = report_failure(
+        Some("unsupported PE architecture ARM64 (machine 0xaa64): Hitode supports x86 (PE32) and AMD64 (PE32+) executables"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (arm64.kind, arm64.source, arm64.op, arm64.code),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("pe_unsupported_arch".into()),
+            Some("0xaa64".into()),
+        )
+    );
+    let dll = report_failure(
+        Some("cannot launch DLL image (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b): expected an executable (.exe), not a dynamic library"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (dll.kind, dll.source, dll.op, dll.code),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("pe_is_dll".into()),
+            Some("0x8664".into()),
+        )
+    );
 }
 
 #[test]
@@ -1758,6 +1961,15 @@ fn native_cache_is_default_and_has_one_diagnostic_bypass() {
     };
     assert!(!parse(&["fixture.exe"]).no_code_cache);
     assert!(parse(&["fixture.exe", "--no-code-cache"]).no_code_cache);
+
+    let dir = std::env::temp_dir().join(format!("adv-shell-opts-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let enabled = Options::new(PathBuf::from("fixture.exe"), dir.clone());
+    assert!(enabled.open_code_cache().is_some());
+    let mut bypassed = Options::new(PathBuf::from("fixture.exe"), dir.clone());
+    bypassed.no_code_cache = true;
+    assert!(bypassed.open_code_cache().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Host reasons the game is not playing. System sleep only silences the

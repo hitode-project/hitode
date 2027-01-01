@@ -2,11 +2,14 @@ use super::*;
 
 fn setup(env: &mut Env<'_>) -> (u32, Id) {
     let (device, id, _, resource) = super::super::tests::setup(env);
-    let dead = com(env)
+    let dead = env
+        .ext
+        .get::<State>()
+        .com
         .release_internal(&mut env.sys.objects, resource)
         .unwrap()
         .unwrap();
-    super::super::destroy(env, dead);
+    env.with_service_env(|e| super::super::destroy(e, dead));
     (device, id)
 }
 /// D3DVERTEXELEMENT9 records: (stream, offset, type, usage, usage index).
@@ -18,12 +21,14 @@ fn elements(env: &mut Env<'_>, list: &[(u16, u16, u8, u8, u8)]) -> u32 {
         bytes.extend([kind, 0, usage, index]);
     }
     bytes.extend([0xff, 0, 0, 0, 17, 0, 0, 0]);
-    let pointer = alloc(env, bytes.len() as u32).unwrap();
+    let pointer = env
+        .with_service_env(|e| alloc(e, bytes.len() as u32))
+        .unwrap();
     env.cpu.write(pointer, &bytes).unwrap();
     pointer
 }
 fn fvf(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    let output = GuestPtr::<u32>::new(alloc(env, 4).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     assert_eq!(fixed::get_fvf(env, this, output), 0);
     output.read(env.cpu).unwrap()
 }
@@ -40,7 +45,7 @@ fn creation_copies_terminated_elements_and_holds_the_device_while_public() {
         thunk: 0,
     };
     let (device, id) = setup(&mut env);
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     let input = elements(&mut env, SPRITE);
     assert_eq!(
         create(
@@ -52,16 +57,19 @@ fn creation_copies_terminated_elements_and_holds_the_device_while_public() {
         0
     );
     let declaration = output.read(env.cpu).unwrap();
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(2));
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(2)
+    );
     // The count includes D3DDECL_END and a null element pointer queries it.
-    let count = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let count = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     let this = GuestPtr::new(declaration);
     assert_eq!(
         declaration_elements(&mut env, this, GuestPtr::new(0), count),
         0
     );
     assert_eq!(count.read(env.cpu).unwrap(), 4);
-    let copy = alloc(&mut env, 32).unwrap();
+    let copy = env.with_service_env(|e| alloc(e, 32)).unwrap();
     assert_eq!(
         declaration_elements(&mut env, this, GuestPtr::new(copy), count),
         0
@@ -76,12 +84,18 @@ fn creation_copies_terminated_elements_and_holds_the_device_while_public() {
     );
     // The fixture caps references at three; the declaration alone keeps the
     // device alive once the creator's reference is gone.
-    assert_eq!(release(&mut env, device), 1);
+    assert_eq!(env.with_service_env(|e| release(e, device)), 1);
     assert_eq!(declaration_device(&mut env, this, output), 0);
     assert_eq!(output.read(env.cpu).unwrap(), device);
-    assert_eq!(release(&mut env, device), 1);
-    assert_eq!(release(&mut env, declaration), 0);
-    assert!(com(&env).get_identity(&env.sys.objects, id).is_none());
+    assert_eq!(env.with_service_env(|e| release(e, device)), 1);
+    assert_eq!(env.with_service_env(|e| release(e, declaration)), 0);
+    assert!(
+        env.ext
+            .get::<State>()
+            .com
+            .get_identity(&env.sys.objects, id)
+            .is_none()
+    );
 }
 
 #[test]
@@ -96,9 +110,12 @@ fn malformed_declarations_fail_without_publishing_or_retaining_the_device() {
         thunk: 0,
     };
     let (device, id) = setup(&mut env);
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
-    let count = env.sys.objects.alias_count(com(&env).namespace());
-    let unterminated = alloc(&mut env, 8 * 66).unwrap();
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
+    let count = env
+        .sys
+        .objects
+        .alias_count(env.ext.get::<State>().com.namespace());
+    let unterminated = env.with_service_env(|e| alloc(e, 8 * 66)).unwrap();
     for (stream, offset, kind, usage) in [(16, 0, 2, 0), (0, 2, 2, 0), (0, 0, 17, 0), (0, 0, 2, 14)]
     {
         let input = elements(&mut env, &[(stream, offset, kind, usage, 0)]);
@@ -124,8 +141,16 @@ fn malformed_declarations_fail_without_publishing_or_retaining_the_device() {
         );
     }
     assert_eq!(output.read(env.cpu).unwrap(), 0);
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
-    assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), count);
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(1)
+    );
+    assert_eq!(
+        env.sys
+            .objects
+            .alias_count(env.ext.get::<State>().com.namespace()),
+        count
+    );
 }
 
 #[test]
@@ -140,35 +165,50 @@ fn binding_replaces_the_fvf_and_set_fvf_releases_the_declaration() {
     };
     let (device, _) = setup(&mut env);
     let this = GuestPtr::new(device);
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     let input = elements(&mut env, SPRITE);
     assert_eq!(create(&mut env, this, GuestPtr::new(input), output), 0);
     let declaration = output.read(env.cpu).unwrap();
-    let decl = com(&env)
-        .identity::<Payload>(&env.sys.objects, declaration)
+    let decl = env
+        .ext
+        .get::<State>()
+        .com
+        .identity::<Payload>(&env.sys.objects, declaration.into())
         .unwrap();
     assert_eq!(fixed::set_fvf(&mut env, this, 0x144), 0);
     assert_eq!(set(&mut env, this, GuestPtr::new(declaration)), 0);
     assert_eq!(fvf(&mut env, this), 0);
-    assert_eq!(layout(&env, decl).unwrap().size, 28);
+    assert_eq!(env.with_service_env(|e| layout(e, decl).unwrap().size), 28);
     // The device binding alone keeps the declaration alive.
-    assert_eq!(release(&mut env, declaration), 0);
-    assert!(com(&env).get_identity(&env.sys.objects, decl).is_some());
+    assert_eq!(env.with_service_env(|e| release(e, declaration)), 0);
+    assert!(
+        env.ext
+            .get::<State>()
+            .com
+            .get_identity(&env.sys.objects, decl)
+            .is_some()
+    );
     assert_eq!(get(&mut env, this, output), 0);
     assert_eq!(output.read(env.cpu).unwrap(), declaration);
-    assert_eq!(release(&mut env, declaration), 0);
+    assert_eq!(env.with_service_env(|e| release(e, declaration)), 0);
     assert_eq!(set(&mut env, this, GuestPtr::new(device)), INVALID);
     assert_eq!(fixed::set_fvf(&mut env, this, 0x142), 0);
     assert_eq!(fvf(&mut env, this), 0x142);
-    assert!(com(&env).get_identity(&env.sys.objects, decl).is_none());
+    assert!(
+        env.ext
+            .get::<State>()
+            .com
+            .get_identity(&env.sys.objects, decl)
+            .is_none()
+    );
     assert_eq!(get(&mut env, this, output), 0);
     let implicit = output.read(env.cpu).unwrap();
     assert_ne!(implicit, declaration);
     assert_eq!(
-        super::declaration(&env, implicit).unwrap().elements,
+        env.with_service_env(|e| super::declaration(e, implicit).unwrap().elements.clone()),
         fvf_elements(0x142)
     );
-    assert_eq!(release(&mut env, implicit), 0);
+    assert_eq!(env.with_service_env(|e| release(e, implicit)), 0);
 }
 
 /// (offset, type, usage, usage index) records on stream zero.
@@ -227,7 +267,7 @@ fn set_fvf_keeps_any_fvf_and_serves_one_implicit_declaration_per_fvf() {
     };
     let (device, _) = setup(&mut env);
     let this = GuestPtr::new(device);
-    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
     // A positionless FVF is state; zero leaves the binding unchanged.
     assert_eq!(fixed::set_fvf(&mut env, this, 0x10), 0);
     assert_eq!(fixed::set_fvf(&mut env, this, 0), 0);
@@ -237,7 +277,7 @@ fn set_fvf_keeps_any_fvf_and_serves_one_implicit_declaration_per_fvf() {
         assert_eq!(fixed::set_fvf(env, this, fvf), 0);
         assert_eq!(get(env, this, output), 0);
         let pointer = output.read(env.cpu).unwrap();
-        assert_eq!(release(env, pointer), 0);
+        assert_eq!(env.with_service_env(|e| release(e, pointer)), 0);
         pointer
     };
     let first = implicit(&mut env, 4);
@@ -246,7 +286,7 @@ fn set_fvf_keeps_any_fvf_and_serves_one_implicit_declaration_per_fvf() {
     assert_ne!(implicit(&mut env, 0x10), first);
     assert_eq!(implicit(&mut env, 4), first);
     assert_eq!(
-        super::declaration(&env, first).unwrap().elements,
+        env.with_service_env(|e| super::declaration(e, first).unwrap().elements.clone()),
         records(&[(0, 3, 9, 0)])
     );
 }

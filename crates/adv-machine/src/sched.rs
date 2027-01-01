@@ -186,7 +186,7 @@ pub enum Wait {
 pub(crate) const TICK_US: u64 = 1000;
 
 /// The first timer tick at or after `us`.
-pub(crate) fn next_tick(us: u64) -> u64 {
+pub fn next_tick(us: u64) -> u64 {
     us.div_ceil(TICK_US).saturating_mul(TICK_US)
 }
 
@@ -330,7 +330,6 @@ pub struct Context {
     pub(crate) spin: crate::frame_spin::FrameSpin,
     pub(crate) progress: crate::poll_progress::PollProgress,
     pub(crate) services: std::rc::Rc<crate::service::Thread>,
-    pub(crate) poll_peek_depth: u32,
     /// Kernel object signaled when this context ends.
     pub thread_handle: Handle,
 }
@@ -526,7 +525,9 @@ pub(crate) fn poll_object(
             s
         }
         Some(Object::Mutex { owner, recursion }) => {
-            let s = owner.is_none_or(|o| o == waiter || contexts[o as usize].is_done());
+            let s = owner.is_none_or(|o| {
+                o == waiter || contexts.get(o as usize).is_some_and(Context::is_done)
+            });
             if s && consume {
                 if *owner != Some(waiter) {
                     *recursion = 0;
@@ -574,7 +575,7 @@ pub(crate) fn poll_objects(
 ) -> Option<WakeReason> {
     let abandoned = |objects: &Objects, handle| {
         matches!(objects.get(handle), Some(Object::Mutex { owner: Some(owner), .. })
-            if *owner != waiter && contexts[*owner as usize].is_done())
+            if *owner != waiter && contexts.get(*owner as usize).is_some_and(Context::is_done))
     };
     if all {
         let mut identities = std::collections::HashSet::new();
@@ -639,31 +640,19 @@ mod active_tests {
 
     fn wait_sys() -> Sys {
         Sys {
-            clock: Clock::virtual_time(),
-            body_services: Vec::new(),
-            poll_wake: None,
-            poll_observed: None,
+            services: crate::Services::new(Clock::virtual_time()),
             invocation_arguments: None,
             trace: Trace::default(),
             thunks: ThunkTable::new(Box::new(Empty)),
-            objects: Objects::default(),
             vm: Vm::new(),
             contexts: Vec::new(),
-            guest_words: GuestWordPool::default(),
             current: 0,
-            frame: 0,
-            completed_frames: 0,
-            frame_pacer: None,
-            frame_observer: None,
             offer_input: None,
             load: crate::frame_load::FrameLoad::default(),
             frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
-            pid: 0x1000,
-            peb: crate::layout::PEB_ADDR,
             teb_pages: 1,
-            process_identity: process::ProcessIdentity::new(0x1000),
             next_tid: 0x1004,
             images: Images::default(),
             loader_manages_tls: false,
@@ -677,7 +666,6 @@ mod active_tests {
             process_return: None,
             process_prepare: None,
             context_wait: None,
-            paces_frames: false,
             context_run: None,
             exception_handler: None,
             first_cpu_fault: None,
@@ -692,9 +680,6 @@ mod active_tests {
             required_redirects: Default::default(),
             direct_bodies: HashMap::new(),
             call_limit: None,
-            stats: Stats::new(),
-            schedule_trace: schedule_trace::ScheduleTrace::default(),
-            scheduling: scheduling::SchedulingStats::default(),
             wakes: sched::ActiveContexts::default(),
             wait_deadlines: Default::default(),
             finished_contexts: Vec::new(),
@@ -702,7 +687,6 @@ mod active_tests {
             peer_woke: false,
             queued_wake: None,
             yield_after_call: false,
-            released_waits: 0,
             quantum_armed: true,
             starting: Default::default(),
             rr_last: None,
@@ -761,7 +745,6 @@ mod active_tests {
             spin: Default::default(),
             progress: Default::default(),
             services: Default::default(),
-            poll_peek_depth: 0,
             thread_handle,
             wait_objects: Vec::new(),
         });

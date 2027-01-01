@@ -201,6 +201,11 @@ pub struct SchedulingStats {
     pub external_interrupts: u64,
     pub internal_preemptions: u64,
     pub polling_rounds: u64,
+    /// Those of them that waited for a delivery or a deadline, not the next
+    /// tick (PROC-CLOCK-6).
+    pub event_rounds: u64,
+    /// Instructions an AMD64 process ran under a witness to prove them.
+    pub witnessed_instructions: u64,
     /// Polling rounds that waited for a vsync after a frame (PROC-CLOCK-4).
     pub frame_spin_waits: u64,
     pub timed_wakes: u64,

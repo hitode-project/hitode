@@ -17,6 +17,18 @@ pub(super) fn supported(i: &Instruction) -> bool {
 /// Closed over the audited set: new helpers must declare their integer
 /// effects before generated code may omit synchronization around them.
 pub(super) fn helper_effects(i: &Instruction) -> Option<X87Effects> {
+    let mut effects = value_effects(i)?;
+    // Use the same alias mapping as Transaction::address, including addr16.
+    for register in [i.memory_base(), i.memory_index()] {
+        if register != R::None {
+            effects.read_gpr |= 1 << reg_index(register)?;
+        }
+    }
+    Some(effects)
+}
+
+/// Integer effects after the caller has resolved the effective address.
+pub(super) fn value_effects(i: &Instruction) -> Option<X87Effects> {
     let mut effects = X87Effects::default();
     match i.mnemonic() {
         M::Fld
@@ -119,12 +131,6 @@ pub(super) fn helper_effects(i: &Instruction) -> Option<X87Effects> {
         | M::Fcmovnu
         | M::Fcmovu => effects.read_flags = true,
         _ => return None,
-    }
-    // Use the same alias mapping as Transaction::address, including addr16.
-    for register in [i.memory_base(), i.memory_index()] {
-        if register != R::None {
-            effects.read_gpr |= 1 << reg_index(register)?;
-        }
     }
     Some(effects)
 }

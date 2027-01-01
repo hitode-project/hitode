@@ -524,7 +524,7 @@ fn run(env: &mut Env<'_>, prepared: Prepared, mut state: Mix) -> Outcome {
                 Err(crate::status::Error::Unsupported(error)) => return Outcome::Fail(error),
             },
             Ok(Step::Wake(tid)) => {
-                let _ = crate::sync::alert_thread(env, &[tid]);
+                let _ = crate::sync::alert_thread(env, &[tid.into()]);
             }
             Ok(Step::WakeGuest(address)) => {
                 state.fp.publish(env.cpu, prepared.entry);

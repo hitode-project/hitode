@@ -27,7 +27,7 @@
 ## 特性
 
 **高性能、低功耗的共享转译核心**
-- macOS（Apple 芯片）、iOS / iPadOS 和 Android 共用同一个运行核心。自研 x86 → ARM64 JIT 直译 ARM64 机器码，热点循环再升入 SSA IR 优化层，同进程直调并省去跨核内存屏障开销；一处优化，三个平台同时受益。
+- macOS（Apple 芯片）、iOS / iPadOS 和 Android 共用同一个运行核心。自研 x86/x64 → ARM64 JIT 直译 ARM64 机器码，热点循环再升入 SSA IR 优化层，同进程直调并省去跨核内存屏障开销；一处优化，三个平台同时受益。
 - 图形走各平台原生后端（Apple 平台用 Metal，Android 用 Vulkan），配合损伤绘制、损伤区域增量超分与帧间复用，在保持画质的同时降低功耗与发热。
 
 **兼容原版游戏**
@@ -64,9 +64,11 @@
 
 ## 能玩哪些游戏
 
-Hitode 不针对某个游戏或引擎做适配，而是实现 32 位 Windows 视觉小说常用的系统功能：GDI、DirectDraw、Direct3D 7 / 9 / 10 / 11（含 DXGI）、DirectSound、DirectMusic（MIDI）、XAudio2、WASAPI、OpenAL、DirectInput，以及 DirectShow、Windows Media 和 VfW 视频。只要游戏建立在这些功能之上，不论是商业引擎、引擎的哪个版本，还是品牌自研的引擎，都有机会直接运行。
+Hitode 不针对某个游戏或引擎做适配，而是实现 32 位 Windows 视觉小说常用的系统功能：GDI、DirectDraw、Direct3D 7~11（含 DXGI）、DirectSound、DirectMusic（MIDI）、XAudio2、WASAPI、OpenAL、DirectInput，以及 DirectShow、Windows Media 和 VfW 视频。只要游戏建立在这些功能之上，不论是商业引擎、引擎的哪个版本，还是品牌自研的引擎，都有机会直接运行。
 
-不支持：64 位程序；使用 Direct3D 12、Vulkan 或 OpenGL 的程序；需要绕过保护壳或 DRM 才能运行的程序。
+64 位程序为实验性支持：启动 64 位程序时，启动器会提示下载所需的组件，兼容性和运行性能均处于实验性阶段。
+
+不支持：使用 Direct3D 12 或 OpenGL 的程序；需要绕过保护壳或 DRM 才能运行的程序。
 
 导入游戏试试吧。遇到问题可以先查[已知问题](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility)，[提交 issue](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml) 时请写明游戏名和具体现象。也欢迎在 [Discussions](https://github.com/hitode-project/hitode/discussions) 分享运行顺畅的游戏。
 
@@ -96,7 +98,7 @@ Hitode 分为两部分：一个运行 Windows 程序的**运行时核心**，以
 
 思路借鉴主机模拟器：游戏自己的代码原样运行，Hitode 只提供它期待的“硬件”，也就是 Windows 的一个子集、图形音频视频设备、时间和线程。
 
-Windows 行为来自随 Hitode 一起构建的 Wine，它的模块作为 guest 代码运行，负责长尾兼容。玩家能感受到的部分全部是宿主代码：混音、MIDI、视频解码、DirectDraw 与 Direct3D（7、9、10、11），以及它们的计时。NT 内核、Wine server 和驱动都在同一个进程里，层与层直接调用。字节经过校验、确认未被改动的 Wine 函数，可以由原生函数体以宿主代码执行，结果完全相同。
+Windows 行为来自随 Hitode 一起构建的 Wine，它的模块作为 guest 代码运行，负责长尾兼容。玩家能感受到的部分全部是宿主代码：混音、MIDI、视频解码、DirectDraw 与 Direct3D（7～11），以及它们的计时。NT 内核、Wine server 和驱动都在同一个进程里，层与层直接调用。字节经过校验、确认未被改动的 Wine 函数，可以由原生函数体以宿主代码执行，结果完全相同。
 
 核心也可以脱离启动器单独运行，`adv-run` 是它的命令行入口，便于调试和自动化测试。
 
@@ -182,7 +184,7 @@ Hitode 以 [GNU 通用公共许可证第 3 版或任何更新版本](COPYING)发
 
 第三方部分保留各自的许可证：
 
-- [LunaHook32.dll](docs/building.md#text-reader-dll) 是 LunaHook 的 Hitode 适配版。LunaHook 来自 HIllya51 与贡献者开发的 [LunaTranslator](https://github.com/HIllya51/LunaTranslator)，遵循 [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE)。包含此模块的构建在 `share/hitode/licenses/LunaHook/` 中保留了原始许可证和署名。
+- [LunaHook32.dll 和 LunaHook64.dll](docs/building.md#text-reader-dll) 是 LunaHook 的 Hitode 适配版。LunaHook 来自 HIllya51 与贡献者开发的 [LunaTranslator](https://github.com/HIllya51/LunaTranslator)，遵循 [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE)。两个版本的许可证、署名和源码分别位于 `share/hitode/licenses/LunaHook/` 和 `share/hitode/licenses/LunaHook64/`。64 位读取器仅随 Win64 组件分发。
 - `crates/adv-cpu-core/softfloat`：Berkeley SoftFloat 3e，BSD-3-Clause。
 - `vendor/cpal`（Apache-2.0）、`vendor/naga`（Apache-2.0 OR MIT）和 `vendor/symphonia-codec-adpcm`（MPL-2.0）：打过补丁的上游代码。
 - `vendor/libtheora`：Xiph libtheora 1.2.0 解码部分，BSD-3-Clause，有本地修改，见其 `NOTICE`。

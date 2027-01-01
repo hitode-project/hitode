@@ -10,6 +10,7 @@
   import MetadataGuide from "./components/MetadataGuide.svelte";
   import UnsentNotice from "./components/UnsentNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
+  import ComponentPrompt from "./components/ComponentPrompt.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
   import GamepadHintBar from "./components/GamepadHintBar.svelte";
   import SelectSheet from "./components/SelectSheet.svelte";
@@ -327,6 +328,7 @@
 
 {#key locale()}
 <FolderChoice />
+<ComponentPrompt />
 <SelectSheet />
 <GamepadHintBar />
 {#if route.name === "game"}

@@ -1,5 +1,6 @@
 //! Guest state as SSA values, with frame bytes shared across access widths.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use crate::facts::Assumed;
@@ -13,6 +14,8 @@ use crate::translate::front::decode::{self, Cc, EBP, ESI, ESP, Mem, Part, Src};
 use crate::translate::front::trace::{Edge, Mode, Next};
 use crate::translate::opt::computation::Proof;
 
+#[cfg(native)]
+pub(crate) mod amd64;
 mod cells;
 pub(crate) mod facts;
 mod frame;
@@ -36,6 +39,45 @@ pub(crate) struct Built {
     pub cuts: usize,
     /// Guest EIPs of entry page facts, with u32::MAX for the frame.
     pub plain_sites: Vec<u32>,
+    /// What this build found out about a sliced one.
+    pub prospects: Option<Prospects>,
+}
+
+/// What an ordinary build knows of a sliced build of the same unit.
+///
+/// Where no write waits for an exit, both are the same function until the
+/// passes look for reads to hoist, so the first has the answer for the second.
+///
+/// Where the ordinary form writes frame cells through and the sliced one lets
+/// them wait, no entry guard keeps all accesses off the frame in the second if
+/// none would keep some access of the first off it for the shortest slice:
+/// - Both take the same models, except for dirty bytes. Where no loop head
+///   leaves cells in memory, dirty bytes decide nothing else, and the blocks,
+///   parameters, values and refused instructions agree. The ordinary form only
+///   adds the stores to the frame, their pure address operations, and region
+///   starts.
+/// - Propagation can only rename a value to an equal one of the same block
+///   because of these operations. Checkpoints, recovery parameters and entry
+///   flags at the added region starts make no two integers equal or constant.
+/// - Whether `reach` finds a bound depends on how values are computed alone,
+///   and a longer slice only widens it.
+pub(crate) struct Prospects {
+    /// Whether a sliced build may let frame writes wait.
+    waits: bool,
+    /// Whether a guard could let repeated reads out of the loop.
+    reads: bool,
+    /// The instructions cut when `reads` was found, if that form was kept.
+    cut: Option<Vec<bool>>,
+}
+
+/// `Prospects` while the build goes on.
+#[derive(Default)]
+struct Search {
+    waits: Cell<bool>,
+    /// Whether some form had other values than the one that lets writes wait,
+    /// so that a sliced build may go another way.
+    differs: Cell<bool>,
+    reads: Cell<Option<bool>>,
 }
 
 /// Entry facts checked by admission before selecting this form.
@@ -161,6 +203,8 @@ struct Front<'a> {
     /// Frame byte offsets (relative to `bias`) written by any frame store in the unit.
     written_frame: std::collections::BTreeSet<i32>,
     pending_store: Option<(u8, Value, Value)>,
+    /// Whether the instruction writes the frame through.
+    frame_store: bool,
 }
 
 struct Resident<'a> {
@@ -173,6 +217,10 @@ struct Resident<'a> {
     sliced: bool,
     /// Whether the former may still work.
     waits: bool,
+    /// What an ordinary build is to find out for a sliced one.
+    search: Option<&'a Search>,
+    /// What the ordinary build found out for this sliced one.
+    prospects: Option<&'a Prospects>,
 }
 
 /// Builds a resident form of `unit` (A64-OPT-9).
@@ -203,14 +251,14 @@ pub(crate) fn build_with_domains(
         refused_domain,
         sliced: false,
         waits: false,
+        search: None,
+        prospects: None,
     };
     build_resident(unit, at, resident)
 }
 
-/// As `build_with_domains`, with entry guards that hold for one slice. They let
-/// frame writes wait for an exit and loads move past stores out of loops.
-/// Fails with `Reject::Slice` where neither applies.
-pub(crate) fn build_sliced(
+/// As `build_with_domains`, for a form that `build_sliced` is to follow.
+pub(crate) fn build_before_sliced(
     unit: &Unit,
     proof: Option<&Proof>,
     at: &CpuState,
@@ -218,15 +266,60 @@ pub(crate) fn build_sliced(
     refused: &dyn Fn(u32) -> bool,
     refused_domain: &dyn Fn(u32) -> bool,
 ) -> Result<Built, Reject> {
+    let search = Search::default();
     let resident = Resident {
         proof,
         checked,
         refused,
         refused_domain,
-        sliced: true,
-        waits: true,
+        sliced: false,
+        waits: false,
+        search: Some(&search),
+        prospects: None,
     };
     build_resident(unit, at, resident)
+}
+
+/// As `build_with_domains`, with entry guards that hold for one slice. They let
+/// frame writes wait for an exit and loads move past stores out of loops.
+/// Fails with `Reject::Slice` where neither applies, without building where
+/// the `prospects` of the ordinary form with the same arguments tell.
+pub(crate) fn build_sliced(
+    unit: &Unit,
+    proof: Option<&Proof>,
+    at: &CpuState,
+    checked: &dyn Fn(u32) -> bool,
+    refused: &dyn Fn(u32) -> bool,
+    refused_domain: &dyn Fn(u32) -> bool,
+    prospects: Option<&Prospects>,
+) -> Result<Built, Reject> {
+    let build = |prospects: Option<&Prospects>| {
+        if prospects.is_some_and(|found| !found.waits && !found.reads) {
+            return Err(Reject::Slice);
+        }
+        let resident = Resident {
+            proof,
+            checked,
+            refused,
+            refused_domain,
+            sliced: true,
+            waits: prospects.is_none_or(|found| found.waits),
+            search: None,
+            prospects,
+        };
+        build_resident(unit, at, resident)
+    };
+    let built = build(prospects);
+    // Every sliced build of the tests checks the proof at `Prospects`.
+    #[cfg(test)]
+    if prospects.is_some() {
+        let parts = |built: &Result<Built, Reject>| {
+            let parts = |b: &Built| (b.func.clone(), b.cuts, b.plain_sites.clone());
+            built.as_ref().map(parts).map_err(Clone::clone)
+        };
+        assert_eq!(parts(&built), parts(&build(None)));
+    }
+    built
 }
 
 fn build_resident(unit: &Unit, at: &CpuState, resident: Resident<'_>) -> Result<Built, Reject> {
@@ -274,7 +367,9 @@ fn build_form(
         }
     }
     let mut view = pending_wait.then(|| unit.cut(&cut));
+    let search = resident.as_ref().and_then(|r| r.search);
     loop {
+        let known = search.is_some_and(|s| s.reads.get().is_some());
         let reject = match build_trace(
             view.as_ref().unwrap_or(unit),
             facts,
@@ -291,10 +386,20 @@ fn build_form(
                     assumed,
                     cuts,
                     plain_sites,
+                    prospects: search.map(|s| Prospects {
+                        waits: s.waits.get(),
+                        reads: s.reads.get().unwrap_or(true),
+                        cut: (!known).then_some(cut),
+                    }),
                 });
             }
-            // The frame's writes go through after all.
+            // The frame's writes go through after all. That leaves the
+            // ordinary form of these cuts, which may have nothing to hoist.
             Err(Reject::Frame) => {
+                let found = resident.as_ref().and_then(|r| r.prospects);
+                if found.is_some_and(|p| !p.reads && p.cut.as_ref() == Some(&cut)) {
+                    return Err(Reject::Slice);
+                }
                 resident = resident.map(|r| Resident { waits: false, ..r });
                 continue;
             }
@@ -472,6 +577,9 @@ impl Shapes<'_> {
         (i, model): (usize, &model::Model),
         live: &live::Set,
     ) -> Result<State, Reject> {
+        // Most blocks carry most registers, and each cell held.
+        let params = &mut func.blocks[block.0 as usize].params;
+        params.reserve(registers().count() + self.held[i].len());
         let params = self.registers(func, block, live);
         let x87 = std::array::from_fn(|s| {
             (self.assumed.x87 && model.valid >> s & 1 != 0).then(|| func.param(block, Type::F64))
@@ -562,6 +670,8 @@ struct Regions {
     store_regions: BTreeMap<RecordId, RecordId>,
     /// Stores that may overlap frame cells.
     frame_guards: std::collections::BTreeSet<RecordId>,
+    /// Stores that write frame cells through, ascending.
+    frame_stores: Vec<RecordId>,
     /// The region start in effect when each instruction ends.
     ends: Vec<Option<RecordId>>,
     /// The last x87 comparison then, and the one that AX mirrors.
@@ -637,9 +747,17 @@ fn build_trace(
             .map(|_| id)
     });
     let off_frame = off_frame.filter(|_| shared && resident.is_some_and(|r| r.waits));
+    // A sliced build would stop at the first form that the passes finish
+    // searching.
+    let search = resident
+        .and_then(|r| r.search)
+        .filter(|s| s.reads.get().is_none());
+    let [frame_guard, reads_guard] = slice_guards(insts[0].pc);
     let write_through = shared && off_frame.is_none();
     let arrivals = arrivals(unit);
-    let first = model::analyze(unit, &uses, at, &offsets, &[], write_through)?;
+    // A form whose writes wait takes the models of the one that writes them
+    // through, and adds the dirty bytes.
+    let first = model::analyze(unit, &uses, at, &offsets, &[], shared)?;
     let mut complete = Vec::new();
     if let Some(accesses) = &accesses {
         for (i, from) in arrivals.iter().enumerate() {
@@ -666,19 +784,29 @@ fn build_trace(
         frame: &frame,
     };
     let carried = plan.carried(unit, &arrivals, &live);
+    // What heads keep only matters for dirty bytes.
+    let same_values = carried.iter().all(Option::is_none);
+    let analysis = if off_frame.is_some() {
+        let mut analysis = first;
+        analysis.find_dirty(unit, &uses, &offsets, &plan.kept(&carried))?;
+        analysis
+    } else if shared || same_values {
+        first
+    } else {
+        model::analyze(unit, &uses, at, &offsets, &plan.kept(&carried), false)?
+    };
     let model::Analysis {
         models,
         reachable: model_reachable,
         branch: model_branch,
-    } = model::analyze(
-        unit,
-        &uses,
-        at,
-        &offsets,
-        &plan.kept(&carried),
-        write_through,
-    )?;
+    } = analysis;
     let held = plan.held(unit, &live, &carried, &models);
+    if let (Some(search), Some(r)) = (search, resident) {
+        let waits = shared && !(r.refused_domain)(frame_guard);
+        let differs = search.differs.get() || waits && !same_values;
+        search.differs.set(differs);
+        search.waits.set(waits || differs);
+    }
     let local = Local {
         models: &models,
         arrivals: &arrivals,
@@ -813,7 +941,7 @@ fn build_trace(
         .enumerate()
         .map(|(i, model)| {
             let block = func.block(None);
-            func.blocks[block.0 as usize].pcs.push(insts[i].pc);
+            func.blocks[block.0 as usize].pcs.push(insts[i].pc.into());
             shapes.state(&mut func, block, (i, model), &live.entry[i])
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -821,7 +949,7 @@ fn build_trace(
     func.calls = insts
         .iter()
         .filter(|inst| matches!(inst.op, decode::Op::Call(_) | decode::Op::Ret(_)))
-        .map(|inst| inst.pc)
+        .map(|inst| inst.pc.into())
         .collect();
     func.entry = entry_sources.into_iter().chain(entry_cells).collect();
     let mut f = Front {
@@ -852,6 +980,7 @@ fn build_trace(
         stores: BTreeMap::new(),
         written_frame: std::collections::BTreeSet::new(),
         pending_store: None,
+        frame_store: false,
     };
     let entry = f.record(unit.trace.insts[0].pc, unit.trace.owed(0), Start::Entry(0));
     f.func.blocks[0].head = Some(Head { record: entry });
@@ -868,6 +997,7 @@ fn build_trace(
         entry,
         store_regions: BTreeMap::new(),
         frame_guards: std::collections::BTreeSet::new(),
+        frame_stores: Vec::new(),
         ends: vec![None; unit.trace.len()],
         cmps: vec![(None, None); unit.trace.len()],
     };
@@ -900,6 +1030,19 @@ fn build_trace(
             }
         }
     }
+    if let (Some(search), Some(r)) = (search, resident) {
+        if (r.refused_domain)(reads_guard) {
+            search.reads.set(Some(false));
+        } else if f.func.head_exit.is_none() {
+            // There is no iteration to shorten, so nobody will ask.
+            search.reads.set(Some(true));
+        }
+    }
+    let may_wait = search
+        .filter(|s| !s.differs.get() && f.func.head_exit.is_some())
+        .map(|s| &s.waits)
+        .filter(|waits| waits.get());
+    let hoists_reads = search.map(|s| &s.reads).filter(|r| r.get().is_none());
     let mut resident = resident.map(|r| passes::Resident {
         refused: r.refused,
         refused_domain: r.refused_domain,
@@ -910,6 +1053,9 @@ fn build_trace(
         sliced: resident.is_some_and(|r| r.sliced),
         off_frame,
         off_reads,
+        hoists_reads,
+        may_wait,
+        frame_stores: &regions.frame_stores,
         plain_sites: &mut plain_sites,
     });
     let frame_hoist_safe = !write_through || (resident.is_some() && frame.last().is_some());
@@ -998,6 +1144,9 @@ impl Front<'_> {
             if guarded {
                 regions.frame_guards.insert(after);
             }
+            if std::mem::take(&mut self.frame_store) {
+                regions.frame_stores.push(after);
+            }
             region = Some(after);
             self.func.push(
                 self.block,
@@ -1007,7 +1156,7 @@ impl Front<'_> {
                     value,
                     after,
                     checked: self.checked.is_some_and(|checked| checked(inst.pc)),
-                    pc: inst.pc,
+                    pc: inst.pc.into(),
                     scope: self.scope_access.and_then(|access| access[i]),
                 },
             );
@@ -1160,7 +1309,7 @@ impl Front<'_> {
             ty,
             width,
             addr,
-            pc,
+            pc: pc.into(),
             scope: self.scope_access.and_then(|access| access[self.index]),
             checked: self.checked.is_some_and(|checked| checked(pc)),
             clock: inst.op.reads_clock(),
@@ -1209,6 +1358,7 @@ impl Front<'_> {
             if self.write_through {
                 let addr = self.address(mem)?;
                 self.pending_store = Some((width, addr, value));
+                self.frame_store = true;
             }
             if width == 16 {
                 let low = self.bits(Type::I64, value);
@@ -1272,13 +1422,14 @@ impl Front<'_> {
             (live.reg(bit) && self.live.kept >> bit & 1 == 0).then_some(Location::At(v))
         };
         let record = IrRecord {
-            eip,
+            eip: eip.into(),
             refund,
             regs: std::array::from_fn(|r| held(r, self.state.regs[r])),
             eflags: Some(Location::Recipe(Recipe::Eflags(self.state.flags))),
             flag_groups: Vec::new(),
             xmm: std::array::from_fn(|r| held(8 + r, self.state.xmm[r])),
             mmx: std::array::from_fn(|r| held(16 + r, self.state.mmx[r])),
+            upper: None,
             mmx_meta: self.assumed.mmx.then(|| {
                 if self.state.mmx_meta_bits.1 == u32::MAX {
                     Location::Constant(u64::from(self.state.mmx_meta_bits.0))

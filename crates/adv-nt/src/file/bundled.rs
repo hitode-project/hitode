@@ -6,7 +6,7 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 // SAFETY: geteuid has no arguments. The player never changes credentials.
 pub(super) static PRIVILEGED: LazyLock<bool> = LazyLock::new(|| unsafe { libc::geteuid() == 0 });
@@ -19,36 +19,52 @@ struct Source {
     identities: HashSet<(u64, u64)>,
 }
 
-static SOURCE: OnceLock<Source> = OnceLock::new();
+static SOURCE: RwLock<Option<Source>> = RwLock::new(None);
 
-/// The player has one installation and one persistent Wine host.
+/// Reads the current source. `read` must not call back into the owner, which
+/// may be waiting to replace it.
+fn source<T>(read: impl FnOnce(&Source) -> T) -> Option<T> {
+    let source = SOURCE.read().unwrap_or_else(PoisonError::into_inner);
+    source.as_ref().map(read)
+}
+
+/// Names the deferred files of the installations in use. The player calls this
+/// before each session, as one half of Wine may come, change or go in between.
 pub fn install(prepare: Prepare, mapped: fn(&str), files: impl Iterator<Item = (u64, u64)>) {
-    SOURCE.get_or_init(|| Source {
+    let new = Source {
         prepare,
         mapped,
         identities: files.collect(),
-    });
+    };
+    *SOURCE.write().unwrap_or_else(PoisonError::into_inner) = Some(new);
 }
 
 pub(crate) fn mapped(name: &str) {
-    if let Some(source) = SOURCE.get() {
-        (source.mapped)(name);
+    if let Some(mapped) = source(|s| s.mapped) {
+        mapped(name);
     }
 }
 
+fn owner(meta: &Metadata) -> Option<Prepare> {
+    source(|s| {
+        s.identities
+            .contains(&(meta.dev(), meta.ino()))
+            .then_some(s.prepare)
+    })
+    .flatten()
+}
+
 fn prepare(path: &Path, retry: bool) -> io::Result<bool> {
-    let Some(source) = SOURCE.get() else {
-        return Ok(false);
-    };
     let Ok(meta) = path.metadata() else {
         return Ok(false);
     };
-    if (!retry && meta.mode() & 0o777 != 0o200)
-        || !source.identities.contains(&(meta.dev(), meta.ino()))
-    {
+    if !retry && meta.mode() & 0o777 != 0o200 {
         return Ok(false);
     }
-    (source.prepare)(meta.dev(), meta.ino())
+    match owner(&meta) {
+        Some(prepare) => prepare(meta.dev(), meta.ino()),
+        None => Ok(false),
+    }
 }
 
 /// Check an existing system image before bypassing the NT file server.
@@ -74,11 +90,7 @@ pub(super) fn denied(path: &Path) -> io::Result<bool> {
 }
 
 pub(crate) fn allocated(meta: &Metadata) -> u64 {
-    if meta.mode() & 0o777 == 0o200
-        && SOURCE
-            .get()
-            .is_some_and(|s| s.identities.contains(&(meta.dev(), meta.ino())))
-    {
+    if meta.mode() & 0o777 == 0o200 && owner(meta).is_some() {
         meta.size().next_multiple_of(4096)
     } else {
         meta.blocks() * 512

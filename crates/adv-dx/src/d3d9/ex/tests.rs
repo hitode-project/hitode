@@ -66,7 +66,7 @@ fn fullscreen_modes_match_the_factory_device_and_implicit_chain() {
     let iid = f.packet([0x91886cafu32, 0x4d2e1c3d, 0x4c3eaba0, 0x03338d7d]);
     f.okay("IDirect3DSwapChain9::QueryInterface", &[chain, iid, out]);
     assert_eq!(f.m.cpu.read_u32(out).unwrap(), chain);
-    release(&mut env(&mut f.m), chain);
+    f.m.with_service_env(|e| release(e, chain));
     f.okay(
         "IDirect3D9Ex::GetAdapterDisplayModeEx",
         &[factory, 0, mode, out],
@@ -103,7 +103,7 @@ fn fullscreen_modes_match_the_factory_device_and_implicit_chain() {
     f.okay(enumerate, &[factory, 0, filter, 1, mode]);
     f.okay(reset, &[d, input, mode]);
     for ptr in [chain, d, factory] {
-        assert_eq!(release(&mut env(&mut f.m), ptr), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, ptr)), 0);
     }
 }
 
@@ -172,10 +172,10 @@ fn reset_keeps_default_resources_and_render_state_but_rebinds_the_new_backbuffer
     let new = f.m.cpu.read_u32(out).unwrap();
     assert_ne!(old, new);
     for (ptr, width) in [(old, 16), (new, 32), (rt, 16), (plain, 16)] {
-        let e = env(&mut f.m);
-        let surface = resources::resource(&e, ptr).unwrap().surface.unwrap();
+        let surface =
+            f.m.with_service_env(|e| resources::resource(e, ptr).unwrap().surface.unwrap());
         assert_eq!(
-            (e.ext.get::<State>().provider.target)(e.ext, surface)
+            (f.m.ext.get::<State>().provider.target)(&f.m.ext, surface)
                 .unwrap()
                 .image
                 .width(),
@@ -184,7 +184,7 @@ fn reset_keeps_default_resources_and_render_state_but_rebinds_the_new_backbuffer
     }
     f.okay("IDirect3DDevice9::SetDepthStencilSurface", &[d, depth]);
     for ptr in [old, new, rt, depth, plain, d, factory] {
-        assert_eq!(release(&mut env(&mut f.m), ptr), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, ptr)), 0);
     }
 }
 
@@ -244,22 +244,23 @@ fn nonblocking_presents_share_the_frame_budget_and_count_only_successes() {
         f.m.ext.get::<State>().gpu.as_ref().unwrap(),
     )
     .unwrap();
-    let mut e = env(&mut f.m);
-    let (owner, device) = device_with_id(&e, d).unwrap();
-    let surface = device.chain.surface;
-    let result = recording::try_present(&mut e, owner, |env| {
-        recording::present_operation(
-            env,
-            owner,
-            swapchain::SwapTarget::Implicit,
-            0x7788,
-            surface,
-            None,
-            None,
-            None,
-        )
+    let result = f.m.with_service_env(|e| {
+        let (owner, device) = device_with_id(e, d).unwrap();
+        let surface = device.chain.surface;
+        recording::try_present(e, owner, |env| {
+            recording::present_operation(
+                env,
+                owner,
+                swapchain::SwapTarget::Implicit,
+                0x7788,
+                surface,
+                None,
+                None,
+                None,
+            )
+        })
     });
-    assert!(matches!(result, Outcome::Return(STILL_DRAWING)));
+    assert!(matches!(result, ServiceOutcome::Return(STILL_DRAWING)));
     assert_eq!(f.m.ext.get::<State>().frames.submissions, before);
     drop(pause);
     let provider = &mut f.m.ext.get_mut::<State>().provider;
@@ -304,7 +305,7 @@ fn nonblocking_presents_share_the_frame_budget_and_count_only_successes() {
     );
     assert!(matches!(result, Outcome::Return(OCCLUDED)));
     for ptr in [chain, d, factory] {
-        assert_eq!(release(&mut env(&mut f.m), ptr), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, ptr)), 0);
     }
 }
 
@@ -344,12 +345,12 @@ fn fullscreen_ownership_prevents_another_device_from_publishing() {
         f.call("IDirect3DDevice9Ex::PresentEx", &[windowed, 0, 0, 0, 0, 0]),
         Outcome::Return(OCCLUDED)
     ));
-    assert_eq!(release(&mut env(&mut f.m), owner), 0);
+    assert_eq!(f.m.with_service_env(|e| release(e, owner)), 0);
     f.okay(check, &[windowed, 0]);
     f.okay(query, &[windowed, 0, current, 0]);
     assert_eq!(f.m.cpu.read_u32(current + 4).unwrap(), 16);
     for ptr in [windowed, factory] {
-        assert_eq!(release(&mut env(&mut f.m), ptr), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, ptr)), 0);
     }
 }
 
@@ -385,6 +386,6 @@ fn ex_backbuffer_count_is_independent_of_the_frame_latency_limit() {
     f.okay("IDirect3DDevice9::GetBackBuffer", &[device, 0, 3, 0, out]);
     let current = f.m.cpu.read_u32(out).unwrap();
     for ptr in [current, last, device, factory] {
-        assert_eq!(release(&mut env(&mut f.m), ptr), 0);
+        assert_eq!(f.m.with_service_env(|e| release(e, ptr)), 0);
     }
 }

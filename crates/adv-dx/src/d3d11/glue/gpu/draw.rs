@@ -7,6 +7,7 @@ use super::{resource::storage_format, *};
 use crate::{
     d3d11::{
         desc::{Aspects, Bind, InputRate, Misc, TextureKind},
+        recording::{Placement, Sampled},
         state::{RENDER_TARGETS, STREAMS, Snapshot, Stage, VIEWPORTS, ViewSlot},
     },
     shader::{
@@ -144,56 +145,136 @@ impl DrawParameters {
 }
 
 pub(in crate::d3d11::glue) fn draw(env: &mut Env<'_>) -> Result<(), Error> {
-    render(
-        env,
-        false,
-        DrawRange::direct(env.arg(1), env.arg(2), 1, 0, 0)?,
-    )
+    let (context, vertices, start) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| draw_args(env, vertices, start))
+    })
+}
+pub(in crate::d3d11::glue) fn draw_args(
+    env: &mut ServiceEnv<'_>,
+    vertices: u32,
+    start: u32,
+) -> Result<(), Error> {
+    render(env, false, DrawRange::direct(vertices, start, 1, 0, 0)?)
 }
 pub(in crate::d3d11::glue) fn draw_indexed(env: &mut Env<'_>) -> Result<(), Error> {
-    render(
-        env,
-        true,
-        DrawRange::direct(env.arg(1), env.arg(2), 1, 0, env.arg(3) as i32)?,
-    )
+    let (context, count, start, base) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3) as i32);
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            draw_indexed_args(env, count, start, base)
+        })
+    })
+}
+pub(in crate::d3d11::glue) fn draw_indexed_args(
+    env: &mut ServiceEnv<'_>,
+    count: u32,
+    start: u32,
+    base: i32,
+) -> Result<(), Error> {
+    render(env, true, DrawRange::direct(count, start, 1, 0, base)?)
 }
 pub(in crate::d3d11::glue) fn draw_instanced(env: &mut Env<'_>) -> Result<(), Error> {
+    let (context, vertices, instances, start_vertex, start_instance) =
+        (env.arg(0), env.arg(1), env.arg(2), env.arg(3), env.arg(4));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            draw_instanced_args(env, vertices, instances, start_vertex, start_instance)
+        })
+    })
+}
+pub(in crate::d3d11::glue) fn draw_instanced_args(
+    env: &mut ServiceEnv<'_>,
+    vertices: u32,
+    instances: u32,
+    start_vertex: u32,
+    start_instance: u32,
+) -> Result<(), Error> {
     render(
         env,
         false,
-        DrawRange::direct(env.arg(1), env.arg(3), env.arg(2), env.arg(4), 0)?,
+        DrawRange::direct(vertices, start_vertex, instances, start_instance, 0)?,
     )
 }
 pub(in crate::d3d11::glue) fn draw_indexed_instanced(env: &mut Env<'_>) -> Result<(), Error> {
+    let (context, count, instances, start_index, base_vertex, start_instance) = (
+        env.arg(0),
+        env.arg(1),
+        env.arg(2),
+        env.arg(3),
+        env.arg(4) as i32,
+        env.arg(5),
+    );
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            draw_indexed_instanced_args(
+                env,
+                count,
+                instances,
+                start_index,
+                base_vertex,
+                start_instance,
+            )
+        })
+    })
+}
+pub(in crate::d3d11::glue) fn draw_indexed_instanced_args(
+    env: &mut ServiceEnv<'_>,
+    count: u32,
+    instances: u32,
+    start_index: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) -> Result<(), Error> {
     render(
         env,
         true,
-        DrawRange::direct(
-            env.arg(1),
-            env.arg(3),
-            env.arg(2),
-            env.arg(5),
-            env.arg(4) as i32,
-        )?,
+        DrawRange::direct(count, start_index, instances, start_instance, base_vertex)?,
     )
 }
 
 pub(in crate::d3d11::glue) fn draw_indirect(env: &mut Env<'_>) -> Result<(), Error> {
+    let (context, pointer, offset) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| draw_indirect_args(env, pointer, offset))
+    })
+}
+pub(in crate::d3d11::glue) fn draw_indirect_args(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    offset: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (args, resource) = indirect(env, 16)?;
+    let (args, resource) = indirect(env, pointer, offset, 16)?;
     render(env, false, DrawRange::Indirect(args, resource, None))
 }
 pub(in crate::d3d11::glue) fn draw_indexed_indirect(env: &mut Env<'_>) -> Result<(), Error> {
+    let (context, pointer, offset) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            draw_indexed_indirect_args(env, pointer, offset)
+        })
+    })
+}
+pub(in crate::d3d11::glue) fn draw_indexed_indirect_args(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    offset: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (args, resource) = indirect(env, 20)?;
+    let (args, resource) = indirect(env, pointer, offset, 20)?;
     render(env, true, DrawRange::Indirect(args, resource, None))
 }
 
 pub(in crate::d3d11::glue) fn draw_auto(env: &mut Env<'_>) -> Result<(), Error> {
+    let context = env.arg(0);
+    env.with_service_env(|env| context::with_context(env, context, draw_auto_args))
+}
+
+pub(in crate::d3d11::glue) fn draw_auto_args(env: &mut ServiceEnv<'_>) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
@@ -220,9 +301,7 @@ pub(in crate::d3d11::glue) fn draw_auto(env: &mut Env<'_>) -> Result<(), Error> 
             arguments: DispatchArguments::Direct([1, 1, 1]),
         })),
         Effects {
-            extent,
             bounds: extent,
-            key: 0,
             reads: &[key],
             writes: &[(key, false)],
             retained_bytes: 0,
@@ -242,13 +321,17 @@ pub(in crate::d3d11::glue) fn draw_auto(env: &mut Env<'_>) -> Result<(), Error> 
     )
 }
 
-fn indirect(env: &mut Env<'_>, length: u32) -> Result<(BufferRange, ResourceKey), Error> {
-    let (pointer, offset) = (env.arg(1), env.arg(2));
+fn indirect(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    offset: u32,
+    length: u32,
+) -> Result<(BufferRange, ResourceKey), Error> {
     let desc = description(env, pointer)?;
     let Resource::Buffer(buffer) = desc else {
         return Err(Error::InvalidArgument);
     };
-    if offset % 4 != 0
+    if !offset.is_multiple_of(4)
         || offset
             .checked_add(length)
             .is_none_or(|end| end > buffer.size())
@@ -269,7 +352,7 @@ fn indirect(env: &mut Env<'_>, length: u32) -> Result<(BufferRange, ResourceKey)
 }
 
 fn bound_shader<'a>(
-    env: &'a Env<'_>,
+    env: &'a ServiceEnv<'_>,
     snapshot: &'a Snapshot,
     stage: Stage,
 ) -> Option<&'a crate::d3d11::desc::Shader> {
@@ -280,24 +363,8 @@ fn bound_shader<'a>(
         .or_else(|| context::owned(env, group.shader).and_then(Object::shader))
 }
 
-fn pipeline<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a PipelineState> {
-    table(env).get(&env.sys.objects, pointer)?.pipeline()
-}
-
-#[derive(Default)]
-struct IaCapture {
-    hash: xxhash_rust::xxh3::Xxh3,
-    bytes: usize,
-}
-
-impl IaCapture {
-    fn record(&mut self, pointer: u32, range: &Range<u32>, bytes: &[u8]) {
-        for word in [pointer, range.start, range.end] {
-            self.hash.update(&word.to_le_bytes());
-        }
-        self.hash.update(bytes);
-        self.bytes += bytes.len();
-    }
+fn pipeline<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<&'a PipelineState> {
+    table(env).get(&env.services.objects, pointer)?.pipeline()
 }
 
 pub(in crate::d3d11) type BufferCaptures =
@@ -336,11 +403,11 @@ fn indexed_vertices(bytes: &[u8], stride: usize, base_vertex: i32, strip: bool) 
 }
 
 fn ensure_index(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     state: &Snapshot,
     args: &mut DrawRange,
     strip: bool,
-    capture: &mut IaCapture,
+    captured: &mut usize,
 ) -> Result<CapturedIndex, Error> {
     let binding = state.ia.indices;
     let (format, stride) = match binding.format {
@@ -369,7 +436,7 @@ fn ensure_index(
     {
         let range =
             binding.offset + vertices.start * stride..binding.offset + vertices.end * stride;
-        let window = capture_buffer(env, binding.buffer, range, capture)?;
+        let window = capture_buffer(env, binding.buffer, range, captured)?;
         let BufferWindow::Captured(captured) = &window else {
             unreachable!()
         };
@@ -386,7 +453,7 @@ fn ensure_index(
             vertices: Some(fetched),
         });
     }
-    let window = capture_buffer(env, binding.buffer, binding.offset..buffer.size(), capture)?;
+    let window = capture_buffer(env, binding.buffer, binding.offset..buffer.size(), captured)?;
     // The native index binding stays on the GPU. Bound only dynamic
     // vertex snapshots, using the bytes that originally populated it.
     let vertices = if let DrawRange::Direct {
@@ -431,19 +498,19 @@ fn ensure_index(
     })
 }
 
-fn captures_shadow(env: &Env<'_>, pointer: u32, desc: Resource) -> bool {
+fn captures_shadow(env: &ServiceEnv<'_>, pointer: u32, desc: Resource) -> bool {
     desc.usage() == Usage::Dynamic && !context::owned(env, pointer).unwrap().dynamic_shadow_stale()
 }
 
 fn capture_shadow(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     pointer: u32,
     resource: ResourceKey,
     range: Range<u32>,
 ) -> Result<CapturedWindow, Error> {
     let shadow = context::owned(env, pointer).unwrap().shadow();
     let revision = shadow.capture_revision();
-    let address = shadow.pointer() + range.start;
+    let address = shadow.pointer() + u64::from(range.start);
     let size = range.end - range.start;
     let key = (resource, range);
     let mut cache = device_state(env)?.captures.borrow_mut();
@@ -461,10 +528,9 @@ fn capture_shadow(
         exec.count_capture_reuse();
         Ok(window.clone())
     } else {
+        let mem = env.vm.mem();
         let window = exec.gpu.capture_window(size, |bytes| {
-            env.cpu
-                .read(address, bytes)
-                .map_err(|_| Error::InvalidArgument)
+            mem.read(address, bytes).map_err(|_| Error::InvalidArgument)
         })?;
         #[cfg(feature = "d3d9-counters")]
         exec.count_capture_bytes(u64::from(size));
@@ -476,10 +542,10 @@ fn capture_shadow(
 }
 
 fn capture_buffer(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     range: Range<u32>,
-    capture: &mut IaCapture,
+    captured: &mut usize,
 ) -> Result<BufferWindow, Error> {
     let desc = description(env, pointer)?;
     let Resource::Buffer(buffer) = desc else {
@@ -487,9 +553,7 @@ fn capture_buffer(
     };
     if captures_shadow(env, pointer, desc) {
         let window = capture_shadow(env, pointer, key(env, pointer, 0), range.clone())?;
-        // IA captures are bound for GPU reads only.
-        let bytes = unsafe { window.bytes() };
-        capture.record(pointer, &range, &bytes[..range.len()]);
+        *captured += range.len();
         return Ok(BufferWindow::Captured(window));
     }
     let Backing::Buffer(native) = backing(env, pointer, desc)? else {
@@ -533,27 +597,26 @@ fn vertex_capture(
 }
 
 fn capture_texture(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     desc: Resource,
     texture: Texture,
 ) -> Result<Backing, Error> {
     let table = table(env);
     let write = key(env, pointer, 0);
-    let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
+    let object = table.get_mut(&mut env.services.objects, pointer).unwrap();
     let current = object.backing().unwrap().clone();
     let storage = object.mapping().unwrap();
     let base = storage.pointer();
     let layout = storage.layout(0);
-    let [width, height, depth] = texture.extent(0);
-    let format = texture.format();
-    let rows = height.div_ceil(u32::from(format.alignment[1]));
-    let row = width.div_ceil(u32::from(format.alignment[0])) * u32::from(format.aligned_unit_bytes);
+    let extent = texture.extent(0);
+    let layout_bytes = update_layout(desc, extent);
     // A discard map may rewrite identical texels. Include row padding in
     // the identity so a pitched shadow needs no packing on a hit.
-    let shadow = env.cpu.shared_bytes(
+    let mem = env.vm.mem();
+    let shadow = mem.shared_bytes(
         layout.slice(base, 0),
-        (layout.depth_pitch() * depth) as usize,
+        (layout.depth_pitch() * extent[2]) as usize,
     );
     let (identity, reuse) = storage.texture_capture(shadow);
     if reuse {
@@ -561,39 +624,27 @@ fn capture_texture(
         return Ok(current.unwrap());
     }
 
-    let mut packed;
-    let bytes = if let Some(bytes) = shadow.filter(|_| layout.row_pitch() == row) {
-        bytes
-    } else {
-        packed = vec![0; (row * rows * depth) as usize];
-        for (index, output) in packed.chunks_mut(row as usize).enumerate() {
-            let index = index as u32;
-            let address = layout.slice(base, index / rows) + (index % rows) * layout.row_pitch();
-            env.cpu
-                .read(address, output)
-                .map_err(|_| Error::InvalidArgument)?;
-        }
-        &packed
-    };
+    let pixels =
+        if let Some(bytes) = shadow.filter(|_| u64::from(layout.row_pitch()) == layout_bytes[0]) {
+            Pixels::Packed(bytes)
+        } else {
+            let rows = GuestRows::new(
+                mem,
+                layout.slice(base, 0),
+                layout_bytes,
+                (layout.row_pitch(), layout.depth_pitch()),
+            )?;
+            Pixels::Guest(mem, rows)
+        };
     let execution = execution(env.ext)?;
     let backing = match current {
         Some(backing) => backing,
         None => Backing::new(&execution.gpu, desc)?,
     };
-    if let Some(upload) = backing.upload_texture(
-        &execution.gpu,
-        texture,
-        0,
-        [0; 3],
-        [width, height, depth],
-        bytes,
-    )? {
-        execution.append(
-            Command::Transfer(upload),
-            extent_rect([width, height, depth]),
-            None,
-            write,
-        )?;
+    if let Some(upload) =
+        backing.upload_texture(&execution.gpu, texture, 0, [0; 3], extent, pixels)?
+    {
+        execution.append(Command::Transfer(upload), extent_rect(extent), None, write)?;
     }
     object.take_initial_data();
     *object.backing().unwrap() = Some(backing.clone());
@@ -602,11 +653,12 @@ fn capture_texture(
 }
 
 fn slots_for(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     snapshot: &Snapshot,
     stage: Stage,
     (reflection, locations, counters): (&Reflection, &[BindingLocation], &[(u32, u32)]),
     reads: &mut Vec<ResourceKey>,
+    writes: &mut Vec<(ResourceKey, bool)>,
     retained_bytes: &mut usize,
 ) -> Result<SlotBindings, Error> {
     let state = &snapshot.stages[stage as usize];
@@ -653,21 +705,27 @@ fn slots_for(
                             buffer.slice(offset..offset + length)
                         } else {
                             let execution = execution(env.ext)?;
+                            let source = buffer.slice(offset..offset + available);
+                            let known = source.bytes();
                             let padded = execution.gpu.uniform_window(length as u32, |out| {
-                                out[available as usize..].fill(0);
+                                let (out, padding) = out.split_at_mut(available as usize);
+                                if let Some(known) = known {
+                                    out.copy_from_slice(known);
+                                }
+                                padding.fill(0);
                                 Ok::<_, Error>(())
                             })?;
-                            execution.append(
-                                Command::Transfer(ModernTransfer::CopyBufferWindow {
-                                    source: BufferWindow::Uniform(
-                                        buffer.slice(offset..offset + available),
-                                    ),
-                                    destination: BufferWindow::Uniform(padded.clone()),
-                                }),
-                                extent_rect([length as u32, 1, 1]),
-                                Some(key),
-                                key,
-                            )?;
+                            if known.is_none() {
+                                execution.append(
+                                    Command::Transfer(ModernTransfer::CopyBufferWindow {
+                                        source: BufferWindow::Uniform(source),
+                                        destination: BufferWindow::Uniform(padded.clone()),
+                                    }),
+                                    extent_rect([length as u32, 1, 1]),
+                                    Some(key),
+                                    key,
+                                )?;
+                            }
                             padded
                         });
                     }
@@ -830,6 +888,7 @@ fn slots_for(
         .and_then(|slot| snapshot.view(slot))
         .ok_or(Error::InvalidArgument)?;
         let counter = counter_buffer(env, view.pointer)?;
+        writes.push((key(env, view.pointer, 0), false));
         slots.storage.set(
             binding as usize,
             StorageBinding::Buffer(BufferRange {
@@ -849,7 +908,7 @@ fn bindings(translation: &Translation) -> (&Reflection, &[BindingLocation], &[(u
     )
 }
 
-fn sampler_description(env: &Env<'_>, pointer: u32) -> D3D11_SAMPLER_DESC {
+fn sampler_description(env: &ServiceEnv<'_>, pointer: u32) -> D3D11_SAMPLER_DESC {
     match pipeline(env, pointer) {
         Some(PipelineState::Sampler(desc)) => *desc,
         _ => D3D11_SAMPLER_DESC {
@@ -885,7 +944,7 @@ struct ViewOptions {
 
 impl ShaderViews {
     fn new(
-        env: &Env<'_>,
+        env: &ServiceEnv<'_>,
         snapshot: &Snapshot,
         stage: Stage,
         reflection: &Reflection,
@@ -969,7 +1028,7 @@ impl ShaderViews {
         Ok(views)
     }
 
-    fn writes(&self, env: &Env<'_>, writes: &mut Vec<(ResourceKey, bool)>) {
+    fn writes(&self, env: &ServiceEnv<'_>, writes: &mut Vec<(ResourceKey, bool)>) {
         writes.extend(
             self.writable
                 .iter()
@@ -1010,7 +1069,12 @@ struct Sampling {
 }
 
 impl Sampling {
-    fn new(env: &Env<'_>, snapshot: &Snapshot, stage: Stage, reflection: &Reflection) -> Self {
+    fn new(
+        env: &ServiceEnv<'_>,
+        snapshot: &Snapshot,
+        stage: Stage,
+        reflection: &Reflection,
+    ) -> Self {
         use crate::dxgi::formats::{Channel, Interpretation};
         let gpu_caps = caps(env.ext).unwrap();
         let mut state = Self::default();
@@ -1419,7 +1483,7 @@ fn depth_stencil(
     }
 }
 
-fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), Error> {
+fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Result<(), Error> {
     if null_device(env)?
         || matches!(&args, DrawRange::Direct { vertices, instances, .. } if vertices.is_empty() || instances.is_empty())
     {
@@ -1572,6 +1636,7 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
     let mut color_slots = 0;
     let mut alpha_targets = 0;
     let mut writes = Vec::new();
+    let mut reads = Vec::new();
     for slot in 0..RENDER_TARGETS {
         let Some(bound) = snapshot.view(ViewSlot::rtv(slot).unwrap()) else {
             continue;
@@ -1589,13 +1654,21 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
         .view(ViewSlot::DSV)
         .map(|bound| {
             let (view, key) = image_view(env, bound.pointer, ViewKind::DepthStencil)?;
-            writes.push((key, false));
-            Ok::<_, Error>(depth_stencil(
-                depth,
-                view,
-                bound.desc.writable_aspects(),
-                bias,
-            ))
+            let split = view.image().desc().format.has_stencil();
+            let depth = depth_stencil(depth, view, bound.desc.writable_aspects(), bias);
+            let mut uses = |aspect, writes_it| {
+                let key = ResourceKey(key.0, key.1, aspect);
+                if writes_it {
+                    writes.push((key, false));
+                } else {
+                    reads.push(key);
+                }
+            };
+            uses(if split { DEPTH } else { 0 }, depth.state.depth_write);
+            if split && depth.state.stencil.is_some() {
+                uses(STENCIL, depth.state.stencil_write_mask != 0);
+            }
+            Ok::<_, Error>(depth)
         })
         .transpose()?;
     let (viewport_index, layer_index) = raster_stream
@@ -1744,14 +1817,13 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
     } else {
         u32::MAX
     };
-    let mut reads = Vec::new();
-    let mut capture = IaCapture::default();
+    let mut captured = 0;
     let (index, indices, index_offset, index_len, vertices) = if indexed {
         let strip = matches!(
             topology,
             p::Topology::LineStrip | p::Topology::TriangleStrip
         );
-        let index = ensure_index(env, &snapshot, &mut args, strip, &mut capture)?;
+        let index = ensure_index(env, &snapshot, &mut args, strip, &mut captured)?;
         reads.push(key(env, snapshot.ia.indices.buffer, 0));
         (
             Some(index.binding),
@@ -1778,6 +1850,7 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
         fetches,
         alpha_to_coverage,
         inexact_sample_mask,
+        placement,
     ) = {
         let execution = env
             .ext
@@ -1912,13 +1985,15 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
             ..facts
         };
         let variant = Variant::select(reflection, &facts, caps);
+        let views = ShaderViews::new(env, &snapshot, Stage::Vertex, reflection)?;
+        views.writes(env, &mut writes);
         let vertex_input = StageInput {
             shader: ShaderIdentity::new(&snapshot, Stage::Vertex, vertex_shader),
             variant,
             options: StageOptions {
                 raster_samples: samples,
                 sampling: Sampling::new(env, &snapshot, Stage::Vertex, reflection),
-                views: ShaderViews::new(env, &snapshot, Stage::Vertex, reflection)?.options,
+                views: views.options,
                 ..Default::default()
             },
         };
@@ -2224,6 +2299,7 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
         let hull_reflection;
         let domain_reflection;
         let mut tessellation_bindings = None;
+        let mut placement = None;
         let (vertex, vertex_slots, gs_slots) = if let Some((programs, ..)) = &expanded {
             vertex_reflection = vertex_shader.reflection_handle();
             geometry_reflection =
@@ -2281,6 +2357,33 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
                 .map_err(shader_error)?;
                 Translated::new(code, adv_gpu::shader::Stage::Vertex).map(std::rc::Rc::new)
             })?;
+            if execution.recording.observes()
+                && vertex_shader.specialization.is_none()
+                && let DrawRange::Direct { instances, .. } = &args
+                && instances.len() == 1
+                && let Some(vertices) = vertices.clone()
+                && vertices.len() <= Placement::VERTICES
+                && let Some(program) = vertex_shader.placement(false)
+            {
+                let sampled = pixel_shader
+                    .map(|shader| sampled_targets(env, &snapshot, vertex_shader, shader))
+                    .unwrap_or_default();
+                let varyings = (!sampled.is_empty())
+                    .then(|| vertex_shader.placement(true).cloned())
+                    .flatten();
+                placement = Some(Placement {
+                    sampled,
+                    varyings,
+                    program: program.clone(),
+                    vertices,
+                    instance: instances.start,
+                    fetches: fetches.iter().copied().collect(),
+                    constants: (vertex_code.code.locations.iter())
+                        .filter(|location| location.register == Register::ConstantBuffer)
+                        .map(|location| (location.slot, location.binding))
+                        .collect(),
+                });
+            }
             (
                 Some(vertex_code.shader.clone()),
                 bindings(&vertex_code.code),
@@ -2295,7 +2398,8 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
                 stage,
                 layout,
                 &mut reads,
-                &mut capture.bytes,
+                &mut writes,
+                &mut captured,
             )
         };
         let vertex_bindings = bind(Stage::Vertex, vertex_slots)?;
@@ -2326,6 +2430,7 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
             fetches,
             alpha_to_coverage && metal_mask & active_samples != 0,
             inexact_sample_mask,
+            placement,
         )
     };
     if let DrawRange::Indirect(args, resource, _) = &args {
@@ -2349,7 +2454,7 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
             env,
             pointer,
             captures[stream].clone().unwrap_or(0..0),
-            &mut capture,
+            &mut captured,
         )?;
         reads.push(key(env, pointer, 0));
         let window = match window {
@@ -2580,6 +2685,7 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
             vertex: vertex_bindings,
             fragment: fragment_bindings,
             statistics,
+            placement,
         }))
     };
     let execution = execution(env.ext)?;
@@ -2587,18 +2693,70 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
         &mut execution.gpu,
         command,
         Effects {
-            extent,
             bounds: scissor,
-            key: capture.hash.digest128(),
             reads: &reads,
             writes: &writes,
-            retained_bytes: capture.bytes,
+            retained_bytes: captured,
         },
     )?;
     // The recorder has no affine map for a D3D11 draw's samples.
     let draw = adv_machine::text_records::MoveKind::Draw;
-    crate::text::drew(env, draw, scissor, &writes, &reads, |_| None);
+    crate::text::drew_service(env, draw, scissor, &writes, &reads, |_| None);
     Ok(())
+}
+
+/// The render targets a pixel shader samples at interpolated inputs alone.
+fn sampled_targets(
+    env: &ServiceEnv<'_>,
+    snapshot: &Snapshot,
+    vertex: &crate::d3d11::desc::Shader,
+    shader: &crate::d3d11::desc::Shader,
+) -> smallvec::SmallVec<[Sampled; 1]> {
+    let samples = shader.samples();
+    let mut sampled = smallvec::SmallVec::new();
+    let mut other = Vec::new();
+    if samples.is_empty() {
+        return sampled;
+    }
+    for binding in &shader.reflection().bindings {
+        let view = (binding.register == Register::Resource)
+            .then(|| ViewSlot::srv(Stage::Pixel, binding.slot as usize))
+            .flatten()
+            .and_then(|slot| snapshot.view(slot));
+        let Some(view) = view else { continue };
+        let Ok(desc) = description(env, view.resource) else {
+            continue;
+        };
+        if !desc.bind().contains(Bind::RENDER_TARGET) {
+            continue;
+        }
+        let allocation = key(env, view.resource, 0).0;
+        let size = match desc {
+            Resource::Texture(texture) if desc.subresources() == 1 => texture.extent(0),
+            _ => [0; 3],
+        };
+        let linked: Option<Vec<_>> = (samples.iter())
+            .filter(|sample| sample.slot == binding.slot)
+            .map(|sample| {
+                sample.linked(
+                    &vertex.reflection().signatures.output,
+                    &shader.reflection().signatures.input,
+                )
+            })
+            .collect();
+        match linked {
+            Some(linked) if size[0] != 0 && !linked.is_empty() => {
+                sampled.extend(linked.into_iter().map(|at| Sampled {
+                    allocation,
+                    size: [size[0], size[1]],
+                    at,
+                }));
+            }
+            _ => other.push(allocation),
+        }
+    }
+    sampled.retain(|read| !other.contains(&read.allocation));
+    sampled
 }
 
 pub(super) fn attachment_layer(
@@ -2623,7 +2781,7 @@ pub(super) fn attachment_layer(
 }
 
 fn read_indirect_draw(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     arguments: &BufferRange,
     indexed: bool,
 ) -> Result<DrawRange, Error> {
@@ -2669,7 +2827,7 @@ fn resolve_indirect_bounds(
 }
 
 fn indirect_bounds(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     snapshot: &Snapshot,
     fetches: &[VertexFetch],
     index_extent: Option<u32>,
@@ -2720,22 +2878,41 @@ fn shader_error(error: crate::shader::ir::Error) -> Error {
 }
 
 pub(in crate::d3d11::glue) fn dispatch(env: &mut Env<'_>) -> Result<(), Error> {
-    compute(
-        env,
-        DispatchArguments::Direct([env.arg(1), env.arg(2), env.arg(3)]),
-        None,
-    )
+    let (context, x, y, z) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| dispatch_args(env, x, y, z))
+    })
+}
+pub(in crate::d3d11::glue) fn dispatch_args(
+    env: &mut ServiceEnv<'_>,
+    x: u32,
+    y: u32,
+    z: u32,
+) -> Result<(), Error> {
+    compute(env, DispatchArguments::Direct([x, y, z]), None)
 }
 pub(in crate::d3d11::glue) fn dispatch_indirect(env: &mut Env<'_>) -> Result<(), Error> {
+    let (context, pointer, offset) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            dispatch_indirect_args(env, pointer, offset)
+        })
+    })
+}
+pub(in crate::d3d11::glue) fn dispatch_indirect_args(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    offset: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (arguments, resource) = indirect(env, 12)?;
+    let (arguments, resource) = indirect(env, pointer, offset, 12)?;
     compute(env, DispatchArguments::Indirect(arguments), Some(resource))
 }
 
 fn compute(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     arguments: DispatchArguments,
     indirect_read: Option<ResourceKey>,
 ) -> Result<(), Error> {
@@ -2801,6 +2978,7 @@ fn compute(
         Stage::Compute,
         bindings(&code.code),
         &mut reads,
+        &mut writes,
         &mut retained_bytes,
     )?;
     let mut arguments = arguments;
@@ -2849,9 +3027,7 @@ fn compute(
             arguments,
         })),
         Effects {
-            extent,
             bounds: extent,
-            key: 0,
             reads: &reads,
             writes: &writes,
             retained_bytes,

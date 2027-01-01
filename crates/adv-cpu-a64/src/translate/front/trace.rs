@@ -12,9 +12,8 @@
 //! it remain side exits.
 //!
 //! Budget (A64-CTL-7): the entry and call continuations prepay their regions.
-//! Edges settle the difference between the target region's debt and the
-//! source region's unused prepayment. An appended path starts a region paid
-//! by its incoming edge. Only an edge that owes more checks the countdown.
+//! Inlined calls and joining arms share the reservation. Only a shorter
+//! arm refunds credit, and a latch pays for the next iteration.
 //!
 //! Flags (A64-FLAG-3): backward liveness tracks recovery observations
 //! separately from guest reads. Merges agree on the flags recovery needs.
@@ -30,7 +29,7 @@ use crate::translate::front::flags::FlagSet;
 
 /// Longest trace without a loop, in weighted guest instructions.
 pub use crate::policy::tier1::MAX_INSTRUCTIONS;
-use crate::policy::tier1::{COLD_MAX_DEPTH, INLINE_ROOM, LOOP_LIMIT, MAX_DEPTH, WIDE_WEIGHT};
+use crate::policy::tier1::{LOOP_LIMIT, WIDE_WEIGHT, inline_call};
 const SLOTS: usize = 2 * LOOP_LIMIT;
 
 /// Where control goes from an instruction.
@@ -112,8 +111,7 @@ pub struct Trace {
     pub(crate) x86: Vec<Option<std::sync::Arc<super::summary::Summary>>>,
     /// Guest bytes the trace was decoded from, as (address, length).
     pub code: Vec<(u32, u32)>,
-    /// End of each instruction's region: the next region start.
-    region_end: Vec<usize>,
+    budget: crate::policy::region::Budget,
     /// Instructions that internal edges reach.
     pub merge: Vec<bool>,
     resident_heads: Vec<bool>,
@@ -1177,22 +1175,13 @@ impl Trace {
                 Op::Call(target) if target == next_pc => Some((next_pc, frame)),
                 Op::Call(target) => {
                     let depth = self.frames[usize::from(frame)].depth;
-                    let max_depth = if limit == LOOP_LIMIT {
-                        MAX_DEPTH
-                    } else {
-                        COLD_MAX_DEPTH
-                    };
-                    if depth < max_depth
-                        && *weight + 1 + INLINE_ROOM <= limit
-                        && !stops.contains(target)
-                        && (limit == LOOP_LIMIT || !existing(target))
-                    {
+                    if inline_call(depth, limit - *weight, || stops.contains(target)) {
                         if let Some(cold) = cold.as_deref_mut()
                             && !cold.diverged
                             && cold.cut.is_none()
-                            && (depth >= COLD_MAX_DEPTH
-                                || *weight + 1 + INLINE_ROOM > MAX_INSTRUCTIONS
-                                || existing(target))
+                            && !inline_call(depth, MAX_INSTRUCTIONS.saturating_sub(*weight), || {
+                                false
+                            })
                         {
                             cold.diverged = true;
                         }
@@ -1382,18 +1371,19 @@ impl Trace {
 
     fn analyze(&mut self) {
         let len = self.insts.len();
-        self.region_end.clear();
-        self.region_end.resize(len, len);
-        let mut end = len;
-        for index in (0..len).rev() {
-            self.region_end[index] = end;
-            if index > 0
-                && (self.insts[index - 1].mode == Mode::Real
-                    || (index >= self.primary && self.insts[index - 1].next != Next::Fall))
-            {
-                end = index;
-            }
-        }
+        self.budget.plan(len, |i| {
+            let inst = &self.insts[i];
+            let next = match inst.next {
+                Next::Fall if inst.mode != Mode::Real => Some(i + 1),
+                Next::Edge(Edge::Internal(to)) => Some(to),
+                _ => None,
+            };
+            let taken = match inst.taken {
+                Some(Edge::Internal(to)) => Some(to),
+                _ => None,
+            };
+            [next, taken]
+        });
         self.merge.clear();
         self.merge.resize(len, false);
         let mut backward = false;
@@ -1422,7 +1412,7 @@ impl Trace {
     /// The discovery and resident paths of a back edge can observe every
     /// flag even when its Tier-1 path stays internal.
     pub(in crate::translate) fn with_resident_links(&self) -> Option<Self> {
-        let mut heads = self.insts.iter().flat_map(|inst| {
+        let mut heads = self.insts.iter().enumerate().flat_map(|(from, inst)| {
             let next = match inst.next {
                 Next::Edge(edge) => Some(edge),
                 _ => None,
@@ -1431,7 +1421,7 @@ impl Trace {
                 .into_iter()
                 .flatten()
                 .filter_map(move |edge| match edge {
-                    Edge::Internal(to) if inst.resident_backedge(self.insts[to].pc) => Some(to),
+                    Edge::Internal(to) if self.discovery_edge(from, to) => Some(to),
                     _ => None,
                 })
         });
@@ -1445,6 +1435,17 @@ impl Trace {
         while trace.liveness(true, true) {}
         while trace.liveness(false, true) {}
         Some(trace)
+    }
+
+    /// The branch may enter an appended loop body whose last edge pays
+    /// for the next iteration. A join that only reaches the branch after
+    /// returning to the caller belongs to another invocation.
+    pub(in crate::translate) fn discovery_edge(&self, from: usize, to: usize) -> bool {
+        let branch = &self.insts[from];
+        branch.resident_backedge(self.insts[to].pc)
+            && self.reaches(to, from, |inst| {
+                inst.frame == branch.frame && matches!(inst.op, Op::Ret(_))
+            })
     }
 
     pub(in crate::translate) fn resident_edge(&self, from: usize, to: usize) -> bool {
@@ -1478,10 +1479,15 @@ impl Trace {
 
     /// A resident cut keeps the loop only if a path still takes a latch.
     pub(crate) fn reaches_latch_without(&self, cut: &dyn Fn(u32) -> bool) -> bool {
+        self.reaches(0, 0, |inst| cut(inst.pc))
+    }
+
+    /// Reach an instruction through at least one internal edge.
+    fn reaches(&self, start: usize, target: usize, cut: impl Fn(&Inst) -> bool) -> bool {
         let mut seen = vec![false; self.len()];
-        let mut work = vec![0];
+        let mut work = vec![start];
         while let Some(i) = work.pop() {
-            if seen[i] || cut(self.insts[i].pc) {
+            if seen[i] || cut(&self.insts[i]) {
                 continue;
             }
             seen[i] = true;
@@ -1493,7 +1499,7 @@ impl Trace {
             };
             for edge in [next, inst.taken].into_iter().flatten() {
                 match edge {
-                    Edge::Internal(0) => return true,
+                    Edge::Internal(to) if to == target => return true,
                     Edge::Internal(to) => work.push(to),
                     _ => {}
                 }
@@ -1513,23 +1519,23 @@ impl Trace {
 
     /// Instructions a region head prepays.
     pub fn prepaid(&self, head: usize) -> u32 {
-        (self.region_end[head] - head) as u32
+        self.owed(head)
     }
 
     /// What an arrival at `index` owes its region: it and the rest.
     pub fn owed(&self, index: usize) -> u32 {
-        (self.region_end[index] - index) as u32
+        self.budget.owed(index)
     }
 
     /// Prepaid instructions left uncompleted once `index` completes.
     pub fn unused(&self, index: usize) -> u32 {
-        (self.region_end[index] - index - 1) as u32
+        self.budget.unused(index)
     }
 
     /// The countdown an edge from `from` to `to` takes: positive when it
     /// must check, negative when it refunds.
     pub fn net(&self, from: usize, to: usize) -> i64 {
-        i64::from(self.owed(to)) - i64::from(self.unused(from))
+        self.budget.net(from, to)
     }
 
     fn edge_live(&self, from: usize, edge: Edge, observe: bool, resident: bool) -> FlagSet {
@@ -1612,6 +1618,51 @@ mod tests {
         assert_eq!(a.helpers.len(), b.helpers.len(), "{label}: helpers");
     }
 
+    // spec: A64-OPT-8
+    #[test]
+    fn a_pretested_loop_discovers_the_body_even_when_it_pays_at_the_test() {
+        use crate::translate::front::decode::Cc;
+
+        let instruction = |pc, op: Op, next, taken| Inst {
+            pc,
+            next_pc: pc + 1,
+            op,
+            effects: op.effects(),
+            mode: Mode::Plain,
+            next,
+            taken,
+            call: None,
+            guarded_slot: None,
+            expects: None,
+            row_alignment: None,
+            locked: None,
+            spin: false,
+            frame: 0,
+        };
+        let mut trace = Trace::default();
+        let branch = |pc, dest, to| {
+            instruction(
+                pc,
+                Op::Jcc(Cc::EcxZero, dest),
+                Next::Fall,
+                Some(Edge::Internal(to)),
+            )
+        };
+        trace.insts = vec![
+            instruction(0, Op::Jmp(2), Next::Edge(Edge::Internal(1)), None),
+            instruction(2, Op::Nop, Next::Fall, None),
+            branch(3, 1, 5),
+            branch(4, 0, 0),
+            instruction(5, Op::Nop, Next::Dynamic, None),
+            instruction(1, Op::Nop, Next::Edge(Edge::Internal(1)), None),
+        ];
+        trace.analyze();
+        assert!(trace.net(2, 5) <= 0);
+        let linked = trace.with_resident_links().unwrap();
+        assert!(linked.discovery_edge(2, 5));
+        assert!(linked.resident_edge(2, 5));
+    }
+
     // spec: A64-TR-3
     #[test]
     fn build_cached_single_pass_matches_cold_when_no_backedge() {
@@ -1629,7 +1680,7 @@ mod tests {
         long.push(0xc3);
         memory.write(long_pc, &long).unwrap();
 
-        // 3. Nested calls deeper than COLD_MAX_DEPTH (diverged fallback).
+        // 3. Nested calls share the cold path and its budget.
         let caller = CODE + 0x400;
         let mid = CODE + 0x500;
         let leaf = CODE + 0x600;

@@ -1,57 +1,71 @@
 //! Guest arguments shared by object system calls: OBJECT_ATTRIBUTES,
 //! UNICODE_STRING, and the `object_attributes` form the server takes.
 
-use adv_cpu::backend::GuestExt;
 use adv_machine::Env;
 
+use crate::host::{Caller, Host, Reply, read_pointer, write_pointer};
 use crate::protocol::OpenDirectoryRequest;
 use crate::status::{self, Error, Status};
 
-/// OBJECT_ATTRIBUTES (i386).
-const LENGTH: u32 = 24;
-const ROOT_DIRECTORY: u32 = 4;
-const OBJECT_NAME: u32 = 8;
-const ATTRIBUTES: u32 = 12;
-const SECURITY_DESCRIPTOR: u32 = 16;
-
-pub fn read_u32(env: &Env<'_>, address: u32) -> Result<u32, Status> {
-    env.cpu
-        .read_u32(address)
-        .map_err(|_| status::ACCESS_VIOLATION)
+pub fn read_u32(env: &impl Host, address: impl Into<u64>) -> Result<u32, Status> {
+    let mut bytes = [0; 4];
+    env.load(address.into(), &mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
-pub fn write_u32(env: &mut Env<'_>, address: u32, value: u32) -> Result<(), Status> {
-    env.cpu
-        .write_u32(address, value)
-        .map_err(|_| status::ACCESS_VIOLATION)
+pub fn write_u32(env: &mut impl Host, address: impl Into<u64>, value: u32) -> Result<(), Status> {
+    env.store(address.into(), &value.to_le_bytes())
 }
 
-pub fn read_bytes(env: &Env<'_>, address: u32, length: u32) -> Result<Vec<u8>, Status> {
+pub fn read_bytes(
+    env: &impl Host,
+    address: impl Into<u64>,
+    length: u32,
+) -> Result<Vec<u8>, Status> {
     let mut bytes = vec![0; length as usize];
-    env.cpu
-        .read(address, &mut bytes)
-        .map_err(|_| status::ACCESS_VIOLATION)?;
+    env.load(address.into(), &mut bytes)?;
     Ok(bytes)
 }
 
-pub fn write_bytes(env: &mut Env<'_>, address: u32, bytes: &[u8]) -> Result<(), Status> {
-    env.cpu
-        .write(address, bytes)
-        .map_err(|_| status::ACCESS_VIOLATION)
+pub fn write_bytes(
+    env: &mut impl Host,
+    address: impl Into<u64>,
+    bytes: &[u8],
+) -> Result<(), Status> {
+    env.store(address.into(), bytes)
+}
+
+/// Writes a HANDLE.
+pub(crate) fn write_handle(env: &mut impl Host, address: u64, handle: u32) -> Result<(), Status> {
+    write_pointer(env, address, handle.into())
+}
+
+/// The LARGE_INTEGER at `address`.
+pub(crate) fn read_i64(env: &impl Host, address: impl Into<u64>) -> Result<i64, Status> {
+    let mut bytes = [0; 8];
+    env.load(address.into(), &mut bytes)?;
+    Ok(i64::from_le_bytes(bytes))
+}
+
+/// Reads a HANDLE.
+pub(crate) fn read_handle(env: &impl Host, address: u64) -> Result<u32, Status> {
+    Ok(read_pointer(env, address)? as u32)
+}
+
+/// The UNICODE_STRING at `address`: its length, maximum length and buffer.
+pub(crate) fn unicode_string(env: &impl Host, address: u64) -> Result<(u32, u32, u64), Status> {
+    let lengths = read_u32(env, address)?;
+    let buffer = read_pointer(env, address.wrapping_add(env.pointer()))?;
+    Ok((lengths & 0xffff, lengths >> 16, buffer))
 }
 
 /// The UTF-16 text of the UNICODE_STRING at `address`.
-pub fn read_unicode_string(env: &Env<'_>, address: u32) -> Result<Vec<u16>, Status> {
-    let length = read_u32(env, address)? & 0xffff;
-    let buffer = read_u32(env, address + 4)?;
+pub fn read_unicode_string(env: &impl Host, address: impl Into<u64>) -> Result<Vec<u16>, Status> {
+    let (length, _, buffer) = unicode_string(env, address.into())?;
     if length % 2 != 0 {
         return Err(status::OBJECT_NAME_INVALID);
     }
-    let mut bytes = vec![0; length as usize];
-    env.cpu
-        .read(buffer, &mut bytes)
-        .map_err(|_| status::ACCESS_VIOLATION)?;
-    Ok(bytes
+    Ok(read_bytes(env, buffer, length)?
         .as_chunks::<2>()
         .0
         .iter()
@@ -68,32 +82,55 @@ pub struct Attributes {
 }
 
 impl Attributes {
-    pub fn read(env: &Env<'_>, address: u32) -> Result<Attributes, Error> {
-        if address == 0 {
+    pub fn read(env: &impl Host, address: impl Into<u64>) -> Result<Attributes, Error> {
+        Self::read_with(env, address.into(), true)
+    }
+
+    /// [`Self::read`] for a call that opens an object, which takes no
+    /// security descriptor.
+    pub(crate) fn read_open(env: &impl Host, address: impl Into<u64>) -> Result<Attributes, Error> {
+        Self::read_with(env, address.into(), false)
+    }
+
+    /// OBJECT_ATTRIBUTES is six pointer-sized fields: its size, the root
+    /// handle, the name, the flags, and two security pointers.
+    fn read_with(env: &impl Host, address: u64, security: bool) -> Result<Attributes, Error> {
+        let size = env.pointer();
+        if address == 0 || u64::from(read_u32(env, address)?) != 6 * size {
             return Err(status::INVALID_PARAMETER.into());
         }
-        if read_u32(env, address)? != LENGTH {
-            return Err(status::INVALID_PARAMETER.into());
-        }
-        let security = security_descriptor(env, read_u32(env, address + SECURITY_DESCRIPTOR)?)?;
-        let name = match read_u32(env, address + OBJECT_NAME)? {
+        let field = |index: u64| address.wrapping_add(index * size);
+        let security = if security {
+            security_descriptor(env, read_pointer(env, field(4))?)?
+        } else {
+            Vec::new()
+        };
+        let root = read_handle(env, field(1))?;
+        let name = match read_pointer(env, field(2))? {
+            0 if root != 0 => return Err(status::OBJECT_NAME_INVALID.into()),
             0 => None,
             name => {
-                if read_u32(env, name + 4)? & 1 != 0 {
+                if unicode_string(env, name)?.2 & 1 != 0 {
                     return Err(0x8000_0002.into());
                 }
                 Some(read_unicode_string(env, name)?)
             }
         };
-        if name.is_none() && read_u32(env, address + ROOT_DIRECTORY)? != 0 {
-            return Err(status::OBJECT_NAME_INVALID.into());
-        }
         Ok(Attributes {
             security,
-            root: read_u32(env, address + ROOT_DIRECTORY)?,
-            attributes: read_u32(env, address + ATTRIBUTES)?,
+            root,
+            attributes: read_u32(env, field(3))?,
             name,
         })
+    }
+
+    /// The attributes of a created object as the server takes them, which
+    /// are empty when the caller passes none.
+    pub(crate) fn wire_at(env: &impl Host, address: impl Into<u64>) -> Result<Vec<u8>, Error> {
+        match address.into() {
+            0 => Ok(Vec::new()),
+            address => Ok(Self::read(env, address)?.wire()),
+        }
     }
 
     /// The name as the server takes it.
@@ -124,26 +161,40 @@ impl Attributes {
 }
 
 /// NtClose(handle)
-pub fn close(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
-    crate::directory::forget(env, args[0]);
-    crate::section::forget(env, args[0]);
-    let result = crate::server::close(env, args[0]);
+pub fn close<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    status::finish(close_handle(env, args[0] as u32))
+}
+
+/// Closes a handle with what the platform keeps for it.
+pub(crate) fn close_handle(env: &mut impl Caller, handle: u32) -> Result<(), Error> {
+    crate::directory::forget(env, handle);
+    crate::section::forget(env, handle);
+    let result = crate::server::close(env, handle);
     if result.is_ok() {
-        crate::journal::forget(env, args[0]);
+        crate::journal::forget(env, handle);
     }
-    status::finish(result)
+    result
 }
 
 /// NtOpenDirectoryObject(*handle, access, *attributes)
-pub fn open_directory(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
+pub fn open_directory<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
-        let attributes = crate::sync::open_attributes(env, attributes)?;
+        write_handle(env, handle, 0)?;
+        let attributes = Attributes::read_open(env, attributes)?;
+        // The prefix's i386 wineboot populated KnownDlls with PE32 images.
+        // Let the native loader search the process's own system directory.
+        if env.is_64()
+            && attributes.name.as_ref().is_some_and(|name| {
+                String::from_utf16_lossy(name).eq_ignore_ascii_case(r"\KnownDlls")
+            })
+        {
+            return Err(status::OBJECT_NAME_NOT_FOUND.into());
+        }
         let mut request = OpenDirectoryRequest {
-            access,
+            access: access as u32,
             attributes: attributes.attributes,
             rootdir: attributes.root,
             ..Default::default()
@@ -151,44 +202,50 @@ pub fn open_directory(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
         let (reply, _) =
             crate::server::request(env, &mut request, &[&attributes.name_bytes()], &mut [])?;
         status::check(reply.header.error)?;
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         Ok(())
     })())
 }
 
-/// Serializes one `object_type_info` server entry into a guest
-/// `OBJECT_TYPE_INFORMATION` (96 bytes) followed by its NUL-terminated UTF-16 name.
-fn write_object_type_entry(src: &[u8], guest_addr: u32, dst: &mut [u8]) -> u32 {
+/// Lays one `object_type_info` server entry out as the
+/// OBJECT_TYPE_INFORMATION at `address`, followed by its NUL-terminated
+/// UTF-16 name. The type name's UNICODE_STRING comes first.
+fn object_type_entry(src: &[u8], address: u64, pointer: usize) -> Vec<u8> {
     let field = |offset| u32::from_le_bytes(src[offset..offset + 4].try_into().unwrap());
     let name_length = field(0);
+    let rest = 2 * pointer - 8;
+    let head = rest + 96;
+    let mut entry = vec![0; head + name_length as usize + 2];
     for (offset, value) in [
         (0, name_length | ((name_length + 2) << 16)),
-        (4, guest_addr + 96),
-        (8, field(8)),
-        (12, field(12)),
-        (32, field(16)),
-        (36, field(20)),
-        (60, field(28)),
-        (64, field(32)),
-        (68, field(36)),
-        (72, field(40)),
-        (76, field(24)),
+        (rest + 8, field(8)),
+        (rest + 12, field(12)),
+        (rest + 32, field(16)),
+        (rest + 36, field(20)),
+        (rest + 60, field(28)),
+        (rest + 64, field(32)),
+        (rest + 68, field(36)),
+        (rest + 72, field(40)),
+        (rest + 76, field(24)),
     ] {
-        dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        entry[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
-    dst[82] = (field(4) + 2) as u8;
-    dst[96..96 + name_length as usize].copy_from_slice(&src[44..44 + name_length as usize]);
-    96 + name_length + 2
+    let name = address.wrapping_add(head as u64).to_le_bytes();
+    entry[pointer..2 * pointer].copy_from_slice(&name[..pointer]);
+    entry[rest + 82] = (field(4) + 2) as u8;
+    entry[head..head + name_length as usize].copy_from_slice(&src[44..44 + name_length as usize]);
+    entry
 }
 
 /// NtQueryObject(handle, class, *info, length, *used_length)
-pub fn query(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
+pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     use crate::protocol::{
         GetObjectInfoRequest, GetObjectNameRequest, GetObjectTypeRequest, GetObjectTypesRequest,
     };
     let &[handle, class, info, length, used_length] = args else {
         unreachable!()
     };
+    let (handle, class, length) = (handle as u32, class as u32, length as u32);
     status::finish((|| {
         if used_length != 0 {
             write_u32(env, used_length, 0)?;
@@ -236,7 +293,9 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
                 56
             }
             1 => {
-                let mut name = vec![0; length.saturating_sub(10) as usize];
+                // A UNICODE_STRING, followed by its NUL-terminated text.
+                let header = 2 * env.pointer() as u32;
+                let mut name = vec![0; length.saturating_sub(header + 2) as usize];
                 let mut request = GetObjectNameRequest {
                     handle,
                     ..Default::default()
@@ -245,24 +304,26 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
                 let mut result = reply.header.error;
                 let used = if result == status::SUCCESS {
                     if reply.total == 0 {
-                        if length < 8 {
+                        if length < header {
                             result = status::INFO_LENGTH_MISMATCH;
                         } else {
-                            write_bytes(env, info, &[0; 8])?;
+                            write_bytes(env, info, &vec![0; header as usize])?;
                         }
-                        8
+                        header
                     } else {
+                        let text = info.wrapping_add(header.into());
                         write_u32(env, info, (count as u32) | (((count + 2) as u32) << 16))?;
-                        write_u32(env, info + 4, info + 8)?;
-                        write_bytes(env, info + 8, &name[..count])?;
-                        write_bytes(env, info + 8 + count as u32, &[0; 2])?;
-                        10 + count as u32
+                        write_pointer(env, info + env.pointer(), text)?;
+                        name.truncate(count);
+                        name.extend([0; 2]);
+                        write_bytes(env, text, &name)?;
+                        header + 2 + count as u32
                     }
                 } else if result == status::INFO_LENGTH_MISMATCH || result == 0x8000_0005 {
-                    if length < 8 {
+                    if length < header {
                         result = status::INFO_LENGTH_MISMATCH;
                     }
-                    10 + reply.total
+                    header + 2 + reply.total
                 } else {
                     return Err(result.into());
                 };
@@ -281,21 +342,19 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
                 };
                 let (reply, _) = crate::server::request(env, &mut request, &[], &mut buffer)?;
                 status::check(reply.header.error)?;
-                let name_length = u32::from_le_bytes(buffer[0..4].try_into().unwrap());
-                let used = 96 + name_length + 2;
+                let bytes = object_type_entry(&buffer, info, env.pointer() as usize);
+                let used = bytes.len() as u32;
                 if used_length != 0 {
                     write_u32(env, used_length, used)?;
                 }
                 if length < used {
                     return Err(status::INFO_LENGTH_MISMATCH.into());
                 }
-                let mut bytes = vec![0; used as usize];
-                write_object_type_entry(&buffer, info, &mut bytes);
                 write_bytes(env, info, &bytes)?;
                 used
             }
             3 => {
-                // OBJECT_TYPES_INFORMATION: NumberOfTypes followed by 4-byte-aligned
+                // OBJECT_TYPES_INFORMATION: NumberOfTypes followed by pointer-aligned
                 // OBJECT_TYPE_INFORMATION + NUL-terminated UTF-16 name entries.
                 let mut buffer_size = 4096usize;
                 let (count, buffer) = loop {
@@ -311,14 +370,18 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
                     buffer.truncate(size);
                     break (reply.count as u32, buffer);
                 };
-                let mut used = 4u32;
-                let mut src_pos = 0usize;
+                let pointer = env.pointer() as usize;
+                let mut bytes = vec![0; pointer];
+                bytes[..4].copy_from_slice(&count.to_le_bytes());
+                let mut rest = &buffer[..];
                 for _ in 0..count {
-                    let name_len =
-                        u32::from_le_bytes(buffer[src_pos..src_pos + 4].try_into().unwrap());
-                    used += 96 + (name_len + 2).next_multiple_of(4);
-                    src_pos += 44 + (name_len as usize).next_multiple_of(4);
+                    let at = info.wrapping_add(bytes.len() as u64);
+                    bytes.extend(object_type_entry(rest, at, pointer));
+                    bytes.resize(bytes.len().next_multiple_of(pointer), 0);
+                    let name = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+                    rest = &rest[44 + name.next_multiple_of(4)..];
                 }
+                let used = bytes.len() as u32;
                 if used_length != 0 {
                     write_u32(env, used_length, used)?;
                 }
@@ -327,22 +390,6 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
                         write_u32(env, info, count)?;
                     }
                     return Err(status::INFO_LENGTH_MISMATCH.into());
-                }
-                let mut bytes = vec![0u8; used as usize];
-                bytes[0..4].copy_from_slice(&count.to_le_bytes());
-                let mut dst_pos = 4usize;
-                let mut src_pos = 0usize;
-                for _ in 0..count {
-                    let name_len =
-                        u32::from_le_bytes(buffer[src_pos..src_pos + 4].try_into().unwrap());
-                    let entry_len = (96 + (name_len + 2).next_multiple_of(4)) as usize;
-                    write_object_type_entry(
-                        &buffer[src_pos..],
-                        info + dst_pos as u32,
-                        &mut bytes[dst_pos..dst_pos + entry_len],
-                    );
-                    dst_pos += entry_len;
-                    src_pos += 44 + (name_len as usize).next_multiple_of(4);
                 }
                 write_bytes(env, info, &bytes)?;
                 used
@@ -362,7 +409,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
 
 /// NtDuplicateObject(source_process, source, destination_process, *destination,
 /// access, attributes, options)
-pub fn duplicate(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
+pub fn duplicate<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[
         src_process,
         src_handle,
@@ -375,9 +422,25 @@ pub fn duplicate(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
     else {
         unreachable!()
     };
+    let [
+        src_process,
+        src_handle,
+        dst_process,
+        access,
+        attributes,
+        options,
+    ] = [
+        src_process,
+        src_handle,
+        dst_process,
+        access,
+        attributes,
+        options,
+    ]
+    .map(|value| value as u32);
     status::finish((|| {
         if destination != 0 {
-            write_u32(env, destination, 0)?;
+            write_handle(env, destination, 0)?;
         }
         let mut request = crate::protocol::DupHandleRequest {
             src_process,
@@ -390,7 +453,7 @@ pub fn duplicate(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
         };
         let (reply, _) = crate::server::request(env, &mut request, &[], &mut [])?;
         if destination != 0 {
-            write_u32(env, destination, reply.handle)?;
+            write_handle(env, destination, reply.handle)?;
         }
         if reply.header.error == 0 {
             crate::section::duplicate_handle(
@@ -495,8 +558,10 @@ pub fn query_directory(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome 
     })())
 }
 
-/// Serializes the descriptor's SID and ACL components as Wine's alloc_object_attributes.
-fn security_descriptor(env: &Env<'_>, address: u32) -> Result<Vec<u8>, Error> {
+/// Serializes the descriptor's SID and ACL components as Wine's
+/// alloc_object_attributes. A self-relative descriptor holds 32-bit offsets
+/// on either architecture; an absolute one holds pointers.
+fn security_descriptor(env: &impl Host, address: u64) -> Result<Vec<u8>, Error> {
     if address == 0 {
         return Ok(Vec::new());
     }
@@ -507,48 +572,45 @@ fn security_descriptor(env: &Env<'_>, address: u32) -> Result<Vec<u8>, Error> {
     let control = header >> 16;
     let mut bytes = vec![0; 20];
     bytes[..4].copy_from_slice(&(control & !0x8000).to_le_bytes());
-    for (index, offset) in [4, 8, 12, 16].into_iter().enumerate() {
-        let pointer = read_u32(env, address + offset)?;
+    for index in 0..4u64 {
+        let pointer = if control & 0x8000 != 0 {
+            match read_u32(env, address.wrapping_add(4 * (index + 1)))? {
+                0 => 0,
+                offset => address.wrapping_add(offset.into()),
+            }
+        } else {
+            read_pointer(env, address.wrapping_add(env.pointer() * (index + 1)))?
+        };
         if pointer == 0 || index == 2 && control & 0x10 == 0 || index == 3 && control & 4 == 0 {
             continue;
         }
-        let pointer = if control & 0x8000 != 0 {
-            address + pointer
-        } else {
-            pointer
-        };
         let value = read_u32(env, pointer)?;
         let length = if index < 2 {
             8 + ((value >> 8) & 0xff) * 4
         } else {
             value >> 16
         };
+        let index = index as usize;
         bytes[4 + index * 4..8 + index * 4].copy_from_slice(&length.to_le_bytes());
-        let start = bytes.len();
-        bytes.resize(start + length as usize, 0);
-        env.cpu
-            .read(pointer, &mut bytes[start..])
-            .map_err(|_| status::ACCESS_VIOLATION)?;
+        bytes.extend(read_bytes(env, pointer, length)?);
     }
     bytes.resize(bytes.len().next_multiple_of(2), 0);
     Ok(bytes)
 }
 
 /// NtSetInformationObject(handle, class, info, length)
-pub fn set(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
+pub fn set<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        if args[1] != 4 {
+        if args[1] as u32 != 4 {
             return Err(status::NOT_IMPLEMENTED.into());
         }
-        if args[3] < 2 {
+        if (args[3] as u32) < 2 {
             return Err(0xc000_0206.into());
         }
         let mut bytes = [0; 2];
-        env.cpu
-            .read(args[2], &mut bytes)
-            .map_err(|_| status::ACCESS_VIOLATION)?;
+        env.load(args[2], &mut bytes)?;
         let mut request = crate::protocol::SetHandleInfoRequest {
-            handle: args[0],
+            handle: args[0] as u32,
             flags: i32::from(bytes[0] != 0) | (i32::from(bytes[1] != 0) << 1),
             mask: 3,
             ..Default::default()
@@ -559,80 +621,73 @@ pub fn set(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
 }
 
 /// NtCreateDirectoryObject(*handle, access, *attributes)
-pub fn create_directory(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
+pub fn create_directory<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        write_u32(env, args[0], 0)?;
-        let attr = if args[2] == 0 {
-            Vec::new()
-        } else {
-            Attributes::read(env, args[2])?.wire()
-        };
+        write_handle(env, args[0], 0)?;
+        let attr = Attributes::wire_at(env, args[2])?;
         let mut request = crate::protocol::CreateDirectoryRequest {
-            access: args[1],
+            access: args[1] as u32,
             ..Default::default()
         };
         let (reply, _) = crate::server::request(env, &mut request, &[&attr], &mut [])?;
-        write_u32(env, args[0], reply.handle)?;
+        write_handle(env, args[0], reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtCreateSymbolicLinkObject(*handle, access, *attributes, *target)
-pub fn create_symlink(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
+pub fn create_symlink<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        write_u32(env, args[0], 0)?;
-        if read_u32(env, args[3])? >> 16 == 0 {
+        write_handle(env, args[0], 0)?;
+        let (_, maximum, buffer) = unicode_string(env, args[3])?;
+        if maximum == 0 {
             return Err(status::INVALID_PARAMETER.into());
         }
-        if read_u32(env, args[3] + 4)? == 0 {
+        if buffer == 0 {
             return Err(status::ACCESS_VIOLATION.into());
         }
-        let attr = if args[2] == 0 {
-            Vec::new()
-        } else {
-            Attributes::read(env, args[2])?.wire()
-        };
+        let attr = Attributes::wire_at(env, args[2])?;
         let target: Vec<u8> = read_unicode_string(env, args[3])?
             .iter()
             .flat_map(|unit| unit.to_le_bytes())
             .collect();
         let mut request = crate::protocol::CreateSymlinkRequest {
-            access: args[1],
+            access: args[1] as u32,
             ..Default::default()
         };
         let (reply, _) = crate::server::request(env, &mut request, &[&attr, &target], &mut [])?;
-        write_u32(env, args[0], reply.handle)?;
+        write_handle(env, args[0], reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtOpenSymbolicLinkObject(*handle, access, *attributes)
-pub fn open_symlink(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
+pub fn open_symlink<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
-        write_u32(env, args[0], 0)?;
-        let attr = crate::sync::open_attributes(env, args[2])?;
+        write_handle(env, args[0], 0)?;
+        let attr = Attributes::read_open(env, args[2])?;
         let mut request = crate::protocol::OpenSymlinkRequest {
-            access: args[1],
+            access: args[1] as u32,
             attributes: attr.attributes,
             rootdir: attr.root,
             ..Default::default()
         };
         let (reply, _) = crate::server::request(env, &mut request, &[&attr.name_bytes()], &mut [])?;
-        write_u32(env, args[0], reply.handle)?;
+        write_handle(env, args[0], reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// NtQuerySymbolicLinkObject(handle, *target, *length)
-pub fn query_symlink(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
+pub fn query_symlink<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
         if args[1] == 0 {
             return Err(status::ACCESS_VIOLATION.into());
         }
-        let maximum = read_u32(env, args[1])? >> 16;
+        let (_, maximum, output) = unicode_string(env, args[1])?;
         let mut bytes = vec![0; maximum.saturating_sub(2) as usize];
         let mut request = crate::protocol::QuerySymlinkRequest {
-            handle: args[0],
+            handle: args[0] as u32,
             ..Default::default()
         };
         let (reply, size) = crate::server::request(env, &mut request, &[], &mut bytes)?;
@@ -640,9 +695,8 @@ pub fn query_symlink(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
             write_u32(env, args[2], reply.total + 2)?;
         }
         status::check(reply.header.error)?;
-        let output = read_u32(env, args[1] + 4)?;
         write_bytes(env, output, &bytes[..size])?;
-        write_bytes(env, output + size as u32, &[0; 2])?;
+        write_bytes(env, output + size as u64, &[0; 2])?;
         write_bytes(env, args[1], &(size as u16).to_le_bytes())?;
         Ok(())
     })())
@@ -655,7 +709,7 @@ pub fn access_check(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
             return Err(status::ACCESS_VIOLATION.into());
         }
         let length = read_u32(env, args[5])?;
-        let sd = security_descriptor(env, args[0])?;
+        let sd = security_descriptor(env, args[0].into())?;
         let mut request = crate::protocol::AccessCheckRequest {
             handle: args[1],
             desired_access: args[2],
@@ -745,7 +799,7 @@ pub fn set_security(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
         if args[2] == 0 {
             return Err(status::ACCESS_VIOLATION.into());
         }
-        let mut sd = security_descriptor(env, args[2])?;
+        let mut sd = security_descriptor(env, args[2].into())?;
         if (args[1] & 1 != 0 && sd[4..8] == [0; 4]) || (args[1] & 2 != 0 && sd[8..12] == [0; 4]) {
             return Err(0xc000_0079.into());
         }

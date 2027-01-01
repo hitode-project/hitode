@@ -6,12 +6,19 @@ use std::time::Instant;
 /// Explicit virtual TSC frequency. This is not a host CPU speed claim.
 pub const TSC_FREQ: u64 = 1_000_000_000;
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counter {
     origin: Option<Instant>,
     last: Option<u64>,
 }
 impl Counter {
+    pub const fn new() -> Self {
+        Self {
+            origin: None,
+            last: None,
+        }
+    }
+
     pub fn read(&mut self, guest_time_us: Option<u64>) -> u64 {
         let sample = match guest_time_us {
             Some(us) => us.wrapping_mul(TSC_FREQ / 1_000_000),
@@ -31,6 +38,11 @@ impl Counter {
         };
         self.last = Some(value);
         value
+    }
+
+    #[cfg(test)]
+    pub fn seed_last(&mut self, value: u64) {
+        self.last = Some(value);
     }
 }
 

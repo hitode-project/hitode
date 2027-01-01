@@ -31,6 +31,8 @@ Windows behavior is measured on Windows 11 with the ACP and locale under test.
 
 Required host text services follow WINE-UNIX-6 in interpreted and translated execution.
 
+On AMD64, Wine Mono 10.4.1's `SHA256Managed` can use the host SHA-256 implementation for a block-aligned prefix. The owner checks the complete `mscorlib` image and both JIT bodies with relocated operands masked. It watches the full bodies for changes and verifies the managed round constants on each batch. Each batch reads the guest input and updates the chaining state, byte count and input range. It also writes the last block and its expanded words to Mono's scratch arrays. Mono owns partial blocks, padding and the digest. Bounded stepping, a pending safepoint or an unmatched layout keeps the guest implementation.
+
 ### NAT-BODY-2 Performance counter body
 
 **Rule**: Bodies of `kernelbase.dll!QueryPerformanceCounter`, `ntdll.dll!RtlQueryPerformanceCounter` and `ntdll.dll!NtQueryPerformanceCounter` MUST use the system call's counter computation and machine clock. They MUST write the counter and return what Windows returns. Inaccessible outputs MUST produce the status or exception Windows produces.
@@ -69,6 +71,8 @@ After copy_rect, blend_rects or convert_to completes, it also keeps a text recor
 
 **Rule**: Hot functions that complete without waits, thread switches or guest calls MUST bind as direct bodies under A64-CALL-2. Service bodies MAY change host state, such as server objects, queues and file positions, but MUST NOT read guest registers or schedule threads. Each binding MUST declare its calling convention, argument bytes and result registers.
 **Verification**: Test
+
+On AMD64, consecutive direct bodies retain the running thread and its quantum. In real time, a queue-backed `NtUserGetKeyState` and a single-output `NtQueryPerformanceCounter` can return directly. A missing queue takes the original entry. Counter reads that need a wait or a tracked write take the ordinary system call. Command recording counts as work before the next clock read. Reentry checks the remaining deadline and frontend interrupt. Calls that write to tracked section views still take the guest path. Only bindings that take an argument in R8 use it as a length when checking views and recording progress. The identified AMD64 `ntdll` copy entry also serves calls from within the module. Large fills, disjoint copies and backward copies can leave a shorter prefix at the same thunk between scheduling checks.
 
 | Group | Service functions |
 |---|---|
@@ -167,6 +171,10 @@ The Media Foundation front associates resolved sources with their streams throug
 ## Static codec kernels
 
 Static Vorbis, Theora, Ogg, and zlib bindings run on the Wine stack.
+
+On AMD64 the Theora binding recognizes initialization, packet decoding and cleanup together. Only direct calls in read-only executable pages are eligible. The guest owns its allocations and controls. Native packets update padded reference planes so that guest callbacks and postprocessing can resume in the guest decoder.
+Packet run-ahead on AMD64 observes direct calls to libogg's packet output, which a scan finds by its accesses to the public stream and packet structures.
+The packet number of the stream shows which packets follow, so an application that was not observed, or that only peeks, decodes synchronously.
 Device decoding follows [device.md](device.md).
 
 ### CODEC-MAP-1 Image binding
@@ -190,7 +198,7 @@ A decoder MUST return to guest code when the admission does not cover its first 
 ### CODEC-CALL-3 Packet run-ahead
 
 **Rule**: A predictor MUST read only complete packets from a stream paired by an observed packet output and decoder input.
-File prediction MUST follow accepted pages linked to contiguous ranges of observed file reads.
+File prediction MUST follow accepted pages linked to contiguous ranges of observed file reads. On AMD64 the serial and sequence numbers in the stream state identify the last accepted page.
 Workers MUST use positioned reads and validate Ogg page CRCs before staging file packets of the paired stream.
 Each decoder MUST stage at most three packets. Each file predictor MUST bound its page buffer and release it with the decoder.
 Workers MUST stage results in host storage without changing committed decoder state.
@@ -220,6 +228,7 @@ Every build of a library keeps its constant tables and messages. They only selec
 ### CODEC-MODULE-1 Shipped Vorbisfile modules
 
 **Rule**: Wine MUST bind admitted shipped `vorbisfile.dll` exports to host thunks while preserving names, ordinals, original code, and loader lifetime. Admission MUST retain the provider's ordinal-layout, static-import, delay-import, and dynamic-symbol checks through Wine's file namespace. Guest mode and rejected modules MUST retain guest execution.
+AMD64 modules MUST use the same checks and decoder. They bind by export name, since the linker numbers them, and use the 64-bit layouts of the public structures.
 **Verification**: Test
 **Basis**: DEV-AUDIO-3
 

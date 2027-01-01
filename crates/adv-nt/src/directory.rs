@@ -18,6 +18,8 @@ use adv_pe::{ImportName, Pe};
 use iced_x86::{Code, Decoder, DecoderOptions};
 
 use crate::file::basic_information;
+use crate::file::write_information;
+use crate::host::{Caller, Host, Reply};
 use crate::object::{read_unicode_string, write_bytes, write_u32};
 use crate::server;
 use crate::status::{self, Error, Status};
@@ -203,8 +205,8 @@ struct Listing {
 }
 
 /// Forgets the listing of `handle`, which is closing.
-pub fn forget(env: &mut Env<'_>, handle: u32) {
-    if let Some(listings) = env.ext.try_get_mut::<Listings>() {
+pub fn forget(env: &mut impl Caller, handle: u32) {
+    if let Some(listings) = env.ext_mut().try_get_mut::<Listings>() {
         listings.0.remove(&handle);
     }
 }
@@ -243,12 +245,12 @@ fn listing_for<'a>(
 
 /// NtQueryDirectoryFile(handle, event, apc, apc_context, *io, *buffer,
 /// length, class, single_entry, *mask, restart_scan)
-pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[
         handle,
         event,
         apc,
-        _,
+        _context,
         io,
         buffer,
         length,
@@ -260,6 +262,10 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     else {
         unreachable!()
     };
+    let [handle, event, length, class] = [handle, event, length, class].map(|arg| arg as u32);
+    if env.is_64() && apc != 0 {
+        return status::done(status::NOT_SUPPORTED);
+    }
     // NT BOOLEAN arguments occupy a stack word, but only its low byte is defined.
     let single = single as u8 != 0;
     let restart = restart as u8 != 0;
@@ -296,7 +302,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             mask => Some(read_unicode_string(env, mask)?).filter(|mask| !mask.is_empty()),
         };
 
-        let listings = &mut env.ext.get_or_default::<Listings>().0;
+        let listings = &mut env.ext_mut().get_or_default::<Listings>().0;
         let listing = listing_for(
             listings,
             &mounts,
@@ -372,7 +378,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         write_bytes(env, buffer, &bytes)?;
         write_u32(env, io, result)?;
-        write_u32(env, io + 4, bytes.len() as u32)?;
+        write_information(env, io, bytes.len() as u32)?;
         match result {
             status::SUCCESS => Ok(()),
             result => Err(result.into()),

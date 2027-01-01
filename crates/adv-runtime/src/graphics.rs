@@ -1,7 +1,7 @@
 //! The process surface store, its guest memory adapter and frame accounting.
 use adv_cpu::backend::{Backend, Guest, Prot};
 use adv_device::surface::{MemoryOperations, MemoryView, SurfaceStore};
-use adv_machine::{Env, Machine, Outcome};
+use adv_machine::{Env, Machine, Outcome, ServiceEnv, ServiceOutcome};
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,32 @@ pub(crate) fn install_store<B: Backend>(
     machine.ext.insert(RunControl::default());
     Ok(())
 }
+
+/// The process surface store and frame accounting for a pure 64-bit process.
+/// DirectDraw replaces the empty placeholder arena with a real `Vm64` storage
+/// range on its first software-surface allocation.
+pub(crate) fn install_store64(
+    ext: &mut adv_machine::Ext,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    adv_device::surface::size(width, height)?;
+    if ext.try_get::<SurfaceStore>().is_some() {
+        return Err("the process surface store is already installed".into());
+    }
+    let snapshot = Snapshot {
+        width,
+        height,
+        bgra: vec![0; width as usize * height as usize * 4],
+        frames: 0,
+        ..Default::default()
+    };
+    ext.insert(SurfaceStore::new_wide(
+        width, height, 0x1000, 0x1000, snapshot,
+    )?);
+    ext.insert(RunControl::default());
+    Ok(())
+}
 #[derive(Default)]
 /// Frame accounting of a run, updated by every presentation.
 pub(crate) struct RunControl {
@@ -82,7 +108,24 @@ pub(crate) struct RunControl {
 pub(crate) fn frame_completed(env: &mut Env<'_>, serial: u64) -> Option<Outcome> {
     env.sys.frame = serial as u32;
     env.sys.complete_frame();
-    let control = env.ext.get_mut::<RunControl>();
+    record_frame_control(env.ext, serial).then_some(Outcome::ExitProcess(0))
+}
+
+pub(crate) fn frame_completed_service(
+    env: &mut ServiceEnv<'_>,
+    serial: u64,
+) -> Option<ServiceOutcome> {
+    env.services.frame = serial as u32;
+    if env.is_64() {
+        env.services.complete_frame_accounting(env.context);
+    } else {
+        env.services.note_frame_completed();
+    }
+    record_frame_control(env.ext, serial).then_some(ServiceOutcome::ExitProcess(0))
+}
+
+fn record_frame_control(ext: &mut adv_machine::Ext, serial: u64) -> bool {
+    let control = ext.get_mut::<RunControl>();
     let now = Instant::now();
     control.first_frame.get_or_insert(now);
     if control.frame_timing
@@ -91,8 +134,5 @@ pub(crate) fn frame_completed(env: &mut Env<'_>, serial: u64) -> Option<Outcome>
         control.frame_intervals.push(now.duration_since(last));
     }
     control.last_frame = Some(now);
-    control
-        .frame_limit
-        .filter(|&limit| serial >= limit)
-        .map(|_| Outcome::ExitProcess(0))
+    control.frame_limit.is_some_and(|limit| serial >= limit)
 }

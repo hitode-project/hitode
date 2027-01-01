@@ -9,7 +9,10 @@ use adv_gpu::{
 };
 use std::{
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 pub(super) const PAGE_BYTES: u64 = 8 << 20;
@@ -80,6 +83,7 @@ impl Pool {
             block: Some(block),
             class,
             free: self.free.clone(),
+            gpu_written: AtomicBool::new(false),
         })
     }
 }
@@ -88,6 +92,8 @@ struct Allocation {
     block: Option<Block>,
     class: usize,
     free: Arc<Free>,
+    /// A recorded GPU write makes the mapping no longer the known content.
+    gpu_written: AtomicBool,
 }
 
 impl Drop for Allocation {
@@ -107,6 +113,36 @@ impl UniformWindow {
         Self {
             allocation: self.allocation.clone(),
             range: self.range.start + range.start..self.range.start + range.end,
+        }
+    }
+
+    /// Record that a GPU command writes this window.
+    pub fn mark_gpu_written(&self) {
+        self.allocation.gpu_written.store(true, Relaxed);
+    }
+
+    /// The bytes the CPU stored, unless a GPU command writes the allocation.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        if self.allocation.gpu_written.load(Relaxed) {
+            return None;
+        }
+        let slice = self.binding();
+        let mapping = slice.buffer.mapped().unwrap().cast::<u8>();
+        // SAFETY: The lease keeps the block from being written again, and no
+        // GPU command writes it. `uniform_window` initialized the range.
+        Some(unsafe {
+            std::slice::from_raw_parts(
+                mapping.as_ptr().add(slice.offset as usize),
+                slice.size as usize,
+            )
+        })
+    }
+
+    /// Whether both windows hold the same known bytes.
+    fn same_bytes(&self, other: &Self) -> bool {
+        match (self.bytes(), other.bytes()) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b) || a == b,
+            _ => false,
         }
     }
 
@@ -156,6 +192,24 @@ impl From<BufferRange> for BufferWindow {
 }
 
 impl BufferWindow {
+    /// The bytes the CPU stored, when it stored all of them.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Uniform(window) | Self::Captured(CapturedWindow(window)) => window.bytes(),
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Whether both name the same native range, or hold the same known bytes.
+    pub fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Native(a), Self::Native(b)) => a.same_range(b),
+            (Self::Uniform(a), Self::Uniform(b)) => a.same_bytes(b),
+            (Self::Captured(a), Self::Captured(b)) => a.0.same_bytes(&b.0),
+            _ => false,
+        }
+    }
+
     pub(super) fn binding(&self) -> BufferSlice<'_> {
         match self {
             Self::Native(range) => range.buffer.slice(range.range.clone()),

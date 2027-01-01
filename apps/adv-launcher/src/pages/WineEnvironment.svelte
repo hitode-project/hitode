@@ -5,9 +5,11 @@
   import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { call } from "../lib/bridge";
+  import { gameStorage, type InstalledComponent } from "../lib/game-storage.svelte";
   import { revealDrive } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { componentName } from "../lib/redist";
   import { storageSize } from "../lib/storage";
   import { wineEnv, type WineCleanupTarget } from "../lib/wine-env.svelte";
 
@@ -24,7 +26,7 @@
     {
       id: "temp",
       title: "临时文件",
-      desc: "清理安装器与程序残留的 windows/temp、users/*/Temp 及临时挂载目录",
+      desc: "清理安装器与程序残留的 windows/temp、users/*/Temp、临时挂载目录，以及旧版本环境升级时留下的备份",
       badge: "安全",
       badgeKind: "safe",
     },
@@ -71,6 +73,11 @@
   const status = $derived(wineEnv.status);
   /** Font files in drive C:'s Fonts folder; every game installs them at its start. */
   let driveFonts = $state(0);
+  const COMPONENT_USES: Record<string, string> = {
+    "wine-mono": "运行 .NET 程序",
+    "wine-x64": "运行 64 位游戏；卸载后保留 C 盘和存档",
+  };
+  const components = $derived(gameStorage.summary?.components ?? []);
 
   function bytesFor(id: WineCleanupTarget): number {
     if (!status) return 0;
@@ -104,6 +111,8 @@
     loading = true;
     void call<unknown[]>("drive_fonts", {}, [])
       .then((files) => { if (active) driveFonts = files.length; })
+      .catch((error) => { if (active) problem = String(error); });
+    void gameStorage.refreshSummary()
       .catch((error) => { if (active) problem = String(error); });
     void wineEnv.refresh()
       .catch((error) => {
@@ -202,6 +211,21 @@
     }
   }
 
+  async function uninstall(component: InstalledComponent) {
+    if (busy) return;
+    busy = true;
+    problem = "";
+    notice = "";
+    try {
+      await gameStorage.removeComponent(component.id);
+      notice = t("已卸载 {0}，释放 {1}。需要时可以重新安装。", componentName(component.id), storageSize(component.bytes));
+    } catch (error) {
+      problem = String(error);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function restartNow() {
     if (busy) return;
     problem = "";
@@ -229,6 +253,17 @@
       </span>
       <button class="quiet" disabled={busy} onclick={openFonts}>{t("打开")}</button>
     </div>
+    {#each components as component (component.id)}
+      {@const name = componentName(component.id)}
+      <div class="fonts">
+        <span class="info">
+          <span class="head"><strong>{name} {component.version}</strong></span>
+          <span class="desc">{t(COMPONENT_USES[component.id] ?? "按需安装的运行库")}</span>
+        </span>
+        <span class="size">{storageSize(component.bytes)}</span>
+        <button class="quiet" disabled={busy} aria-label={t("卸载 {0}", name)} onclick={() => void uninstall(component)}>{t("卸载")}</button>
+      </div>
+    {/each}
 
     {#if status.pendingReset.length}
       <section class="pending">

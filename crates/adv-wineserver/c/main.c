@@ -25,6 +25,8 @@ int foreground = 1;
 timeout_t master_socket_timeout = 3 * -TICKS_PER_SEC;
 const char *server_argv0 = "wineserver";
 
+extern void hitode_init_machines(void);
+
 /* Runs the server until the last client leaves; the same order as main(). */
 int hitode_server_main( int debug )
 {
@@ -35,14 +37,8 @@ int hitode_server_main( int debug )
     init_memory();
     init_directories( load_intl_file() );
     init_threading();
+    hitode_init_machines();
     init_registry();
-    /* The server derives its machines from the host CPU. Hitode's guests are
-     * i386 on every host, so the server takes the state an i386 build has
-     * with a 32-bit prefix; init_registry() reads the machines only to mark
-     * WoW registry keys, which a single machine does not have. */
-    supported_machines[0] = IMAGE_FILE_MACHINE_I386;
-    supported_machines_count = 1;
-    native_machine = IMAGE_FILE_MACHINE_I386;
     main_loop();
     return 0;
 }

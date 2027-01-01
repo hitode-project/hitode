@@ -8,9 +8,9 @@ pub(super) struct Sound {
 
 pub(super) fn pump(env: &mut Env<'_>) {
     if let Some((handle, event, asynchronous)) = env.ext.get::<Sound>().current
-        && wave::sound_finished(env, handle)
+        && wave::sound_finished(env.ext, handle)
     {
-        wave::discard_sound(env, handle);
+        env.with_service_env(|env| wave::discard_sound(env, handle));
         env.ext.get_mut::<Sound>().current = None;
         env.sys.set_event(event);
         if asynchronous {
@@ -20,7 +20,7 @@ pub(super) fn pump(env: &mut Env<'_>) {
 }
 fn stop(env: &mut Env<'_>) {
     if let Some((handle, event, asynchronous)) = env.ext.get_mut::<Sound>().current.take() {
-        wave::discard_sound(env, handle);
+        env.with_service_env(|env| wave::discard_sound(env, handle));
         env.sys.set_event(event);
         if asynchronous {
             env.sys.objects.close(event);
@@ -227,7 +227,8 @@ fn play(env: &mut Env<'_>, bytes: Vec<u8>, flags: u32) -> Outcome {
 }
 fn play_pcm(env: &mut Env<'_>, format: wave::Format, bytes: &[u8], flags: u32) -> Outcome {
     let length = bytes.len() / usize::from(format.align) * usize::from(format.align);
-    let handle = wave::play_sound(env, format, &bytes[..length], flags & 9 == 9);
+    let handle =
+        env.with_service_env(|env| wave::play_sound(env, format, &bytes[..length], flags & 9 == 9));
     let event = env.sys.objects.insert(Object::Event {
         manual_reset: true,
         signaled: false,

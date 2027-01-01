@@ -140,51 +140,69 @@ pub struct Resize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use crate::pacing::PresentQueue;
+use adv_abi::com::Iid;
 use adv_abi::types::{DXGI_MODE_DESC, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};
-use adv_abi::{Env, Outcome, com::Iid};
-use adv_machine::{Ext, Objects};
+use adv_machine::{Ext, Objects, ServiceContinuation, ServiceEnv, ServiceOutcome};
 
 /// The device front owns back-buffer objects and performs recorded presentation.
 pub trait Buffers: Sync {
-    fn identity(&self, env: &Env<'_>, device: u32) -> Result<u32, Error>;
-    fn adapter(&self, env: &Env<'_>, device: u32) -> Result<super::caps::Adapter, Error>;
-    fn validate_device(&self, env: &Env<'_>, device: u32) -> Result<(), Error> {
+    fn identity(&self, env: &ServiceEnv<'_>, device: u32) -> Result<u32, Error>;
+    fn adapter(&self, env: &ServiceEnv<'_>, device: u32) -> Result<super::caps::Adapter, Error>;
+    fn validate_device(&self, env: &ServiceEnv<'_>, device: u32) -> Result<(), Error> {
         self.identity(env, device).map(|_| ())
     }
-    fn surface_owner(&self, env: &Env<'_>, pointer: u32) -> Result<(u32, u32), Error>;
-    fn scanout(&self, env: &mut Env<'_>, surface: u32, serial: u64) -> Result<Option<u64>, Error>;
+    fn surface_owner(&self, env: &ServiceEnv<'_>, pointer: u32) -> Result<(u32, u32), Error>;
+    fn scanout(
+        &self,
+        env: &mut ServiceEnv<'_>,
+        surface: u32,
+        serial: u64,
+    ) -> Result<Option<u64>, Error>;
     #[cfg(feature = "gpu")]
-    fn capture(&self, env: &mut Env<'_>) -> Result<adv_device::frame::Waker, Error>;
+    fn capture(&self, env: &mut ServiceEnv<'_>) -> Result<adv_device::frame::Waker, Error>;
     #[cfg(feature = "gpu")]
-    fn copy_display(&self, env: &mut Env<'_>, surface: u32) -> Result<(), Error>;
+    fn copy_display(&self, env: &mut ServiceEnv<'_>, surface: u32) -> Result<(), Error>;
     #[cfg(feature = "gpu")]
     fn desktop_resource(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         device: u32,
         mode: DXGI_MODE_DESC,
         frame: &adv_device::frame::Captured,
     ) -> Result<u32, Error>;
     fn caps<'a>(&self, ext: &'a Ext) -> Result<&'a Caps, Error>;
-    fn drop_device_ref(&self, env: &mut Env<'_>, device: u32);
-    fn retain_device(&self, env: &mut Env<'_>, device: u32) -> Result<(), Error>;
+    fn drop_device_ref(&self, env: &mut ServiceEnv<'_>, device: u32);
+    fn retain_device(&self, env: &mut ServiceEnv<'_>, device: u32) -> Result<(), Error>;
     fn create(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         device: u32,
         desc: DXGI_SWAP_CHAIN_DESC1,
     ) -> Result<Vec<u32>, Error>;
-    fn query(&self, env: &mut Env<'_>, pointer: u32, iid: Iid) -> Result<u32, Error>;
-    fn referenced(&self, env: &Env<'_>, pointer: u32) -> bool;
+    fn query(&self, env: &mut ServiceEnv<'_>, pointer: u32, iid: Iid) -> Result<u32, Error>;
+    fn referenced(&self, env: &ServiceEnv<'_>, pointer: u32) -> bool;
     /// Drops the device's immediate context bindings of these buffers.
-    fn unbind(&self, env: &mut Env<'_>, device: u32, buffers: &[u32], interfaces: &mut Vec<u32>);
-    fn release(&self, env: &mut Env<'_>, pointer: u32, interfaces: &mut Vec<u32>);
+    fn unbind(
+        &self,
+        env: &mut ServiceEnv<'_>,
+        device: u32,
+        buffers: &[u32],
+        interfaces: &mut Vec<u32>,
+        interfaces64: &mut Vec<u64>,
+    );
+    fn release(
+        &self,
+        env: &mut ServiceEnv<'_>,
+        pointer: u32,
+        interfaces: &mut Vec<u32>,
+        interfaces64: &mut Vec<u64>,
+    );
     fn present(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         resource: u32,
         size: [u32; 2],
         serial: u64,
@@ -192,7 +210,11 @@ pub trait Buffers: Sync {
         composition: bool,
     ) -> Result<(bool, Option<u64>), Error>;
     /// How text records (WINE-UNIX-8) name a buffer's pixels, if they can.
-    fn text_store(&self, env: &Env<'_>, buffer: u32) -> Option<adv_machine::text_records::Store> {
+    fn text_store(
+        &self,
+        env: &ServiceEnv<'_>,
+        buffer: u32,
+    ) -> Option<adv_machine::text_records::Store> {
         let _ = (env, buffer);
         None
     }
@@ -201,17 +223,22 @@ pub trait Buffers: Sync {
     #[cfg(feature = "gpu")]
     fn wait_for_present(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         generation: u64,
-        then: adv_machine::Continuation,
-    ) -> Outcome;
-    fn latency(&self, env: &Env<'_>, device: u32) -> u32;
-    fn shared_adapter(&self, env: &Env<'_>, handle: u32) -> Result<super::caps::Adapter, Error>;
-    fn output(&self, env: &mut Env<'_>, device: u32) -> Result<u32, Error>;
+        then: ServiceContinuation,
+    ) -> ServiceOutcome;
+    fn latency(&self, env: &ServiceEnv<'_>, device: u32) -> u32;
+    fn shared_adapter(
+        &self,
+        env: &ServiceEnv<'_>,
+        handle: u32,
+    ) -> Result<super::caps::Adapter, Error>;
+    fn output(&self, env: &mut ServiceEnv<'_>, device: u32) -> Result<u32, Error>;
 }
 
-pub type ResizeWindow = fn(&mut Env<'_>, u32, DXGI_MODE_DESC, adv_machine::Continuation) -> Outcome;
-pub type FrameCompleted = fn(&mut Env<'_>, u32, u64) -> Option<Outcome>;
+pub type ResizeWindow =
+    fn(&mut ServiceEnv<'_>, u32, DXGI_MODE_DESC, ServiceContinuation) -> ServiceOutcome;
+pub type FrameCompleted = fn(&mut ServiceEnv<'_>, u32, u64) -> Option<ServiceOutcome>;
 
 pub struct Services {
     pub reported_build: u32,
@@ -240,7 +267,13 @@ pub(super) struct Chain {
 }
 
 impl Chain {
-    pub fn destroy(self, env: &mut Env<'_>, pointer: u32, interfaces: &mut Vec<u32>) {
+    pub fn destroy(
+        self,
+        env: &mut ServiceEnv<'_>,
+        pointer: u32,
+        interfaces: &mut Vec<u32>,
+        interfaces64: &mut Vec<u64>,
+    ) {
         if self.window != 0
             && let std::collections::btree_map::Entry::Occupied(mut entry) = env
                 .ext
@@ -254,11 +287,11 @@ impl Chain {
             }
         }
         if self.waitable != 0 {
-            env.sys.objects.close(self.waitable);
+            env.services.objects.close(self.waitable);
         }
         let backend = env.ext.get::<Services>().buffers;
         for buffer in self.buffers {
-            backend.release(env, buffer, interfaces);
+            backend.release(env, buffer, interfaces, interfaces64);
         }
         interfaces.push(self.device);
         if self.target != 0 {

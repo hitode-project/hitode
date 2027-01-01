@@ -85,7 +85,13 @@ impl Table {
 static TABLES: LazyLock<Mutex<HashMap<PathBuf, Option<Arc<Table>>>>> =
     LazyLock::new(Default::default);
 
-fn load(path: &Path) -> Option<Arc<Table>> {
+/// Read the tables again, as their installation may have changed. Requires that
+/// no process runs on it.
+pub fn forget_tables() {
+    TABLES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+pub(crate) fn load(path: &Path) -> Option<Arc<Table>> {
     let mut tables = TABLES.lock().unwrap_or_else(|p| p.into_inner());
     tables
         .entry(path.to_owned())

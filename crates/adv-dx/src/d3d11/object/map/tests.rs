@@ -119,7 +119,7 @@ fn dynamic_maps_share_one_guest_shadow_and_staging_transfers_only_stale_data() {
             .map(0, mode, 0, true, |_, _, _| unreachable!())
             .unwrap();
         assert_eq!(
-            (result.pData, result.RowPitch, result.DepthPitch),
+            (result.data, result.row_pitch, result.depth_pitch),
             (0x20000, 64, 64)
         );
     }
@@ -149,7 +149,7 @@ fn dynamic_maps_share_one_guest_shadow_and_staging_transfers_only_stale_data() {
         })
         .unwrap();
     assert_eq!(
-        (result.pData, result.RowPitch, result.DepthPitch),
+        (result.data, result.row_pitch, result.depth_pitch),
         (0x30000, 128, 2048)
     );
     assert_eq!(downloaded, uploaded);

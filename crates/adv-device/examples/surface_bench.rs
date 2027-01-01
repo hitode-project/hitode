@@ -96,7 +96,7 @@ fn main() {
             frames,
         );
         assert_eq!(
-            memory.read(surfaces[dst].pixels, 2).unwrap().as_ref(),
+            memory.read_wide(surfaces[dst].pixels, 2).unwrap().as_ref(),
             &[0x1f, 0xf8]
         );
         println!("bgra_to_565,{w}x{h},{ms:.4},{allocations}");
@@ -113,7 +113,7 @@ fn main() {
             frames,
         );
         assert_eq!(
-            memory.read(surfaces[dst].pixels, 2).unwrap().as_ref(),
+            memory.read_wide(surfaces[dst].pixels, 2).unwrap().as_ref(),
             &[0x1f, 0xf8]
         );
         println!("scale_bgra_to_565,{w}x{h},{ms:.4},{allocations}");

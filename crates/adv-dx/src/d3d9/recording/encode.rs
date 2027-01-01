@@ -224,7 +224,7 @@ fn gather(f: &mut Recording) {
     }
 }
 
-pub(super) fn run(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> {
+pub(super) fn run(env: &mut ServiceEnv<'_>, owner: Id) -> Result<bool, Error> {
     let f = frame(env, owner);
     // A run with finished scissors keeps its members.
     if f.core.cursor.scissors == 0 {

@@ -1,7 +1,8 @@
 /* Authored XAudio2 graph, buffer, callback and fallback checks. No windows.
  * Build: i686-w64-mingw32-gcc -O2 -Wall -DVERSION=7 xaudio2.c -o xaudio27.exe -lole32 -luuid
  * Build: i686-w64-mingw32-gcc -O2 -Wall -DVERSION=8 xaudio2.c -o xaudio28.exe -lole32 -luuid
- * Build: i686-w64-mingw32-gcc -O2 -Wall -DVERSION=9 xaudio2.c -o xaudio29.exe -lole32 -luuid */
+ * Build: i686-w64-mingw32-gcc -O2 -Wall -DVERSION=9 xaudio2.c -o xaudio29.exe -lole32 -luuid
+ * tests/win64_audio.rs builds the AMD64 programs. */
 #define COBJMACROS
 #include <windows.h>
 #include <xaudio2.h>
@@ -119,6 +120,58 @@ static void play(void *engine,IXAudio2SubmixVoice *submix,BOOL floating) {
     IXAudio2SourceVoice_DestroyVoice(voice);
 }
 
+/* XAUDIO2FX_REVERB_PARAMETERS as Wine reads it. 2.9 adds SideDelay. */
+struct __attribute__((packed)) reverb_parameters {
+    float wet_dry_mix;
+    UINT32 reflections_delay;
+    BYTE delays_and_equalizer[VERSION == 9 ? 13 : 12];
+    float room_filter[3], reflections_gain, reverb_gain, decay_time, density, room_size;
+};
+
+/* Structures and pointer arguments that no played voice depends on. */
+static void check_parameters(void *engine, IXAudio2SubmixVoice *submix) {
+    WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0};
+    float matrix[4] = {0.5f, 0.25f, 0.125f, 0.75f}, seen[4] = {0}, volumes[2] = {0.5f, 0.25f};
+    XAUDIO2_SEND_DESCRIPTOR send = {0, (IXAudio2Voice *)submix};
+    XAUDIO2_VOICE_SENDS sends = {1, &send};
+    struct reverb_parameters set = {0}, seen_reverb;
+    XAUDIO2_EFFECT_DESCRIPTOR effect;
+    XAUDIO2_EFFECT_CHAIN chain = {1, &effect};
+    IXAudio2SourceVoice *voice;
+    IUnknown *reverb;
+    HRESULT hr;
+
+    check("parameter-source", source(engine, &voice, &format, NULL, NULL, NULL) == S_OK);
+    check("set-sends", IXAudio2SourceVoice_SetOutputVoices(voice, &sends) == S_OK);
+    check("set-matrix", IXAudio2SourceVoice_SetOutputMatrix(voice, (IXAudio2Voice *)submix, 2, 2, matrix, 0) == S_OK);
+    IXAudio2SourceVoice_GetOutputMatrix(voice, (IXAudio2Voice *)submix, 2, 2, seen);
+    check("get-matrix", !memcmp(matrix, seen, sizeof(matrix)));
+    check("set-volumes", IXAudio2SourceVoice_SetChannelVolumes(voice, 2, volumes, 0) == S_OK);
+    IXAudio2SourceVoice_GetChannelVolumes(voice, 2, seen);
+    check("get-volumes", !memcmp(volumes, seen, sizeof(volumes)));
+    if (VERSION == 7) {
+        static const GUID reverb7 = {0x6a93130e,0x1d53,0x41d1,{0xa9,0xcf,0xe7,0x58,0x80,0x0b,0xb1,0x79}};
+        hr = CoCreateInstance(&reverb7, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&reverb);
+    } else {
+        hr = ((HRESULT (WINAPI *)(IUnknown **))GetProcAddress(GetModuleHandleA(
+            VERSION == 8 ? "xaudio2_8.dll" : "xaudio2_9.dll"), "CreateAudioReverb"))(&reverb);
+    }
+    check("reverb", hr == S_OK);
+    effect.pEffect = reverb;
+    effect.InitialState = TRUE;
+    effect.OutputChannels = 2;
+    check("reverb-chain", IXAudio2SourceVoice_SetEffectChain(voice, &chain) == S_OK);
+    set.wet_dry_mix = 50.0f;
+    set.reflections_delay = 5;
+    set.room_size = 100.0f;
+    set.decay_time = 1.0f;
+    check("reverb-set", IXAudio2SourceVoice_SetEffectParameters(voice, 0, &set, sizeof(set), 0) == S_OK);
+    check("reverb-get", IXAudio2SourceVoice_GetEffectParameters(voice, 0, &seen_reverb, sizeof(seen_reverb)) == S_OK);
+    check("clear-chain", IXAudio2SourceVoice_SetEffectChain(voice, NULL) == S_OK);
+    IXAudio2SourceVoice_DestroyVoice(voice);
+    IUnknown_Release(reverb);
+}
+
 static void play_looping_pcm(void *engine) {
     enum { HALF = 8820 };
     static short pcm[HALF * 2];
@@ -169,7 +222,7 @@ int main(void) {
     WAVEFORMATEX format={WAVE_FORMAT_IEEE_FLOAT,1,44100,176400,4,32,0};
     static float samples[22050];XAUDIO2_BUFFER buffer={0};XAUDIO2_VOICE_STATE current;
     XAUDIO2_EFFECT_DESCRIPTOR effect;XAUDIO2_EFFECT_CHAIN chain={1,&effect};
-    float peak[1]={0},rms[1]={0};struct { float *peak, *rms; UINT32 channels; } levels={peak,rms,1};
+    float peak[1]={0},rms[1]={0};struct __attribute__((packed)) { float *peak, *rms; UINT32 channels; } levels={peak,rms,1};
     unsigned i;HRESULT hr;
     CoInitializeEx(NULL,COINIT_MULTITHREADED);completed=CreateEventA(NULL,FALSE,FALSE,NULL);
     dll=LoadLibraryA(VERSION==7?"xaudio2_7.dll":VERSION==8?"xaudio2_8.dll":"xaudio2_9.dll");check("module",dll!=NULL);
@@ -190,6 +243,7 @@ int main(void) {
     play(engine,submix,FALSE);play(engine,submix,TRUE);
     check("engine-passes",engine_starts>0 && engine_ends<=engine_starts);
     ((void (WINAPI *)(void *,IXAudio2EngineCallback *))entry(engine,slot(4)))(engine,&engine_callback);
+    check_parameters(engine,submix);
     play_looping_pcm(engine);
     if (VERSION==7) {
         check("meter-factory",((HRESULT (WINAPI *)(const GUID *,const GUID *,void **))GetProcAddress(dll,"DllGetClassObject"))(&meter7,&IID_IClassFactory,(void **)&factory)==S_OK);

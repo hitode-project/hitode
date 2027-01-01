@@ -2,19 +2,23 @@
 use crate::argument::CallError;
 use adv_abi::{GuestPtr, Registry, guest::check_range, win32};
 use adv_cpu::backend::{Backend, Guest, GuestExt, Prot};
+use adv_cpu::{Guest32, GuestMem};
 use adv_device::{AudioControl, AudioEvent, RingState, ring::RingConfig};
-use adv_machine::{Conv, Env, Machine, Objects, Outcome};
+use adv_machine::{Conv, Env, Machine, Objects, Outcome, ServiceEnv, WakePriority};
 use adv_os::Heaps;
 use adv_os::com::{Com, ComIdentity, QueryError};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Arc;
 
+mod calls;
 mod capture;
 mod effects;
 mod enumeration;
 mod spatial;
+mod win64;
 use spatial::{Deferred, Listener, Source, Vector};
+pub(crate) use win64::lookup as win64;
 
 const INVALID: u32 = 0x80070057;
 /// The largest secondary buffer Windows accepts.
@@ -148,6 +152,127 @@ const INTERFACES: [(&str, &[(&str, u8)]); 9] = [
     ("IDirectSoundFullDuplex", capture::DUPLEX),
     ("IDirectSoundFX", effects::EFFECT),
 ];
+/// Full method names for each table in [`INTERFACES`], used by Win64 [`ComArena64`].
+const WIN64_TABLES: [&[&str]; INTERFACES.len()] = [
+    &[
+        "IDirectSound8::QueryInterface",
+        "IDirectSound8::AddRef",
+        "IDirectSound8::Release",
+        "IDirectSound8::CreateSoundBuffer",
+        "IDirectSound8::GetCaps",
+        "IDirectSound8::DuplicateSoundBuffer",
+        "IDirectSound8::SetCooperativeLevel",
+        "IDirectSound8::Compact",
+        "IDirectSound8::GetSpeakerConfig",
+        "IDirectSound8::SetSpeakerConfig",
+        "IDirectSound8::Initialize",
+        "IDirectSound8::VerifyCertification",
+    ],
+    &[
+        "IDirectSoundBuffer8::QueryInterface",
+        "IDirectSoundBuffer8::AddRef",
+        "IDirectSoundBuffer8::Release",
+        "IDirectSoundBuffer8::GetCaps",
+        "IDirectSoundBuffer8::GetCurrentPosition",
+        "IDirectSoundBuffer8::GetFormat",
+        "IDirectSoundBuffer8::GetVolume",
+        "IDirectSoundBuffer8::GetPan",
+        "IDirectSoundBuffer8::GetFrequency",
+        "IDirectSoundBuffer8::GetStatus",
+        "IDirectSoundBuffer8::Initialize",
+        "IDirectSoundBuffer8::Lock",
+        "IDirectSoundBuffer8::Play",
+        "IDirectSoundBuffer8::SetCurrentPosition",
+        "IDirectSoundBuffer8::SetFormat",
+        "IDirectSoundBuffer8::SetVolume",
+        "IDirectSoundBuffer8::SetPan",
+        "IDirectSoundBuffer8::SetFrequency",
+        "IDirectSoundBuffer8::Stop",
+        "IDirectSoundBuffer8::Unlock",
+        "IDirectSoundBuffer8::Restore",
+        "IDirectSoundBuffer8::SetFX",
+        "IDirectSoundBuffer8::AcquireResources",
+        "IDirectSoundBuffer8::GetObjectInPath",
+    ],
+    &[
+        "IDirectSoundNotify::QueryInterface",
+        "IDirectSoundNotify::AddRef",
+        "IDirectSoundNotify::Release",
+        "IDirectSoundNotify::SetNotificationPositions",
+    ],
+    &[
+        "IDirectSound3DListener::QueryInterface",
+        "IDirectSound3DListener::AddRef",
+        "IDirectSound3DListener::Release",
+        "IDirectSound3DListener::GetAllParameters",
+        "IDirectSound3DListener::GetDistanceFactor",
+        "IDirectSound3DListener::GetDopplerFactor",
+        "IDirectSound3DListener::GetOrientation",
+        "IDirectSound3DListener::GetPosition",
+        "IDirectSound3DListener::GetRolloffFactor",
+        "IDirectSound3DListener::GetVelocity",
+        "IDirectSound3DListener::SetAllParameters",
+        "IDirectSound3DListener::SetDistanceFactor",
+        "IDirectSound3DListener::SetDopplerFactor",
+        "IDirectSound3DListener::SetOrientation",
+        "IDirectSound3DListener::SetPosition",
+        "IDirectSound3DListener::SetRolloffFactor",
+        "IDirectSound3DListener::SetVelocity",
+        "IDirectSound3DListener::CommitDeferredSettings",
+    ],
+    &[
+        "IDirectSound3DBuffer::QueryInterface",
+        "IDirectSound3DBuffer::AddRef",
+        "IDirectSound3DBuffer::Release",
+        "IDirectSound3DBuffer::GetAllParameters",
+        "IDirectSound3DBuffer::GetConeAngles",
+        "IDirectSound3DBuffer::GetConeOrientation",
+        "IDirectSound3DBuffer::GetConeOutsideVolume",
+        "IDirectSound3DBuffer::GetMaxDistance",
+        "IDirectSound3DBuffer::GetMinDistance",
+        "IDirectSound3DBuffer::GetMode",
+        "IDirectSound3DBuffer::GetPosition",
+        "IDirectSound3DBuffer::GetVelocity",
+        "IDirectSound3DBuffer::SetAllParameters",
+        "IDirectSound3DBuffer::SetConeAngles",
+        "IDirectSound3DBuffer::SetConeOrientation",
+        "IDirectSound3DBuffer::SetConeOutsideVolume",
+        "IDirectSound3DBuffer::SetMaxDistance",
+        "IDirectSound3DBuffer::SetMinDistance",
+        "IDirectSound3DBuffer::SetMode",
+        "IDirectSound3DBuffer::SetPosition",
+        "IDirectSound3DBuffer::SetVelocity",
+    ],
+    &[
+        "IKsPropertySet::QueryInterface",
+        "IKsPropertySet::AddRef",
+        "IKsPropertySet::Release",
+        "IKsPropertySet::Get",
+        "IKsPropertySet::Set",
+        "IKsPropertySet::QuerySupport",
+    ],
+    &[
+        "IDirectSoundCapture::QueryInterface",
+        "IDirectSoundCapture::AddRef",
+        "IDirectSoundCapture::Release",
+        "IDirectSoundCapture::CreateCaptureBuffer",
+        "IDirectSoundCapture::GetCaps",
+        "IDirectSoundCapture::Initialize",
+    ],
+    &[
+        "IDirectSoundFullDuplex::QueryInterface",
+        "IDirectSoundFullDuplex::AddRef",
+        "IDirectSoundFullDuplex::Release",
+        "IDirectSoundFullDuplex::Initialize",
+    ],
+    &[
+        "IDirectSoundFX::QueryInterface",
+        "IDirectSoundFX::AddRef",
+        "IDirectSoundFX::Release",
+        "IDirectSoundFX::SetAllParameters",
+        "IDirectSoundFX::GetAllParameters",
+    ],
+];
 const IID_DEVICE: [u8; 16] = [
     0x83, 0xfa, 0x9a, 0x27, 0x81, 0x49, 0xce, 0x11, 0xa5, 0x21, 0, 0x20, 0xaf, 0x0b, 0xe5, 0x60,
 ];
@@ -217,14 +342,27 @@ impl Default for Format {
 /// The WAVEFORMATEX at `pointer` as Windows keeps it: PCM-style formats
 /// without their extra bytes, WAVEFORMATEXTENSIBLE with them.
 fn described(cpu: &dyn Guest, pointer: u32) -> Result<Vec<u8>, CallError> {
-    check_range(cpu, pointer, 18, Prot::READ)?;
+    describe(argument(cpu, pointer))
+}
+
+/// Fills a buffer from the start of the structure at `pointer`.
+fn argument(cpu: &dyn Guest, pointer: u32) -> impl Fn(&mut [u8]) -> Result<(), CallError> {
+    move |bytes| {
+        check_range(cpu, pointer, bytes.len() as u32, Prot::READ)?;
+        Ok(cpu.read(pointer, bytes)?)
+    }
+}
+
+/// [`described`] over any way to `read` the start of the caller's format.
+fn describe(
+    mut read: impl FnMut(&mut [u8]) -> Result<(), CallError>,
+) -> Result<Vec<u8>, CallError> {
     let mut b = vec![0; 18];
-    cpu.read(pointer, &mut b)?;
+    read(&mut b)?;
     if b[..2] == [0xfe, 0xff] {
-        let extra = u32::from(u16::from_le_bytes([b[16], b[17]]));
-        check_range(cpu, pointer, 18 + extra, Prot::READ)?;
-        b.resize(18 + extra as usize, 0);
-        cpu.read(pointer, &mut b)?;
+        let extra = usize::from(u16::from_le_bytes([b[16], b[17]]));
+        b.resize(18 + extra, 0);
+        read(&mut b)?;
     } else {
         b[16..].fill(0);
     }
@@ -248,13 +386,19 @@ fn consistent(b: &[u8]) -> bool {
 /// description is invalid, and only a consistent one Windows cannot mix is a
 /// bad format.
 fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>, CallError> {
-    const PCM_SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
     if pointer == 0 {
         return Ok(Err(INVALID));
     }
-    check_range(cpu, pointer, 18, Prot::READ)?;
+    check_secondary(argument(cpu, pointer))
+}
+
+/// [`secondary_format`] over any way to `read` the start of a given format.
+fn check_secondary(
+    mut read: impl FnMut(&mut [u8]) -> Result<(), CallError>,
+) -> Result<Result<Format, u32>, CallError> {
+    const PCM_SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
     let mut b = [0; 18];
-    cpu.read(pointer, &mut b)?;
+    read(&mut b)?;
     let half = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
     let (tag, channels, bits, extra) = (half(0), half(2), half(14), half(16));
     if !matches!(tag, 1 | 3 | 0xfffe) {
@@ -267,9 +411,8 @@ fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>
         if extra < 22 {
             return Ok(Err(INVALID));
         }
-        check_range(cpu, pointer, 40, Prot::READ)?;
         let mut x = [0; 40];
-        cpu.read(pointer, &mut x)?;
+        read(&mut x)?;
         let known = x[28..40] == PCM_SUBTYPE_TAIL && matches!(x[24..28], [1 | 3, 0, 0, 0]);
         if extra > 22 && !(known && extra == 40) {
             return Ok(Err(CONTROL_UNAVAILABLE));
@@ -278,16 +421,20 @@ fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>
             return Ok(Err(INVALID));
         }
     }
-    Ok(Format::read(cpu, pointer).map_err(|_| 0x88780064))
+    Ok(Format::parse(read).map_err(|_| 0x88780064))
 }
 impl Format {
     fn align(self) -> u32 {
         u32::from(self.channels) * u32::from(self.bits) / 8
     }
-    fn read(cpu: &dyn Guest, ptr: u32) -> Result<Self, String> {
+    fn read(cpu: &dyn Guest, ptr: u32) -> Result<Self, CallError> {
+        Self::parse(|bytes| Ok(cpu.read(ptr, bytes)?))
+    }
+    /// The format whose first bytes `read` provides, if the mixer has it.
+    fn parse(mut read: impl FnMut(&mut [u8]) -> Result<(), CallError>) -> Result<Self, CallError> {
         const SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
         let mut b = [0; 16];
-        cpu.read(ptr, &mut b).map_err(|e| e.to_string())?;
+        read(&mut b)?;
         let tag = u16::from_le_bytes(b[..2].try_into().unwrap());
         let channels = u16::from_le_bytes(b[2..4].try_into().unwrap());
         let rate = u32::from_le_bytes(b[4..8].try_into().unwrap());
@@ -295,7 +442,7 @@ impl Format {
         let bits = u16::from_le_bytes(b[14..16].try_into().unwrap());
         let (float, extensible) = if tag == 0xfffe {
             let mut ext = [0; 40];
-            cpu.read(ptr, &mut ext).map_err(|e| e.to_string())?;
+            read(&mut ext)?;
             let cb_size = u16::from_le_bytes(ext[16..18].try_into().unwrap());
             let valid_bits = u16::from_le_bytes(ext[18..20].try_into().unwrap());
             let channel_mask = u32::from_le_bytes(ext[20..24].try_into().unwrap());
@@ -394,6 +541,18 @@ struct Object {
     effect: Option<effects::Parameters>,
 }
 impl Object {
+    /// What a caller holding the interface `pointer` has.
+    fn role(&self, pointer: u32) -> Kind {
+        if pointer == self.notify {
+            Kind::Notify(self.pointer)
+        } else if pointer == self.spatial {
+            Kind::Spatial(self.pointer)
+        } else if pointer == self.properties {
+            Kind::Properties
+        } else {
+            self.kind
+        }
+    }
     fn new(kind: Kind, pointer: u32) -> Self {
         Self {
             kind,
@@ -416,14 +575,15 @@ struct ChunkDump {
 #[derive(Clone)]
 struct SampleStorage {
     id: u64,
-    addr: u32,
+    addr: u64,
     #[allow(dead_code)]
     len: u32,
     read_alias: Arc<dyn adv_sync::shared::SharedReadView>,
 }
 
 struct StorageRecord {
-    addr: u32,
+    addr: u64,
+    wide: bool,
     live_buffers: usize,
     pending_voices: std::collections::BTreeSet<u64>,
 }
@@ -491,7 +651,7 @@ impl Buffer {
         }
     }
 
-    fn storage_addr(&self) -> u32 {
+    fn storage_addr(&self) -> u64 {
         self.storage.as_ref().map_or(0, |s| s.addr)
     }
     fn stereo_gain(&self) -> [f32; 2] {
@@ -660,6 +820,8 @@ pub struct Sound {
     next_storage_id: u64,
     storage_records: BTreeMap<u64, StorageRecord>,
     pending_release: BTreeMap<u64, u64>,
+    /// Retired 64-bit shared audio regions queued by `pump` for release on `Vm64`.
+    retired_storage64: Vec<u64>,
     /// Mixer notifications as (source, event, crossed device time, generation).
     /// (source, event, crossed_us, generation, stop)
     pending_notices: Vec<(u64, u32, u64, u64, bool)>,
@@ -679,7 +841,7 @@ pub struct Sound {
 #[derive(Clone, Copy, Default)]
 pub struct Host {
     /// Guest storage for objects; the process heap when absent.
-    pub allocator: Option<crate::interop::GuestAllocator>,
+    pub allocator: Option<crate::interop::ServiceAllocator>,
     /// Notification events; machine events when absent.
     pub events: Option<Events>,
 }
@@ -688,9 +850,9 @@ pub struct Host {
 #[derive(Clone, Copy)]
 pub struct Events {
     /// Whether `handle` may receive position notifications.
-    pub valid: fn(&mut Env<'_>, u32) -> bool,
+    pub valid: fn(&mut ServiceEnv<'_>, u32) -> bool,
     /// Signal `handle` with audio wake priority.
-    pub signal: fn(&mut Env<'_>, u32) -> Result<(), String>,
+    pub signal: fn(&mut ServiceEnv<'_>, u32) -> Result<(), String>,
 }
 impl Sound {
     pub fn create_buffer_failures(&self) -> impl Iterator<Item = (&'static str, u64)> {
@@ -711,7 +873,10 @@ impl Sound {
     }
 
     fn buffer<'a>(&self, objects: &'a Objects, pointer: u32) -> Option<&'a Buffer> {
-        self.com.get::<Object>(objects, pointer)?.buffer.as_ref()
+        self.com
+            .get::<Object>(objects, pointer.into())?
+            .buffer
+            .as_ref()
     }
 
     fn buffers<'a>(&'a self, objects: &'a Objects) -> impl Iterator<Item = &'a Buffer> {
@@ -861,12 +1026,51 @@ pub fn install_on_host<B: Backend>(
     install_audio(m, audio, true, host)
 }
 
-fn install_audio<B: Backend>(
-    m: &mut Machine<B>,
+/// Install DirectSound host state for a pure 64-bit process without 32-bit thunks.
+pub fn install_on_host64(
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
     audio: AudioControl,
-    shared: bool,
     host: Host,
 ) -> Result<(), String> {
+    let (trace, trace_pcm_dir) = open_audio_trace(true, services.pid)?;
+    let playback_clock = audio.playback_clock();
+    let com = Com::new(&mut services.objects).ok_or("audio object namespace exhausted")?;
+    ext.insert(Sound {
+        enabled: false,
+        tables: [0; INTERFACES.len()],
+        listener: Deferred::new(Listener::default()),
+        com,
+        buffer_ids: BTreeMap::new(),
+        create_failures: [0; CREATE_FAILURES.len()],
+        audio,
+        owner: services.pid,
+        next_audio_id: (u64::from(services.pid) << 32) | 1,
+        next_storage_id: 1,
+        storage_records: BTreeMap::new(),
+        pending_release: BTreeMap::new(),
+        retired_storage64: Vec::new(),
+        pending_notices: Vec::new(),
+        ready_notices: Vec::new(),
+        queued_samples: 0,
+        nonzero_samples: 0,
+        capture_digests: false,
+        digests: Vec::new(),
+        trace,
+        trace_pcm_dir,
+        trace_pcm_chunks: std::env::var_os("ADV_AUDIO_DUMP_CHUNKS").is_some(),
+        playback_clock,
+        host,
+    });
+    Ok(())
+}
+
+type AudioTraceFiles = (
+    Option<std::io::BufWriter<std::fs::File>>,
+    Option<std::path::PathBuf>,
+);
+
+fn open_audio_trace(shared: bool, pid: u32) -> Result<AudioTraceFiles, String> {
     let trace = std::env::var_os("ADV_AUDIO_TRACE")
         .map(|path| {
             let mut path = std::path::PathBuf::from(path);
@@ -877,7 +1081,7 @@ fn install_audio<B: Backend>(
                     .file_name()
                     .ok_or("invalid ADV_AUDIO_TRACE path")?
                     .to_os_string();
-                name.push(format!(".pid-{:08x}", m.sys.pid));
+                name.push(format!(".pid-{pid:08x}"));
                 path.set_file_name(name);
             }
             std::fs::File::create(&path)
@@ -890,7 +1094,7 @@ fn install_audio<B: Backend>(
             .map(|path| {
                 let mut path = std::path::PathBuf::from(path);
                 if shared {
-                    path.push(format!("pid-{:08x}", m.sys.pid));
+                    path.push(format!("pid-{pid:08x}"));
                 }
                 std::fs::create_dir_all(&path)
                     .map(|()| std::path::PathBuf::from(&path))
@@ -900,6 +1104,16 @@ fn install_audio<B: Backend>(
     } else {
         None
     };
+    Ok((trace, trace_pcm_dir))
+}
+
+fn install_audio<B: Backend>(
+    m: &mut Machine<B>,
+    audio: AudioControl,
+    shared: bool,
+    host: Host,
+) -> Result<(), String> {
+    let (trace, trace_pcm_dir) = open_audio_trace(shared, m.sys.pid)?;
     let mut tables = [0; INTERFACES.len()];
     for (i, (prefix, methods)) in INTERFACES.into_iter().enumerate() {
         let table = m
@@ -932,6 +1146,7 @@ fn install_audio<B: Backend>(
         next_storage_id: 1,
         storage_records: BTreeMap::new(),
         pending_release: BTreeMap::new(),
+        retired_storage64: Vec::new(),
         pending_notices: Vec::new(),
         ready_notices: Vec::new(),
         queued_samples: 0,
@@ -1007,7 +1222,7 @@ fn clear_output(e: &mut Env<'_>, output: u32) -> Option<Outcome> {
 }
 /// Publish a new `kind` object at `output` through the interface `iid`.
 fn activate_object(e: &mut Env<'_>, kind: Kind, iid: [u8; 16], output: u32) -> Outcome {
-    let ptr = match object(e, kind, false, None, false) {
+    let ptr = match e.with_service_env(|senv| object(senv, kind, false, None, false)) {
         Ok(Some(ptr)) => ptr,
         Ok(None) => return Outcome::Return(OUT_OF_MEMORY),
         Err(error) => return Outcome::Fail(error),
@@ -1015,50 +1230,79 @@ fn activate_object(e: &mut Env<'_>, kind: Kind, iid: [u8; 16], output: u32) -> O
     // The requested interface takes the creation reference, so IUnknown
     // starts with its own count of one.
     let com = e.ext.get::<Sound>().com;
-    let target = com.query::<Object>(&mut e.sys.objects, ptr, iid);
-    release(e, ptr);
+    let target = com.query::<Object>(&mut e.sys.objects, ptr.into(), iid);
+    e.with_service_env(|senv| release(senv, ptr));
     let Ok(target) = target else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
+    let target = target as u32;
     if let Err(error) = e.cpu.write_u32(output, target) {
-        release(e, target);
+        e.with_service_env(|senv| release(senv, target));
         return Outcome::Fail(error.to_string());
     }
     Outcome::Return(0)
 }
-fn alloc(e: &mut Env<'_>, len: u32) -> Option<u32> {
-    if let Some(allocator) = e.ext.get::<Sound>().host.allocator {
-        return (allocator.allocate)(e, len);
+fn drain_retired_storage64(e: &mut ServiceEnv<'_>) {
+    if !e.is_64() {
+        return;
     }
-    let heaps = e.ext.get_mut::<Heaps>();
-    heaps.alloc(e.cpu, &mut e.sys.vm, heaps.process_heap, len, true)
+    let retired = {
+        let Some(sound) = e.ext.try_get_mut::<Sound>() else {
+            return;
+        };
+        if sound.retired_storage64.is_empty() {
+            return;
+        }
+        std::mem::take(&mut sound.retired_storage64)
+    };
+    for addr in retired {
+        e.vm.free_storage(addr);
+    }
 }
-fn free(e: &mut Env<'_>, ptr: u32) {
+fn alloc(e: &mut ServiceEnv<'_>, len: u32) -> Option<u32> {
     if let Some(allocator) = e.ext.get::<Sound>().host.allocator {
-        return (allocator.free)(e, ptr);
+        return (allocator.allocate)(e, len).and_then(|addr| u32::try_from(addr).ok());
     }
-    let heaps = e.ext.get_mut::<Heaps>();
-    heaps.free(e.cpu, &mut e.sys.vm, heaps.process_heap, ptr);
+    if let Some((vm, cpu)) = e.vm.as_win32_mut() {
+        let heaps = e.ext.get_mut::<Heaps>();
+        return heaps.alloc(cpu, vm, heaps.process_heap, len, true);
+    }
+    e.vm.alloc_low(len).ok()
+}
+fn free(e: &mut ServiceEnv<'_>, ptr: u32) {
+    if crate::win64::ComArena64::free_interface(e.ext, ptr) {
+        return;
+    }
+    if let Some(allocator) = e.ext.get::<Sound>().host.allocator {
+        (allocator.free)(e, u64::from(ptr));
+        return;
+    }
+    if let Some((vm, cpu)) = e.vm.as_win32_mut() {
+        let heaps = e.ext.get_mut::<Heaps>();
+        heaps.free(cpu, vm, heaps.process_heap, ptr);
+        return;
+    }
+    e.vm.free_storage(u64::from(ptr));
 }
 
 /// Signal position notifications on the calling thread.
-fn notify(e: &mut Env<'_>, handles: Vec<u32>) -> Result<(), String> {
+fn notify(e: &mut ServiceEnv<'_>, handles: Vec<u32>) -> Result<(), String> {
     match e.ext.get::<Sound>().host.events {
         Some(events) => handles
             .into_iter()
             .try_for_each(|handle| (events.signal)(e, handle)),
         None => {
             for handle in handles {
-                e.sys
-                    .set_event_with_priority(handle, adv_machine::WakePriority::Audio);
+                e.services
+                    .set_event_object(handle, WakePriority::Audio, None);
             }
             Ok(())
         }
     }
 }
-fn release(e: &mut Env<'_>, ptr: u32) -> u32 {
+fn release(e: &mut ServiceEnv<'_>, ptr: u32) -> u32 {
     let s = e.ext.get_mut::<Sound>();
-    let Some(released) = s.com.release::<Object>(&mut e.sys.objects, ptr) else {
+    let Some(released) = s.com.release::<Object>(&mut e.services.objects, ptr.into()) else {
         return 0;
     };
     let Some(destroyed) = released.destroyed else {
@@ -1068,12 +1312,12 @@ fn release(e: &mut Env<'_>, ptr: u32) -> u32 {
     0
 }
 /// Free what a destroyed object held. A device ends its primary buffer.
-fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
+fn retire(e: &mut ServiceEnv<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
     let primary = destroyed.value.primary;
     if primary != 0 {
         let com = e.ext.get::<Sound>().com;
-        if let Some(id) = com.identity::<Object>(&e.sys.objects, primary)
-            && let Some(Some(ended)) = com.release_internal(&mut e.sys.objects, id)
+        if let Some(id) = com.identity::<Object>(&e.services.objects, primary.into())
+            && let Some(Some(ended)) = com.release_internal(&mut e.services.objects, id)
         {
             retire(e, ended);
         }
@@ -1096,17 +1340,25 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
     }
     // Retire later allocations first so failed creation restores the free-list head.
     let mut interfaces = destroyed.interfaces;
-    interfaces.sort_by_key(|pointer| *pointer == destroyed.value.pointer);
+    interfaces.sort_by_key(|pointer| *pointer == u64::from(destroyed.value.pointer));
     for pointer in interfaces {
-        free(e, pointer);
+        free(e, pointer as u32);
     }
 }
 /// An interface pointer whose method table is `INTERFACES[table]`.
-fn interface(e: &mut Env<'_>, table: usize) -> Result<Option<u32>, String> {
+fn interface(e: &mut ServiceEnv<'_>, table: usize) -> Result<Option<u32>, String> {
+    if e.is_64() {
+        return Ok(crate::win64::ComArena64::alloc_interface(
+            e,
+            "dsound.dll",
+            WIN64_TABLES[table],
+        ));
+    }
     let Some(ptr) = alloc(e, 8) else {
         return Ok(None);
     };
-    if let Err(error) = e.cpu.write_u32(ptr, e.ext.get::<Sound>().tables[table]) {
+    let vtable = e.ext.get::<Sound>().tables[table];
+    if let Err(error) = e.vm.mem_mut().write(u64::from(ptr), &vtable.to_le_bytes()) {
         free(e, ptr);
         return Err(error.to_string());
     }
@@ -1126,7 +1378,7 @@ fn spatial_interface(flags: u32) -> Option<(usize, [u8; 16])> {
 }
 /// `primary` buffers have no IDirectSoundBuffer8, as on Windows.
 fn object(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     kind: Kind,
     with_notify: bool,
     spatial: Option<(usize, [u8; 16])>,
@@ -1187,8 +1439,8 @@ fn object(
         _ => (capture::primary(kind), None),
     };
     let Some(id) = com.create(
-        &mut e.sys.objects,
-        ptr,
+        &mut e.services.objects,
+        ptr.into(),
         iid,
         Object {
             notify,
@@ -1204,7 +1456,7 @@ fn object(
         return Ok(None);
     };
     if let Some(iid8) = iid8
-        && !com.register_interface(&mut e.sys.objects, id, iid8, ptr)
+        && !com.register_interface(&mut e.services.objects, id, iid8, ptr.into())
     {
         for &(alias, _) in &aliases {
             free(e, alias);
@@ -1213,7 +1465,7 @@ fn object(
         return Ok(None);
     }
     for (at, &(alias, iid)) in aliases.iter().enumerate() {
-        if !com.register_separate(&mut e.sys.objects, id, iid, alias) {
+        if !com.register_separate(&mut e.services.objects, id, iid, alias.into()) {
             // Registered aliases are released with the owner. A failed
             // registration leaves the remaining allocations outside the table
             // and the unpublished owner holds one ref.
@@ -1224,7 +1476,9 @@ fn object(
             return Ok(None);
         }
     }
-    com.enable_guest(e, id);
+    if !e.is_64() {
+        com.enable_guest_in(e.vm, e.services, id);
+    }
     Ok(Some(ptr))
 }
 fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
@@ -1290,16 +1544,18 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         if let Err(hr) = enumeration::check_playback_device(e, a) {
             return Ok(hr);
         }
-        let Some(obj) = object(
-            e,
-            Kind::Device {
-                initialized: true,
-                version8: name == "DirectSoundCreate8",
-            },
-            false,
-            None,
-            false,
-        )?
+        let Some(obj) = e.with_service_env(|senv| {
+            object(
+                senv,
+                Kind::Device {
+                    initialized: true,
+                    version8: name == "DirectSoundCreate8",
+                },
+                false,
+                None,
+                false,
+            )
+        })?
         else {
             return Ok(OUT_OF_MEMORY);
         };
@@ -1310,33 +1566,27 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         return Ok(hr);
     }
     let com = e.ext.get::<Sound>().com;
-    let Some(obj) = com.get::<Object>(&e.sys.objects, a) else {
+    let Some(obj) = com.get::<Object>(&e.sys.objects, a.into()) else {
         if name == "CreateSoundBuffer" {
             count_create_failure(e, CreateFailure::InvalidObject);
         }
         return Ok(INVALID);
     };
-    let kind = if a == obj.notify {
-        Kind::Notify(obj.pointer)
-    } else if a == obj.spatial {
-        Kind::Spatial(obj.pointer)
-    } else if a == obj.properties {
-        Kind::Properties
-    } else {
-        obj.kind
-    };
+    let kind = obj.role(a);
     if name == "AddRef" {
-        return Ok(com.add_ref::<Object>(&mut e.sys.objects, a).unwrap_or(0));
+        return Ok(com
+            .add_ref::<Object>(&mut e.sys.objects, a.into())
+            .unwrap_or(0));
     }
     if name == "Release" {
-        return Ok(release(e, a));
+        return Ok(e.with_service_env(|senv| release(senv, a)));
     }
     if name == "QueryInterface" {
         e.cpu.write_u32(c, 0)?;
         let mut iid = [0; 16];
         e.cpu.read(b, &mut iid)?;
-        let ptr = match com.query::<Object>(&mut e.sys.objects, a, iid) {
-            Ok(ptr) => ptr,
+        let ptr = match com.query::<Object>(&mut e.sys.objects, a.into(), iid) {
+            Ok(ptr) => ptr as u32,
             Err(QueryError::NoInterface) => return Ok(NO_INTERFACE),
             Err(QueryError::ReferenceLimit) => return Ok(OUT_OF_MEMORY),
             Err(QueryError::InvalidObject) => return Ok(INVALID),
@@ -1362,7 +1612,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             if let Err(hr) = enumeration::check_playback_device(e, b) {
                 return Ok(hr);
             }
-            com.get_mut::<Object>(&mut e.sys.objects, a).unwrap().kind = Kind::Device {
+            com.get_mut::<Object>(&mut e.sys.objects, a.into())
+                .unwrap()
+                .kind = Kind::Device {
                 initialized: true,
                 version8,
             };
@@ -1394,46 +1646,10 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 if !fx {
                     e.cpu.write_u32(c, 0)?;
                 }
-                // Software PCM supports 3D and effects, without hardware
-                // voices. Like Windows,
-                // a primary buffer ignores DSBCAPS_LOCHARDWARE.
-                let ignored = if flags & 1 != 0 { 0x4 } else { 0 };
-                let unsupported = flags
-                    & !ignored
-                    & !(0x1
-                        | 0x2
-                        | 0x8
-                        | CTRL_3D
-                        | 0x20
-                        | 0x40
-                        | 0x80
-                        | 0x100
-                        | CTRL_FX
-                        | 0x4000
-                        | 0x8000
-                        | 0x10000
-                        | MUTE_3D_AT_MAX_DISTANCE
-                        | LOC_DEFER
-                        | 0x80000);
-                if flags & LOC_DEFER != 0 && flags & 0xc != 0 {
-                    count_create_failure(e, CreateFailure::Flags);
-                    return Ok(INVALID); // Deferred and fixed allocation are mutually exclusive.
-                }
-                if flags & (CTRL_3D | MUTE_3D_AT_MAX_DISTANCE) == MUTE_3D_AT_MAX_DISTANCE {
-                    count_create_failure(e, CreateFailure::Flags);
-                    return Ok(INVALID);
-                }
-                if unsupported != 0 {
-                    count_create_failure(e, CreateFailure::Flags);
-                    let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
-                    adv_abi::warn_unavailable(
-                        e,
-                        &api,
-                        &format!(
-                            "software PCM buffer flags are unsupported: flags=0x{flags:08x}, unsupported_mask=0x{unsupported:08x}; hardware voices are unavailable (HRESULT=0x80004001)"
-                        ),
-                    );
-                    return Ok(UNSUPPORTED);
+                let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
+                if let Some(hr) = e.with_service_env(|senv| calls::refuse_flags(senv, &api, flags))
+                {
+                    return Ok(hr);
                 }
                 let len = e.cpu.read_u32(b + 8)?;
                 let fp = e.cpu.read_u32(b + 16)?;
@@ -1450,21 +1666,13 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                         count_create_failure(e, CreateFailure::Format);
                         return Ok(INVALID);
                     }
-                    // Each device has one primary buffer, and later requests
-                    // return it whatever they describe.
-                    let existing = com
-                        .get::<Object>(&e.sys.objects, a)
-                        .map_or(0, |o| o.primary);
-                    if existing != 0 {
-                        if com
-                            .add_ref::<Object>(&mut e.sys.objects, existing)
-                            .is_none()
-                        {
-                            count_create_failure(e, CreateFailure::ComAllocation);
-                            return Ok(OUT_OF_MEMORY);
+                    match e.with_service_env(|senv| calls::existing_primary(senv, a)) {
+                        Ok(0) => {}
+                        Ok(existing) => {
+                            e.cpu.write_u32(c, existing)?;
+                            return Ok(0);
                         }
-                        e.cpu.write_u32(c, existing)?;
-                        return Ok(0);
+                        Err(hr) => return Ok(hr),
                     }
                     Format::default()
                 } else {
@@ -1482,224 +1690,34 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     described(e.cpu, fp)?
                 };
                 let level = com
-                    .get::<Object>(&e.sys.objects, a)
+                    .get::<Object>(&e.sys.objects, a.into())
                     .map_or(NORMAL, |o| o.level);
-                // DirectSound 8 takes 3D sources in mono and without pan
-                // control; earlier versions take either.
-                if version8
-                    && !primary
-                    && flags & CTRL_3D != 0
-                    && (format.channels != 1 || flags & CTRL_PAN != 0)
-                {
-                    count_create_failure(e, CreateFailure::Format);
-                    return Ok(INVALID);
-                }
-                if (!primary && (len == 0 || len > DSBSIZE_MAX)) || (primary && len != 0) {
-                    count_create_failure(e, CreateFailure::Size);
-                    return Ok(INVALID);
-                }
-                // Like Windows, a length between whole frames rounds up to one.
-                let len = len.next_multiple_of(format.align().max(1));
+                let len = match e.with_service_env(|senv| {
+                    calls::buffer_length(senv, version8, flags, len, &format)
+                }) {
+                    Ok(len) => len,
+                    Err(hr) => return Ok(hr),
+                };
                 if fx {
-                    if e.cpu.read_u32(fp + 8)? != format.rate * format.align() {
-                        count_create_failure(e, CreateFailure::Format);
-                        return Ok(0x88780064); // DSERR_BADFORMAT, no publication.
-                    }
-                    // Effects take mono or stereo 8- or 16-bit PCM, as on Windows.
-                    if !matches!(format.bits, 8 | 16) || format.float || format.channels > 2 {
-                        count_create_failure(e, CreateFailure::Effects);
-                        let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
-                        adv_abi::warn_unavailable(
-                            e,
-                            &api,
-                            &format!(
-                                "CTRLFX empty-chain profile requires 8- or 16-bit PCM: flags=0x{flags:08x}, bytes={len}, rate={}, channels={}, bits={} (HRESULT=0x80004001)",
-                                format.rate, format.channels, format.bits,
-                            ),
-                        );
-                        return Ok(UNSUPPORTED);
-                    }
-                    if u64::from(len) * 1000
-                        < u64::from(format.rate) * u64::from(format.align()) * 150
-                    {
-                        count_create_failure(e, CreateFailure::Effects);
-                        return Ok(0x887800b4); // DSERR_BUFFERTOOSMALL; preserve output.
+                    let average = e.cpu.read_u32(fp + 8)?;
+                    if let Some(hr) = e.with_service_env(|senv| {
+                        calls::refuse_effects(senv, &api, flags, len, &format, average)
+                    }) {
+                        return Ok(hr);
                     }
                     e.cpu.write_u32(c, 0)?;
                 }
-                let audio_id = e.ext.get::<Sound>().next_audio_id;
-                let Some(next_audio_id) = e.ext.get::<Sound>().next_source_id() else {
-                    count_create_failure(e, CreateFailure::SourceId);
-                    return Ok(OUT_OF_MEMORY);
-                };
-                let Some(ptr) = object(
-                    e,
-                    Kind::Buffer,
-                    flags & 0x100 != 0,
-                    spatial_interface(flags),
-                    primary,
-                )
-                .inspect_err(|_| count_create_failure(e, CreateFailure::ComAllocation))?
-                else {
-                    count_create_failure(e, CreateFailure::ComAllocation);
-                    return Ok(OUT_OF_MEMORY);
-                };
-                let (base, region) = if primary {
-                    (0, None)
-                } else {
-                    let mapped_len = adv_machine::vm::align_up(len, 4096);
-                    let Some(base) = e.sys.vm.reserve(mapped_len) else {
-                        count_create_failure(e, CreateFailure::GuestReservation);
-                        release(e, ptr);
-                        return Ok(OUT_OF_MEMORY);
-                    };
-                    let region = match e.cpu.map_shared_audio(base, mapped_len) {
-                        Ok(region) => region,
-                        Err(error) => {
-                            count_create_failure(e, CreateFailure::SharedMapping);
-                            let _ = e.sys.vm.free(e.cpu, base);
-                            release(e, ptr);
-                            return Err(CallError::Fail(format!("shared audio mapping: {error}")));
-                        }
-                    };
-                    (base, Some(region))
-                };
-                if !primary && format.bits == 8 {
-                    const SILENCE_CHUNK: [u8; 4096] = [128; 4096];
-                    let mut written = 0u32;
-                    let mut write_err = None;
-                    while written < len {
-                        let chunk = (len - written).min(SILENCE_CHUNK.len() as u32) as usize;
-                        if let Err(error) = e.cpu.write(base + written, &SILENCE_CHUNK[..chunk]) {
-                            write_err = Some(error);
-                            break;
-                        }
-                        written += chunk as u32;
-                    }
-                    if let Some(error) = write_err {
-                        count_create_failure(e, CreateFailure::PcmInitialization);
-                        e.sys
-                            .vm
-                            .free(e.cpu, base)
-                            .map_err(|error| error.to_string())?;
-                        release(e, ptr);
-                        return Err(CallError::Fail(error.to_string()));
-                    }
-                }
-                let s = e.ext.get_mut::<Sound>();
-                let spatial = (!primary && flags & CTRL_3D != 0)
-                    .then(|| Deferred::new(Source::new(format.rate)));
-                let gain = spatial
-                    .as_ref()
-                    .and_then(|source| {
-                        spatial::output(
-                            &s.listener.applied,
-                            &source.applied,
-                            0,
-                            flags & MUTE_3D_AT_MAX_DISTANCE != 0,
-                        )
-                    })
-                    .map_or([1.0; 2], |output| output.gains);
-                let voice = region
-                    .as_ref()
-                    .map(|region| {
-                        s.audio.add_ring_with_gain(
-                            audio_id,
-                            RingConfig {
-                                view: region.read_alias.clone(),
-                                bytes: len,
-                                channels: format.channels,
-                                bits: format.bits,
-                                float: format.float,
-                                frequency: format.rate,
-                                output_rate: 44100,
-                                notifications: Vec::new(),
-                            },
-                            gain,
-                        )
-                    })
-                    .transpose();
-                let voice = match voice {
-                    Ok(voice) => voice,
-                    Err(error) => {
-                        if let Some(trace) = s.trace.as_mut() {
-                            let _ = writeln!(trace, "create-buffer rejected: {error}");
-                        }
-                        count_create_failure(e, CreateFailure::MixerAdmission);
-                        // add_ring publishes nothing on failure, so there is no
-                        // callback-owned alias requiring deferred retirement.
-                        if base != 0 {
-                            e.sys
-                                .vm
-                                .free(e.cpu, base)
-                                .map_err(|error| error.to_string())?;
-                        }
-                        release(e, ptr);
-                        return Ok(OUT_OF_MEMORY);
-                    }
-                };
-                s.next_audio_id = next_audio_id;
-                let sample_storage = region.map(|region| {
-                    let storage_id = s.next_storage_id;
-                    s.next_storage_id += 1;
-                    s.storage_records.insert(
-                        storage_id,
-                        StorageRecord {
-                            addr: base,
-                            live_buffers: 1,
-                            pending_voices: std::collections::BTreeSet::new(),
-                        },
-                    );
-                    SampleStorage {
-                        id: storage_id,
-                        addr: base,
-                        len,
-                        read_alias: region.read_alias,
-                    }
-                });
-                let id = com.identity::<Object>(&e.sys.objects, ptr).unwrap();
-                com.get_identity_mut(&mut e.sys.objects, id).unwrap().buffer = Some(Buffer {
-                    audio_id,
-                    voice,
-                    playback_clock: s.playback_clock.clone(),
-                    generation: 0,
-                    storage: sample_storage,
-                    len,
+                let spec = calls::BufferSpec {
                     flags,
+                    len,
                     format,
                     described: format_bytes,
                     level,
-                    frequency: format.rate,
-                    volume: 0,
-                    pan: 0,
-                    spatial,
-                    playing: false,
-                    looping: false,
-                    base: 0,
-                    last_play_us: std::sync::atomic::AtomicU64::new(0),
-                    notifications: Vec::new(),
-                    effects: Vec::new(),
-                    effects_acquired: false,
-                    acquired: false,
-                    locks: Vec::new(),
-                    writers: Default::default(),
-                    trace_pcm: None,
-                    trace_generation: 0,
-                    trace_chunks: None,
-                });
-                s.buffer_ids.insert(audio_id, id);
-                if primary {
-                    // The device keeps its primary buffer at zero references.
-                    if !com.retain_internal(&mut e.sys.objects, id) {
-                        count_create_failure(e, CreateFailure::ComAllocation);
-                        release(e, ptr);
-                        return Ok(OUT_OF_MEMORY);
-                    }
-                    com.get_mut::<Object>(&mut e.sys.objects, a)
-                        .unwrap()
-                        .primary = ptr;
+                };
+                match e.with_service_env(|senv| calls::create_buffer(senv, a, spec))? {
+                    Ok(ptr) => e.cpu.write_u32(c, ptr)?,
+                    Err(hr) => return Ok(hr),
                 }
-                e.cpu.write_u32(c, ptr)?;
                 Ok(0)
             }
             "DuplicateSoundBuffer" => {
@@ -1710,169 +1728,27 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 if b == 0 {
                     return Ok(INVALID);
                 }
-                let Some(orig_id) = com.identity::<Object>(&e.sys.objects, b) else {
-                    return Ok(INVALID);
-                };
-                let (
-                    orig_storage,
-                    orig_len,
-                    orig_flags,
-                    orig_format,
-                    orig_vol,
-                    orig_pan,
-                    orig_freq,
-                    orig_spatial,
-                ) = match com
-                    .get_identity(&e.sys.objects, orig_id)
-                    .and_then(|o| o.buffer.as_ref())
-                {
-                    Some(buf) => (
-                        buf.storage.clone(),
-                        buf.len,
-                        buf.flags,
-                        buf.format,
-                        buf.volume,
-                        buf.pan,
-                        buf.frequency,
-                        buf.spatial.map(|source| Deferred::new(source.applied)),
-                    ),
-                    None => return Ok(INVALID),
-                };
-                if orig_flags & (1 | CTRL_FX) != 0 {
-                    // Cannot duplicate primary or effects-capable buffers.
-                    return Ok(INVALID_CALL);
+                match e.with_service_env(|senv| calls::duplicate_buffer(senv, b))? {
+                    Ok(ptr) => e.cpu.write_u32(c, ptr)?,
+                    Err(hr) => return Ok(hr),
                 }
-                let Some(sample_storage) = orig_storage else {
-                    return Ok(INVALID_CALL);
-                };
-                let audio_id = e.ext.get::<Sound>().next_audio_id;
-                let Some(next_audio_id) = e.ext.get::<Sound>().next_source_id() else {
-                    return Ok(OUT_OF_MEMORY);
-                };
-                let Some(ptr) = object(
-                    e,
-                    Kind::Buffer,
-                    orig_flags & 0x100 != 0,
-                    spatial_interface(orig_flags),
-                    false,
-                )?
-                else {
-                    return Ok(OUT_OF_MEMORY);
-                };
-                let s = e.ext.get_mut::<Sound>();
-                let orig_described = com
-                    .get_identity(&e.sys.objects, orig_id)
-                    .and_then(|o| o.buffer.as_ref())
-                    .map_or_else(|| orig_format.bytes(), |b| b.described.clone());
-                let storage_id = sample_storage.id;
-                let view = sample_storage.read_alias.clone();
-                let mut dup_buffer = Buffer {
-                    audio_id,
-                    voice: None,
-                    playback_clock: s.playback_clock.clone(),
-                    generation: 0,
-                    storage: Some(sample_storage),
-                    len: orig_len,
-                    flags: orig_flags,
-                    format: orig_format,
-                    described: orig_described,
-                    level: NORMAL,
-                    frequency: orig_freq,
-                    volume: orig_vol,
-                    pan: orig_pan,
-                    spatial: orig_spatial,
-                    playing: false,
-                    looping: false,
-                    base: 0,
-                    last_play_us: std::sync::atomic::AtomicU64::new(0),
-                    notifications: Vec::new(),
-                    effects: Vec::new(),
-                    effects_acquired: false,
-                    acquired: false,
-                    locks: Vec::new(),
-                    writers: Default::default(),
-                    trace_pcm: None,
-                    trace_generation: 0,
-                    trace_chunks: None,
-                };
-                let voice = match s.audio.add_ring_with_gain(
-                    audio_id,
-                    RingConfig {
-                        view,
-                        bytes: orig_len,
-                        channels: orig_format.channels,
-                        bits: orig_format.bits,
-                        float: orig_format.float,
-                        frequency: orig_freq,
-                        output_rate: 44100,
-                        notifications: Vec::new(),
-                    },
-                    mix(&s.listener.applied, &dup_buffer).0,
-                ) {
-                    Ok(voice) => voice,
-                    Err(error) => {
-                        if let Some(trace) = s.trace.as_mut() {
-                            let _ = writeln!(trace, "duplicate-buffer rejected: {error}");
-                        }
-                        release(e, ptr);
-                        return Ok(OUT_OF_MEMORY);
-                    }
-                };
-                s.next_audio_id = next_audio_id;
-                if let Some(record) = s.storage_records.get_mut(&storage_id) {
-                    record.live_buffers += 1;
-                }
-                dup_buffer.voice = Some(voice);
-                let id = com.identity::<Object>(&e.sys.objects, ptr).unwrap();
-                com.get_identity_mut(&mut e.sys.objects, id).unwrap().buffer = Some(dup_buffer);
-                s.buffer_ids.insert(audio_id, id);
-                e.cpu.write_u32(c, ptr)?;
                 Ok(0)
             }
             "GetCaps" => {
                 if e.cpu.read_u32(b)? < 96 {
                     return Ok(INVALID);
                 }
-                let mut caps = [0u8; 96];
-                // Windows 11's values: continuous rates and every PCM shape,
-                // certified state and driver emulation left out.
-                for (off, value) in [
-                    (0, 96u32),
-                    (4, 0xf1f),
-                    (8, 100),
-                    (12, 200000),
-                    (16, 1),
-                    (20, 1),
-                    (24, 1),
-                    (28, 1),
-                ] {
-                    caps[off..off + 4].copy_from_slice(&value.to_le_bytes());
-                }
-                e.cpu.write(b, &caps)?;
+                e.cpu.write(b, &calls::device_capabilities())?;
                 Ok(0)
             }
-            "SetCooperativeLevel" => {
-                if !(1..=4).contains(&c) {
-                    return Ok(INVALID);
-                }
-                let device = com.get_mut::<Object>(&mut e.sys.objects, a).unwrap();
-                device.level = c;
-                let primary = device.primary;
-                if let Some(buffer) = com
-                    .get_mut::<Object>(&mut e.sys.objects, primary)
-                    .and_then(|o| o.buffer.as_mut())
-                {
-                    buffer.level = c;
-                }
-                Ok(0)
-            }
+            "SetCooperativeLevel" => Ok(e.with_service_env(|senv| calls::set_level(senv, a, c))),
             "GetSpeakerConfig" => {
                 e.cpu.write_u32(b, 4)?;
                 Ok(0)
             }
             "SetSpeakerConfig" => Ok(if b & 0xff == 4 { 0 } else { UNSUPPORTED }),
             "Compact" => Ok(
-                if com.get::<Object>(&e.sys.objects, a).unwrap().level == NORMAL {
+                if com.get::<Object>(&e.sys.objects, a.into()).unwrap().level == NORMAL {
                     PRIORITY_NEEDED
                 } else {
                     0
@@ -1898,44 +1774,20 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         if b > 1024 {
             return Ok(INVALID);
         }
-        let buffer = e.ext.get::<Sound>().buffer(&e.sys.objects, parent).unwrap();
-        let len = buffer.len;
-        if buffer.playing {
-            return Ok(INVALID_CALL);
-        }
+        let len = match e.with_service_env(|senv| calls::notified_length(senv, parent)) {
+            Ok(len) => len,
+            Err(hr) => return Ok(hr),
+        };
         let mut entries = Vec::new();
         for i in 0..b {
             let offset = e.cpu.read_u32(c + i * 8)?;
             let handle = e.cpu.read_u32(c + i * 8 + 4)?;
-            let event = match e.ext.get::<Sound>().host.events {
-                Some(events) => (events.valid)(e, handle),
-                None => matches!(
-                    e.sys.objects.get(handle),
-                    Some(adv_machine::Object::Event { .. })
-                ),
-            };
-            if (offset != u32::MAX && offset >= len) || !event {
+            if !e.with_service_env(|senv| calls::valid_notification(senv, len, offset, handle)) {
                 return Ok(INVALID);
             }
             entries.push((offset, handle));
         }
-        let buffer = com
-            .get_mut::<Object>(&mut e.sys.objects, parent)
-            .unwrap()
-            .buffer
-            .as_mut()
-            .unwrap();
-        buffer.notifications = entries;
-        let s = e.ext.get_mut::<Sound>();
-        s.audio
-            .set_notifications(buffer.audio_id, buffer.notifications.clone());
-        if let Some(trace) = s.trace.as_mut() {
-            let _ = writeln!(
-                trace,
-                "notifications us={now} id={parent:08x} entries={:?}",
-                buffer.notifications
-            );
-        }
+        e.with_service_env(|senv| calls::set_notifications(senv, parent, entries, now));
         return Ok(0);
     }
     if let Kind::Spatial(parent) = kind {
@@ -1963,27 +1815,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         return Ok(hr);
     }
     if name == "Play" {
-        let flags = com
-            .get::<Object>(&e.sys.objects, a)
-            .unwrap()
-            .buffer
-            .as_ref()
-            .unwrap()
-            .flags;
-        let allocation = e.arg(3) & !1;
-        if b != 0
-            || (flags & LOC_DEFER == 0 && (c != 0 || allocation != 0))
-            || !matches!(allocation, 0 | 2 | 4)
-        {
-            return Ok(INVALID);
-        }
-        if allocation == 2 {
-            adv_abi::warn_unavailable(
-                e,
-                "dsound.dll!IDirectSoundBuffer8::Play",
-                "deferred hardware voices are unavailable",
-            );
-            return Ok(INVALID_CALL);
+        let flags = e.arg(3);
+        if let Some(hr) = e.with_service_env(|senv| calls::refuse_play(senv, a, b, c, flags)) {
+            return Ok(hr);
         }
     }
     let args: [u32; 8] = std::array::from_fn(|i| e.arg(i as u32));
@@ -1992,22 +1826,26 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
     }
     let s = e.ext.get_mut::<Sound>();
     let buf = com
-        .get_mut::<Object>(&mut e.sys.objects, a)
+        .get_mut::<Object>(&mut e.sys.objects, a.into())
         .unwrap()
         .buffer
         .as_mut()
         .unwrap();
+    // A refused change returns before any notification that came due.
+    macro_rules! settle {
+        ($result:expr) => {
+            match $result {
+                Ok(()) => 0,
+                Err(hr) => return Ok(hr),
+            }
+        };
+    }
     let value = match name {
         "GetCaps" => {
             if e.cpu.read_u32(b)? < 20 {
                 return Ok(INVALID);
             }
-            let flags = if buf.flags & LOC_DEFER != 0 {
-                buf.flags
-            } else {
-                buf.flags | 8
-            };
-            for (i, v) in [20, flags, buf.len, 0, 0].into_iter().enumerate() {
+            for (i, v) in calls::buffer_capabilities(buf).into_iter().enumerate() {
                 e.cpu.write_u32(b + i as u32 * 4, v)?;
             }
             0
@@ -2037,240 +1875,44 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             0
         }
         "GetVolume" | "GetPan" | "GetFrequency" | "GetStatus" => {
-            // Like Windows, volume and pan need their controls before the
-            // output is checked, and a primary's frequency is never available.
-            let control = match name {
-                "GetVolume" => CTRL_VOLUME,
-                "GetPan" => CTRL_PAN,
-                _ => 0,
+            let reading = match name {
+                "GetVolume" => calls::Reading::Volume,
+                "GetPan" => calls::Reading::Pan,
+                "GetFrequency" => calls::Reading::Frequency,
+                _ => calls::Reading::Status,
             };
-            if buf.flags & control != control {
-                return Ok(CONTROL_UNAVAILABLE);
-            }
-            if b == 0 {
-                return Ok(INVALID);
-            }
-            if name == "GetFrequency" && buf.flags & 1 != 0 && buf.flags & CTRL_FREQUENCY == 0 {
-                return Ok(CONTROL_UNAVAILABLE);
-            }
-            let value = match name {
-                "GetVolume" => buf.volume as u32,
-                "GetPan" => buf.pan as u32,
-                "GetFrequency" => buf
-                    .spatial
-                    .map_or(buf.frequency, |source| source.applied.frequency),
-                _ => {
-                    u32::from(buf.playing && !buf.finished(now))
-                        | if buf.playing && buf.looping { 4 } else { 0 }
-                        | if buf.acquired { 0x10 } else { 0 }
-                }
-            };
-            e.cpu.write_u32(b, value)?;
-            0
-        }
-        "SetVolume" => {
-            if buf.flags & CTRL_VOLUME == 0 {
-                return Ok(CONTROL_UNAVAILABLE);
-            }
-            if !(-10000..=0).contains(&(b as i32)) {
-                return Ok(INVALID);
-            }
-            buf.volume = b as i32;
-            spatialize(&s.audio, &s.listener.applied, buf);
-            0
-        }
-        "SetPan" => {
-            // A primary checks the control first, a secondary the range.
-            let primary = buf.flags & 1 != 0;
-            if primary && buf.flags & CTRL_PAN == 0 {
-                return Ok(CONTROL_UNAVAILABLE);
-            }
-            if !(-10000..=10000).contains(&(b as i32)) {
-                return Ok(INVALID);
-            }
-            if buf.flags & CTRL_PAN == 0 {
-                return Ok(CONTROL_UNAVAILABLE);
-            }
-            buf.pan = b as i32;
-            spatialize(&s.audio, &s.listener.applied, buf);
-            0
-        }
-        "SetFrequency" => {
-            if buf.flags & 1 != 0 || buf.flags & CTRL_FREQUENCY == 0 {
-                return Ok(CONTROL_UNAVAILABLE);
-            }
-            let freq = if b == 0 { buf.format.rate } else { b };
-            if !(100..=200000).contains(&freq) {
-                return Ok(INVALID);
-            }
-            // A 3D source keeps the requested rate and plays it Doppler-shifted.
-            let rate = match buf.spatial.as_mut() {
-                Some(source) => {
-                    source.set(spatial::IMMEDIATE, |source| source.frequency = freq);
-                    mix(&s.listener.applied, buf).1
-                }
-                None => freq,
-            };
-            if (buf.spatial.is_none() || rate != buf.frequency) && !retune(&s.audio, buf, rate) {
-                return Ok(INVALID_CALL);
+            match calls::read(buf, reading, b != 0, now) {
+                Ok(value) => e.cpu.write_u32(b, value)?,
+                Err(hr) => return Ok(hr),
             }
             0
         }
+        "SetVolume" => settle!(calls::set_volume(s, buf, b as i32)),
+        "SetPan" => settle!(calls::set_pan(s, buf, b as i32)),
+        "SetFrequency" => settle!(calls::set_frequency(s, buf, b)),
         "SetFormat" => {
-            if buf.flags & 1 == 0 {
-                return Ok(INVALID_CALL);
-            }
-            if buf.level == NORMAL {
-                return Ok(PRIORITY_NEEDED);
+            if let Err(hr) = calls::admit_format(buf) {
+                return Ok(hr);
             }
             if b == 0 {
                 return Ok(INVALID);
             }
-            // Like Windows, the primary keeps any consistent format as given;
-            // the mixer's output does not depend on it.
-            let bytes = described(e.cpu, b)?;
-            let channels = u16::from_le_bytes([bytes[2], bytes[3]]);
-            let extensible = bytes[..2] == [0xfe, 0xff];
-            let overwide = extensible
-                && bytes.len() >= 20
-                && u16::from_le_bytes([bytes[18], bytes[19]])
-                    > u16::from_le_bytes([bytes[14], bytes[15]]);
-            if !consistent(&bytes) || overwide {
-                return Ok(INVALID);
+            let described = described(e.cpu, b)?;
+            if let Err(hr) = calls::check_format(&described) {
+                return Ok(hr);
             }
-            if channels > 2 && !extensible {
-                return Ok(ALLOCATED);
-            }
-            if let Ok(format) = Format::read(e.cpu, b) {
-                buf.format = format;
-                buf.frequency = format.rate;
-            }
-            buf.described = bytes;
+            let format = Format::read(e.cpu, b).ok();
+            calls::set_format(buf, described, format);
             0
         }
-        "SetCurrentPosition" => {
-            if b >= buf.len {
-                return Ok(INVALID);
-            }
-            let base = b / buf.format.align() * buf.format.align();
-            let generation = buf.generation.wrapping_add(1);
-            s.audio.seek_ring(buf.audio_id, base, generation);
-            buf.base = base;
-            buf.last_play_us
-                .store(0, std::sync::atomic::Ordering::Relaxed);
-            buf.generation = generation;
-            0
-        }
+        "SetCurrentPosition" => settle!(calls::set_position(s, buf, b)),
         "Play" => {
-            if buf.flags & LOC_DEFER != 0 {
-                buf.acquire();
-            }
-            let ended = buf.finished(now);
-            if ended {
-                buf.writers.clear();
-            }
-            let starting = !buf.playing || ended;
-            let generation = if starting {
-                buf.generation.wrapping_add(1)
-            } else {
-                buf.generation
-            };
-            let base = if ended { 0 } else { buf.base };
-            if starting {
-                // A fresh start is a new playback generation. A naturally ended
-                // buffer can retain unconsumed PCM in the device latency window;
-                // it must not survive reuse of the same DirectSound object.
-                if let Some(trace) = s.trace.as_mut() {
-                    let mut bytes = vec![0; buf.len as usize];
-                    if buf.len != 0 {
-                        e.cpu
-                            .read(buf.storage_addr(), &mut bytes)
-                            .map_err(|error| error.to_string())?;
-                    }
-                    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
-                        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-                    });
-                    buf.trace_generation += 1;
-                    let generation = buf.trace_generation;
-                    let _ = writeln!(
-                        trace,
-                        "start us={now} id={a:08x} generation={generation} storage={:08x} bytes={} hash={hash:016x} base={} loop={} rate={} channels={} bits={}",
-                        buf.storage_addr(),
-                        buf.len,
-                        base,
-                        args[3] & 1,
-                        buf.frequency,
-                        buf.format.channels,
-                        buf.format.bits
-                    );
-                    if buf.len != 0
-                        && let Some(dir) = s.trace_pcm_dir.as_ref()
-                    {
-                        let path = dir.join(format!("{now}-{a:08x}-{generation}-{hash:016x}.pcm"));
-                        std::fs::write(&path, &bytes).map_err(|error| {
-                            format!("cannot write audio diagnostic {path:?}: {error}")
-                        })?;
-                        let _ = writeln!(
-                            trace,
-                            "dump us={now} id={a:08x} generation={generation} path={path:?}"
-                        );
-                        if s.trace_pcm_chunks {
-                            let path = dir.join(format!("chunks-{now}-{a:08x}-{generation}.pcm"));
-                            let file = std::fs::File::create(&path).map_err(|error| {
-                                format!("cannot write audio chunks {path:?}: {error}")
-                            })?;
-                            buf.trace_chunks = Some(ChunkDump {
-                                writer: std::io::BufWriter::new(file),
-                                path,
-                                bytes: 0,
-                            });
-                        }
-                    }
-                    buf.trace_pcm = Some(bytes);
-                    let _ = trace.flush();
-                }
-                if s.capture_digests && s.digests.len() < 4 && buf.len != 0 {
-                    let mut bytes = vec![0; buf.len as usize];
-                    e.cpu
-                        .read(buf.storage_addr(), &mut bytes)
-                        .map_err(|error| error.to_string())?;
-                    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
-                        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-                    });
-                    s.digests.push(PcmDigest {
-                        sample_rate: buf.format.rate,
-                        channels: buf.format.channels,
-                        bits_per_sample: buf.format.bits,
-                        bytes: buf.len,
-                        fnv1a64: hash,
-                    });
-                }
-            }
-            let looping = args[3] & 1 != 0;
-            // A start resumes where the buffer stopped or was set, as on
-            // Windows, not where the mixer stopped mixing ahead of it.
-            s.audio
-                .play_ring_at(buf.audio_id, looping, generation, starting.then_some(base));
-            if starting {
-                buf.base = base;
-                buf.last_play_us
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-            buf.generation = generation;
-            buf.playing = true;
-            buf.looping = looping;
+            let mem = Guest32::new(e.cpu);
+            calls::play(&mem, s, buf, a, now, args[3] & 1 != 0)?;
             0
         }
         "Stop" => {
-            let generation = buf.generation.wrapping_add(1);
-            s.audio.stop_ring_generation(buf.audio_id, generation);
-            buf.stop(now, s.audio.device_connected());
-            buf.generation = generation;
-            for &(offset, handle) in &buf.notifications {
-                if offset == u32::MAX {
-                    s.ready_notices.push(handle);
-                }
-            }
+            calls::stop(s, buf, now);
             0
         }
         "Restore" => 0,
@@ -2294,156 +1936,28 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     e.cpu.write_u32(output, 0)?;
                 }
             }
-            let flags = args[7];
-            if flags & !3 != 0 {
-                return Ok(INVALID);
-            }
-            let offset = if flags & 1 != 0 {
-                buf.cursors(now, s.audio.device_connected()).1
-            } else {
-                b
+            let lock = match calls::plan_lock(s, buf, now, b, c, args[7]) {
+                Ok(lock) => lock,
+                Err(hr) => return Ok(hr),
             };
-            // DSBLOCK_ENTIREBUFFER takes the whole length from the offset.
-            let len = if flags & 2 != 0 { buf.len } else { c };
-            if offset >= buf.len || len == 0 || len > buf.len {
-                return Ok(INVALID);
-            }
-            let n1 = len.min(buf.len - offset);
-            let n2 = len - n1;
-            let pieces = [(offset, n1), (0, n2)];
-            let overlaps = |&(at, n): &(u32, u32)| {
-                n != 0
-                    && buf
-                        .locks
-                        .iter()
-                        .any(|&(other, m, _)| at < other + m && other < at + n)
-            };
-            if pieces.iter().any(overlaps) {
-                return Ok(INVALID);
-            }
-            let Some(storage) = buf.storage.as_ref() else {
-                return Ok(INVALID_CALL);
-            };
-            let address2 = if n2 != 0 { storage.addr } else { 0 };
+            let [(address1, n1), (address2, n2)] = lock.outputs();
             for (output, value) in [
-                (p1, storage.addr + offset),
+                (p1, address1 as u32),
                 (n1_out, n1),
-                (p2, address2),
+                (p2, address2 as u32),
                 (n2_out, n2),
             ] {
                 if output != 0 {
                     e.cpu.write_u32(output, value)?;
                 }
             }
-            buf.locks.extend(
-                pieces
-                    .into_iter()
-                    .filter(|&(_, n)| n != 0)
-                    .map(|(at, n)| (at, n, (offset, len))),
-            );
-            let storage_id = storage.id;
-            let buf_audio_id = buf.audio_id;
-            if s.storage_records
-                .get(&storage_id)
-                .is_some_and(|record| record.live_buffers <= 1)
-            {
-                buf.note_writer(e.context, None);
-                s.audio.written(buf_audio_id, offset, len);
-            } else {
-                for &ident in s.buffer_ids.values() {
-                    if let Some(other) = s
-                        .com
-                        .get_identity_mut(&mut e.sys.objects, ident)
-                        .and_then(|obj| obj.buffer.as_mut())
-                        && other.storage.as_ref().is_some_and(|st| st.id == storage_id)
-                    {
-                        other.note_writer(e.context, None);
-                        s.audio.written(other.audio_id, offset, len);
-                    }
-                }
-            }
+            calls::commit_lock(&mut e.sys.objects, s, a, e.context, lock);
             0
         }
         "Unlock" => {
-            // Each address ends the lock starting there, whatever its size;
-            // the first one matching no lock stops with the earlier ones ended.
-            let storage_addr = buf.storage_addr();
-            let storage_id = buf.storage.as_ref().map(|storage| storage.id);
-            let buf_audio_id = buf.audio_id;
-            let mut ended = [(0u32, 0u32, (0, 0)); 2];
-            let mut ended_len = 0usize;
-            let mut result = 0;
-            for (address, size) in [(b, c), (args[3], args[4])] {
-                if address == 0 {
-                    continue;
-                }
-                let at = address.wrapping_sub(storage_addr);
-                let Some(i) = buf.locks.iter().position(|&(start, _, _)| start == at) else {
-                    result = INVALID;
-                    break;
-                };
-                let (start, n, lock) = buf.locks.swap_remove(i);
-                ended[ended_len] = (start, size.min(n), lock);
-                ended_len += 1;
-            }
-            let ended = &ended[..ended_len];
-            // A whole-buffer Lock can commit only a prefix. Conversely, both
-            // pieces of a wrapping Unlock can supply a single full preload.
-            let supplied = ended.iter().map(|&(_, len, _)| len).sum::<u32>();
-            if let Some(dump) = buf.trace_chunks.as_mut() {
-                let file_offset = dump.bytes;
-                for &(start, len, _) in ended {
-                    if len != 0 {
-                        let mut bytes = vec![0; len as usize];
-                        e.cpu
-                            .read(storage_addr + start, &mut bytes)
-                            .map_err(|error| error.to_string())?;
-                        dump.writer
-                            .write_all(&bytes)
-                            .map_err(|error| error.to_string())?;
-                        dump.bytes += u64::from(len);
-                    }
-                }
-                if let (Some(trace), Some(&(start, _, _))) = (s.trace.as_mut(), ended.first()) {
-                    let _ = writeln!(
-                        trace,
-                        "dma-write us={now} id={a:08x} generation={} byte_offset={start} count={} file_offset={file_offset} path={:?}",
-                        buf.trace_generation, supplied, dump.path
-                    );
-                }
-            }
-            if let Some(storage_id) = storage_id
-                && supplied != 0
-            {
-                if s.storage_records
-                    .get(&storage_id)
-                    .is_some_and(|record| record.live_buffers <= 1)
-                {
-                    buf.note_writer(e.context, Some(supplied));
-                    for &(start, len, lock) in ended {
-                        if len != 0 {
-                            s.audio.commit_piece(buf_audio_id, start, len, lock);
-                        }
-                    }
-                } else {
-                    for &ident in s.buffer_ids.values() {
-                        if let Some(other) = s
-                            .com
-                            .get_identity_mut(&mut e.sys.objects, ident)
-                            .and_then(|obj| obj.buffer.as_mut())
-                            && other.storage.as_ref().is_some_and(|st| st.id == storage_id)
-                        {
-                            other.note_writer(e.context, Some(supplied));
-                            for &(start, len, lock) in ended {
-                                if len != 0 {
-                                    s.audio.commit_piece(other.audio_id, start, len, lock);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            result
+            let pieces = [(u64::from(b), c), (u64::from(args[3]), args[4])];
+            let mem = Guest32::new(e.cpu);
+            calls::unlock(&mem, &mut e.sys.objects, s, a, e.context, now, pieces)?
         }
         _ => {
             return Err(CallError::Fail(format!(
@@ -2453,20 +1967,15 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
     };
     let ready = std::mem::take(&mut s.ready_notices);
-    notify(e, ready)?;
+    e.with_service_env(|senv| notify(senv, ready))?;
     Ok(value)
 }
-/// A deferred change to a buffer's 3D parameters.
-type SourceUpdate = Box<dyn Fn(&mut Source)>;
-
 /// `IDirectSound3DListener` on a primary buffer and `IDirectSound3DBuffer`
 /// on a secondary one; `parent` is the buffer's own interface.
 fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallError> {
     let args: [u32; 8] = std::array::from_fn(|i| e.arg(i as u32));
-    let float = |i: usize| f32::from_bits(args[i]);
-    let vector = |i: usize| Vector::from_words([args[i], args[i + 1], args[i + 2]]);
     let com = e.ext.get::<Sound>().com;
-    let Some(id) = com.identity::<Object>(&e.sys.objects, parent) else {
+    let Some(id) = com.identity::<Object>(&e.sys.objects, parent.into()) else {
         return Ok(INVALID);
     };
     let primary = com
@@ -2478,18 +1987,21 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
     if name.starts_with("Get") && (out == 0 || (name == "GetConeAngles" && args[2] == 0)) {
         return Ok(INVALID);
     }
-    // Setters end with the apply flag.
-    let apply = match name {
-        "SetOrientation" => Some(args[7]),
-        "SetPosition" | "SetVelocity" | "SetConeOrientation" => Some(args[4]),
-        "SetConeAngles" => Some(args[3]),
-        _ if name.starts_with("Set") => Some(args[2]),
-        _ => None,
-    };
-    if apply.is_some_and(|apply| apply > spatial::DEFERRED) {
+    if name.starts_with("Set") && name != "SetAllParameters" {
+        // Setters end with the apply flag.
+        let apply = match name {
+            "SetOrientation" => args[7],
+            "SetPosition" | "SetVelocity" | "SetConeOrientation" => args[4],
+            "SetConeAngles" => args[3],
+            _ => args[2],
+        };
+        let values = std::array::from_fn(|i| args[i + 1]);
+        return e.with_service_env(|senv| calls::set_spatial(senv, name, parent, values, apply));
+    }
+    let apply = args[2];
+    if name == "SetAllParameters" && apply > spatial::DEFERRED {
         return Ok(INVALID);
     }
-    let apply = apply.unwrap_or(spatial::IMMEDIATE);
     let write_float = |cpu: &mut dyn Guest, value: f32| cpu.write_u32(out, value.to_bits());
     let valid_size = |cpu: &dyn Guest, at: u32| {
         at != 0
@@ -2500,30 +2012,25 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
 
     if primary {
         let listener = e.ext.get::<Sound>().listener.applied;
-        let changed = |e: &mut Env<'_>, change: &dyn Fn(&mut Listener)| {
-            e.ext.get_mut::<Sound>().listener.set(apply, change)
-        };
-        let applied = match name {
+        match name {
             "GetAllParameters" => {
                 if !valid_size(e.cpu, out) {
                     return Ok(INVALID);
                 }
                 listener.write(e.cpu, out)?;
-                false
             }
-            "GetDistanceFactor" => write_float(e.cpu, listener.distance_factor).map(|()| false)?,
-            "GetDopplerFactor" => write_float(e.cpu, listener.doppler_factor).map(|()| false)?,
-            "GetRolloffFactor" => write_float(e.cpu, listener.rolloff_factor).map(|()| false)?,
+            "GetDistanceFactor" => write_float(e.cpu, listener.distance_factor)?,
+            "GetDopplerFactor" => write_float(e.cpu, listener.doppler_factor)?,
+            "GetRolloffFactor" => write_float(e.cpu, listener.rolloff_factor)?,
             "GetOrientation" => {
                 if args[2] == 0 {
                     return Ok(INVALID);
                 }
                 listener.front.write(e.cpu, out)?;
                 listener.top.write(e.cpu, args[2])?;
-                false
             }
-            "GetPosition" => listener.position.write(e.cpu, out).map(|()| false)?,
-            "GetVelocity" => listener.velocity.write(e.cpu, out).map(|()| false)?,
+            "GetPosition" => listener.position.write(e.cpu, out)?,
+            "GetVelocity" => listener.velocity.write(e.cpu, out)?,
             "SetAllParameters" => {
                 if !valid_size(e.cpu, out) {
                     return Ok(INVALID);
@@ -2531,70 +2038,17 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
                 let Some(new) = Listener::read(e.cpu, out)?.checked() else {
                     return Ok(INVALID);
                 };
-                changed(e, &|listener| *listener = new)
-            }
-            "SetDistanceFactor" => {
-                let factor = float(1);
-                if factor.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                    return Ok(INVALID);
-                }
-                changed(e, &|listener| listener.distance_factor = factor)
-            }
-            "SetDopplerFactor" | "SetRolloffFactor" => {
-                let factor = float(1);
-                if !(0.0..=10.0).contains(&factor) {
-                    return Ok(INVALID);
-                }
-                if name == "SetDopplerFactor" {
-                    changed(e, &|listener| listener.doppler_factor = factor)
-                } else {
-                    changed(e, &|listener| listener.rolloff_factor = factor)
-                }
-            }
-            "SetOrientation" => {
-                let Some((front, top)) = spatial::orientation(vector(1), vector(4)) else {
-                    return Ok(INVALID);
-                };
-                changed(e, &|listener| (listener.front, listener.top) = (front, top))
-            }
-            "SetPosition" => {
-                let position = vector(1);
-                changed(e, &|listener| listener.position = position)
-            }
-            "SetVelocity" => {
-                let velocity = vector(1);
-                changed(e, &|listener| listener.velocity = velocity)
+                e.with_service_env(|senv| {
+                    calls::set_listener(senv, apply, |listener| *listener = new)
+                })
             }
             "CommitDeferredSettings" => {
-                let s = e.ext.get_mut::<Sound>();
-                s.listener.commit();
-                for id in s.buffer_ids.values().copied().collect::<Vec<_>>() {
-                    if let Some(source) = com
-                        .get_identity_mut(&mut e.sys.objects, id)
-                        .and_then(|object| object.buffer.as_mut())
-                        .and_then(|buffer| buffer.spatial.as_mut())
-                    {
-                        source.commit();
-                    }
-                }
-                true
+                e.with_service_env(calls::commit_deferred);
             }
             _ => {
                 return Err(CallError::Fail(format!(
                     "unimplemented audio method IDirectSound3DListener::{name}"
                 )));
-            }
-        };
-        if applied {
-            let s = e.ext.get_mut::<Sound>();
-            for id in s.buffer_ids.values().copied().collect::<Vec<_>>() {
-                if let Some(buffer) = com
-                    .get_identity_mut(&mut e.sys.objects, id)
-                    .and_then(|object| object.buffer.as_mut())
-                    .filter(|buffer| buffer.spatial.is_some())
-                {
-                    spatialize(&s.audio, &s.listener.applied, buffer);
-                }
             }
         }
         return Ok(0);
@@ -2606,7 +2060,6 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
         .and_then(|buffer| buffer.spatial)
         .ok_or("3D control of a buffer without 3D processing")?;
     let current = source.applied;
-    let mut update: Option<SourceUpdate> = None;
     match name {
         "GetAllParameters" => {
             if !valid_size(e.cpu, out) {
@@ -2630,46 +2083,14 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
                 return Ok(INVALID);
             }
             let new = Source::read(e.cpu, out, current.frequency)?;
-            update = Some(Box::new(move |source| {
-                *source = Source {
-                    frequency: source.frequency,
-                    ..new
-                }
+            return Ok(e.with_service_env(|senv| {
+                calls::set_source(senv, id, apply, |source| {
+                    *source = Source {
+                        frequency: source.frequency,
+                        ..new
+                    }
+                })
             }));
-        }
-        "SetConeAngles" => {
-            let (inside, outside) = (args[1], args[2]);
-            update = Some(Box::new(move |source| {
-                (source.inside_cone, source.outside_cone) = (inside, outside)
-            }));
-        }
-        "SetConeOrientation" => {
-            let cone = vector(1);
-            update = Some(Box::new(move |source| source.cone = cone));
-        }
-        "SetConeOutsideVolume" => {
-            let volume = args[1] as i32;
-            update = Some(Box::new(move |source| source.cone_outside_volume = volume));
-        }
-        "SetMaxDistance" => {
-            let distance = float(1);
-            update = Some(Box::new(move |source| source.max_distance = distance));
-        }
-        "SetMinDistance" => {
-            let distance = float(1);
-            update = Some(Box::new(move |source| source.min_distance = distance));
-        }
-        "SetMode" => {
-            let mode = args[1];
-            update = Some(Box::new(move |source| source.mode = mode));
-        }
-        "SetPosition" => {
-            let position = vector(1);
-            update = Some(Box::new(move |source| source.position = position));
-        }
-        "SetVelocity" => {
-            let velocity = vector(1);
-            update = Some(Box::new(move |source| source.velocity = velocity));
         }
         _ => {
             return Err(CallError::Fail(format!(
@@ -2677,25 +2098,9 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
             )));
         }
     }
-    let Some(update) = update else {
-        return Ok(0);
-    };
-    // Each setter checks the parameters as they would be after it.
-    let mut checked = current;
-    update(&mut checked);
-    if !checked.valid() {
-        return Ok(INVALID);
-    }
-    let s = e.ext.get_mut::<Sound>();
-    let buffer = com
-        .get_identity_mut(&mut e.sys.objects, id)
-        .and_then(|object| object.buffer.as_mut())
-        .unwrap();
-    if buffer.spatial.as_mut().unwrap().set(apply, update) {
-        spatialize(&s.audio, &s.listener.applied, buffer);
-    }
     Ok(0)
 }
+
 /// The stereo gains and playback rate of `buf`: its 3D output, or its
 /// volume and pan when it has no 3D processing.
 fn mix(listener: &Listener, buf: &Buffer) -> ([f32; 2], u32) {
@@ -2727,7 +2132,10 @@ fn retune(audio: &AudioControl, buf: &mut Buffer, rate: u32) -> bool {
     true
 }
 fn count_create_failure(e: &mut Env<'_>, reason: CreateFailure) {
-    e.ext.get_mut::<Sound>().create_failures[reason as usize] += 1;
+    count_create_failure_ext(e.ext, reason);
+}
+fn count_create_failure_ext(ext: &mut adv_machine::Ext, reason: CreateFailure) {
+    ext.get_mut::<Sound>().create_failures[reason as usize] += 1;
 }
 
 fn call(e: &mut Env<'_>) -> Outcome {
@@ -2747,11 +2155,85 @@ fn call(e: &mut Env<'_>) -> Outcome {
     }
 }
 
+struct PumpWork {
+    next: Option<u64>,
+    fired: Vec<u32>,
+    events: Option<Events>,
+}
+
 /// Service device notifications and retirements. The callback owns a PCM read alias.
 pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
-    let guest_now = m.sys.clock.now_us();
+    let PumpWork {
+        next,
+        fired,
+        events,
+    } = pump_core(&mut m.sys.services, &mut m.ext, |addr| {
+        m.sys
+            .vm
+            .free(&mut m.cpu, addr)
+            .map_err(|error| error.to_string())
+    })?;
+    match events {
+        Some(events) => m.visit_context(None, |env| {
+            env.with_service_env(|senv| {
+                fired
+                    .into_iter()
+                    .try_for_each(|handle| (events.signal)(senv, handle))
+            })
+        })??,
+        None => {
+            for event in fired {
+                m.sys
+                    .set_event_with_priority(event, adv_machine::WakePriority::Audio);
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// Pure 64-bit [`pump`] operating directly on [`adv_machine::amd64::Vm64`],
+/// [`adv_machine::Services`], and [`adv_machine::Ext`].
+pub fn pump64(
+    vm: &mut adv_machine::amd64::Vm64,
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+    context: adv_machine::CtxId,
+) -> Result<Option<u64>, String> {
+    let PumpWork {
+        next,
+        fired,
+        events,
+    } = pump_core(services, ext, |_| Ok(()))?;
+    match events {
+        Some(events) => {
+            let mut senv = ServiceEnv {
+                context,
+                vm,
+                services,
+                ext,
+                thunk: 0,
+            };
+            fired
+                .into_iter()
+                .try_for_each(|handle| (events.signal)(&mut senv, handle))?;
+        }
+        None => {
+            for event in fired {
+                services.set_event_object(event, adv_machine::WakePriority::Audio, None);
+            }
+        }
+    }
+    Ok(next)
+}
+
+fn pump_core(
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+    mut free32: impl FnMut(u32) -> Result<(), String>,
+) -> Result<PumpWork, String> {
+    let guest_now = services.clock.now_us();
     let mut fired = Vec::new();
-    let s = m.ext.get_mut::<Sound>();
+    let s = ext.get_mut::<Sound>();
     s.audio.sync_clock(guest_now);
     (s.queued_samples, s.nonzero_samples) = s.audio.stream().rendered_samples();
     let now = s.playback_clock.now_us(guest_now);
@@ -2778,10 +2260,11 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
                         false
                     };
                     if should_free && let Some(record) = s.storage_records.remove(&storage_id) {
-                        m.sys
-                            .vm
-                            .free(&mut m.cpu, record.addr)
-                            .map_err(|error| error.to_string())?;
+                        if record.wide {
+                            s.retired_storage64.push(record.addr);
+                        } else {
+                            free32(record.addr as u32)?;
+                        }
                     }
                 }
             }
@@ -2794,7 +2277,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             let Some(buffer) = s
                 .buffer_ids
                 .get(&source)
-                .and_then(|&id| s.com.get_identity(&m.sys.objects, id)?.buffer.as_ref())
+                .and_then(|&id| s.com.get_identity(&services.objects, id)?.buffer.as_ref())
                 .filter(|buffer| buffer.generation == generation)
             else {
                 return false;
@@ -2831,7 +2314,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
     for &identity in s.buffer_ids.values() {
         let buffer = s
             .com
-            .get_identity_mut(&mut m.sys.objects, identity)
+            .get_identity_mut(&mut services.objects, identity)
             .unwrap()
             .buffer
             .as_mut()
@@ -2846,7 +2329,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
     // wake at the next notification or end its play cursor reaches.
     if !connected {
         for buffer in s
-            .buffers(&m.sys.objects)
+            .buffers(&services.objects)
             .filter(|buffer| buffer.playing && buffer.len != 0)
         {
             let progress = u64::from(buffer.cursor(now, connected));
@@ -2868,21 +2351,11 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             }
         }
     }
-    let events = s.host.events;
-    match events {
-        Some(events) => m.visit_context(None, |env| {
-            fired
-                .into_iter()
-                .try_for_each(|handle| (events.signal)(env, handle))
-        })??,
-        None => {
-            for event in fired {
-                m.sys
-                    .set_event_with_priority(event, adv_machine::WakePriority::Audio);
-            }
-        }
-    }
-    Ok(next)
+    Ok(PumpWork {
+        next,
+        fired,
+        events: s.host.events,
+    })
 }
 
 #[cfg(test)]
@@ -2898,7 +2371,7 @@ mod tests {
     const DATA: u32 = 0x500000;
     const STACK: u32 = 0x600000;
 
-    fn machine() -> Machine<JitCpu> {
+    pub(super) fn machine() -> Machine<JitCpu> {
         machine_with_limits(adv_machine::ObjectLimits::default())
     }
     fn machine_with_limits(limits: adv_machine::ObjectLimits) -> Machine<JitCpu> {
@@ -3399,6 +2872,55 @@ mod tests {
         }
         assert_eq!(m.sys.objects.object_count(), owners);
     }
+    // spec: DEV-AUDIO-12
+    #[test]
+    fn an_inconsistent_primary_format_is_refused_from_its_header_alone() {
+        let mut m = machine();
+        let device = device(&mut m);
+        m.cpu.write(DATA, &[0; 20]).unwrap();
+        for (at, value) in [(0, 20), (4, 0x81)] {
+            m.cpu.write_u32(DATA + at, value).unwrap();
+        }
+        let args = [device, DATA, DATA + 128, 0];
+        assert_eq!(invoke(&mut m, "IDirectSound::CreateSoundBuffer", &args), 0);
+        let primary = m.cpu.read_u32(DATA + 128).unwrap();
+        let args = [device, 0, 2];
+        assert_eq!(
+            invoke(&mut m, "IDirectSound::SetCooperativeLevel", &args),
+            0
+        );
+
+        // The header ends with its page, and nothing is mapped after it.
+        let end = DATA + 4096;
+        let format = end - 18;
+        assert!(!m.cpu.accessible(end, 1, Prot::READ));
+        let mut set = |align: u16| {
+            let mut header = [0; 18];
+            header[..2].copy_from_slice(&0xfffeu16.to_le_bytes());
+            header[2..4].copy_from_slice(&2u16.to_le_bytes());
+            header[4..8].copy_from_slice(&44100u32.to_le_bytes());
+            header[8..12].copy_from_slice(&176_400u32.to_le_bytes());
+            header[12..14].copy_from_slice(&align.to_le_bytes());
+            header[14..16].copy_from_slice(&16u16.to_le_bytes());
+            m.cpu.write(format, &header).unwrap();
+            let name = "IDirectSoundBuffer8::SetFormat";
+            with_call(&mut m, name, &[primary, format], |env| {
+                let mut cpu = crate::test_support::ReadLog::new(&mut *env.cpu);
+                let hr = result(&mut Env {
+                    context: env.context,
+                    cpu: &mut cpu,
+                    sys: &mut *env.sys,
+                    ext: &mut *env.ext,
+                    thunk: env.thunk,
+                })
+                .unwrap();
+                (hr, cpu.within(end, 4096))
+            })
+        };
+        assert_eq!(set(3), (INVALID, vec![]));
+        // A consistent one is kept as given, though the mixer looks further.
+        assert_eq!(set(4), (0, vec![(format, 40)]));
+    }
     // spec: DEV-AUDIO-10, DEV-AUDIO-12
     #[test]
     fn each_device_has_one_primary_buffer_that_outlives_its_references() {
@@ -3714,7 +3236,8 @@ mod tests {
         m.cpu.read_u32(DATA + 132).unwrap()
     }
     fn advance(m: &mut Machine<JitCpu>, us: u64) {
-        m.sys.clock.advance_to(m.sys.clock.now_us() + us);
+        let now = m.sys.clock.now_us();
+        m.sys.clock.advance_to(now + us);
     }
 
     // spec: DEV-AUDIO-1, GFX-PACE-1
@@ -4138,7 +3661,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, b)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(storage, &[192; 64]).unwrap();
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]),
@@ -4244,7 +3767,7 @@ mod tests {
                 .get::<Sound>()
                 .buffer(&m.sys.objects, b)
                 .unwrap()
-                .storage_addr();
+                .storage_addr() as u32;
             let bytes = if format.bits == 8 {
                 vec![192; 100]
             } else {
@@ -4308,7 +3831,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, b)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(ptr, &[192; 100]).unwrap();
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]);
         pump(&mut m).unwrap();
@@ -4375,13 +3898,13 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, voice)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         let music_storage = m
             .ext
             .get::<Sound>()
             .buffer(&m.sys.objects, music)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(voice_storage, &[192; 1000]).unwrap();
         m.cpu.write(music_storage, &[160; 1000]).unwrap();
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[voice, 0, 0, 0]);
@@ -4436,7 +3959,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, voice)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(storage, &[192; 30]).unwrap();
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[voice, 0, 0, 0]);
         pump(&mut m).unwrap();
@@ -4470,7 +3993,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, voice)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(storage, &[192; 500]).unwrap();
         m.cpu.write(storage + 500, &[64; 500]).unwrap();
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[voice, 0, 0, 0]);
@@ -4510,13 +4033,13 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, voice)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         let music_storage = m
             .ext
             .get::<Sound>()
             .buffer(&m.sys.objects, music)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(voice_storage, &[192; 1000]).unwrap();
         m.cpu.write(music_storage, &[160; 1000]).unwrap();
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[voice, 0, 0, 0]);
@@ -4529,7 +4052,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, next_voice)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(next_storage, &[64; 1000]).unwrap();
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[next_voice, 0, 0, 0]);
         pump(&mut m).unwrap();
@@ -4554,7 +4077,7 @@ mod tests {
         );
         let (source, storage) = {
             let buffer = &m.ext.get::<Sound>().buffer(&m.sys.objects, voice).unwrap();
-            (buffer.audio_id, buffer.storage_addr())
+            (buffer.audio_id, buffer.storage_addr() as u32)
         };
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[voice, 0, 0, 1]);
         let audio = m.ext.get::<Sound>().audio.clone();
@@ -4571,7 +4094,7 @@ mod tests {
             m.ext
                 .get::<Sound>()
                 .com
-                .get::<Object>(&m.sys.objects, voice)
+                .get::<Object>(&m.sys.objects, voice.into())
                 .is_none()
         );
         assert!(
@@ -4620,7 +4143,7 @@ mod tests {
         let sound = m.ext.get::<Sound>();
         sound
             .com
-            .get_mut::<Object>(&mut m.sys.objects, b)
+            .get_mut::<Object>(&mut m.sys.objects, b.into())
             .unwrap()
             .buffer
             .as_mut()
@@ -4795,7 +4318,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, b)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(ptr, &[192; 100]).unwrap();
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]);
         for _ in 0..1000 {
@@ -4866,7 +4389,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, orig)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(orig_storage, &[192; 100]).unwrap(); // amplitude 0.5
 
         // Duplicate orig -> dup
@@ -5008,7 +4531,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, orig)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(storage, &[192; 100]).unwrap();
 
         // Duplicate orig -> dup1
@@ -5218,7 +4741,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, b)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         let first_half: Vec<u8> = 16384i16
             .to_le_bytes()
             .into_iter()
@@ -5304,7 +4827,7 @@ mod tests {
             .get::<Sound>()
             .buffer(&m.sys.objects, b)
             .unwrap()
-            .storage_addr();
+            .storage_addr() as u32;
         m.cpu.write(storage, &[192; 200]).unwrap();
         let mut reader = audio.stream().device_reader(1000, 2).unwrap();
         reader.read(&mut [0.0; 4000], 0);
