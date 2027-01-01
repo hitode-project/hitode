@@ -392,11 +392,18 @@ fn storage_shape(
     ) -> Option<(u32, Vec<u32>, u32)> {
         match &module.types[ty].inner {
             TypeInner::Array { stride, .. } => Some((*stride, path, at)),
-            TypeInner::Struct { members, .. } => members.iter().enumerate().find_map(|(i, m)| {
-                let mut path = path.clone();
-                path.push(i as u32);
-                array(module, m.ty, path, at + m.offset)
-            }),
+            TypeInner::Struct { members, .. } => {
+                // Offsetting one array would leave its siblings at the start
+                // of the buffer. Index a fixed-size block as a whole instead.
+                if members.len() != 1 && !module.types[ty].inner.is_dynamically_sized(&module.types)
+                {
+                    return None;
+                }
+                let member = members.last()?;
+                let mut path = path;
+                path.push((members.len() - 1) as u32);
+                array(module, member.ty, path, at + member.offset)
+            }
             _ => None,
         }
     }
@@ -651,7 +658,7 @@ impl Device {
             }
         };
         let info = validate(&module, naga::valid::ValidationFlags::all())?;
-        let requires_storage_sets = requires_storage_sets(&module, &info);
+        let mut requires_storage_sets = requires_storage_sets(&module, &info);
         let entries: Vec<_> = module
             .entry_points
             .iter()
@@ -701,6 +708,11 @@ impl Device {
                 }
                 if matches!(global.space, naga::AddressSpace::Storage { .. }) {
                     let shape = storage_shape(&module, global.ty, &layouter);
+                    // A heap offset counts whole blocks. Use a descriptor's
+                    // byte offset when an aligned slice can start between them.
+                    let alignment = self.0.caps.limits.storage_offset_alignment;
+                    requires_storage_sets |=
+                        shape.path.is_none() && !alignment.is_multiple_of(shape.stride);
                     for (index, strides) in storage_strides.iter_mut().enumerate() {
                         let usage = info.get_entry_point(index)[handle];
                         if !usage.is_empty() {
@@ -1309,7 +1321,14 @@ fn rewrite_function(
         match old[handle] {
             E::Access { base, .. } | E::AccessIndex { base, .. } if arrays.contains_key(&base) => {
                 let index = match expr {
-                    E::Access { index, .. } => index,
+                    E::Access { index, .. } => function.expressions.append(
+                        E::As {
+                            expr: index,
+                            kind: naga::ScalarKind::Uint,
+                            convert: Some(4),
+                        },
+                        Span::UNDEFINED,
+                    ),
                     _ => literals[&handle],
                 };
                 let index = function.expressions.append(
