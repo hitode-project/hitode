@@ -575,12 +575,13 @@ fn release(env: &mut Env<'_>) -> Outcome {
 
 fn retire(env: &mut ServiceEnv<'_>, released: Release) -> ServiceOutcome {
     let status = released.references;
-    let interfaces = reclaim(env, released);
-    drop_private(env, interfaces, status)
+    let (interfaces, interfaces64) = reclaim(env, released);
+    drop_private64(env, interfaces64, interfaces, status)
 }
 
-/// Settles host-side releases and returns the private interfaces left for the guest to release.
-fn reclaim(env: &mut ServiceEnv<'_>, released: Release) -> Vec<u32> {
+/// Settles host-side releases and returns the 32-bit and 64-bit private
+/// interfaces left for the guest to release.
+fn reclaim(env: &mut ServiceEnv<'_>, released: Release) -> (Vec<u32>, Vec<u64>) {
     #[cfg(feature = "gpu")]
     for event in released.keyed_wakes {
         env.services.set_event(event);
@@ -601,7 +602,42 @@ fn reclaim(env: &mut ServiceEnv<'_>, released: Release) -> Vec<u32> {
     for addr in released.storage {
         free_storage(env, addr);
     }
-    released.private_interfaces
+    (released.private_interfaces, released.private_interfaces64)
+}
+
+fn drop_private64(
+    env: &mut ServiceEnv<'_>,
+    mut interfaces64: Vec<u64>,
+    interfaces32: Vec<u32>,
+    status: u32,
+) -> ServiceOutcome {
+    while let Some(pointer) = interfaces64.pop() {
+        if pointer == 0 {
+            continue;
+        }
+        return unknown64(env, pointer, 2, move |env| {
+            drop_private64(env, interfaces64, interfaces32, status)
+        });
+    }
+    drop_private(env, interfaces32, status)
+}
+
+fn unknown64(
+    env: &mut ServiceEnv<'_>,
+    pointer: u64,
+    slot: u32,
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let target = env
+        .vm
+        .mem()
+        .read_u64(pointer)
+        .and_then(|vtable| env.vm.mem().read_u64(vtable + u64::from(slot) * 8))
+        .ok();
+    let Some(target) = target else {
+        return ServiceOutcome::Return(Error::InvalidArgument.hresult());
+    };
+    ServiceOutcome::call(target, CallAbi::Windows, [pointer], move |env, _| then(env))
 }
 
 fn drop_private(env: &mut ServiceEnv<'_>, mut interfaces: Vec<u32>, status: u32) -> ServiceOutcome {

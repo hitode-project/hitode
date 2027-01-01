@@ -106,7 +106,9 @@ pub fn create(
 /// is released here and not by a guest call.
 pub fn drop_reference(env: &mut ServiceEnv<'_>, pointer: u32) {
     let released = table(env).release(&mut env.services.objects, pointer);
-    for adapter in reclaim(env, released) {
+    let (adapters, interfaces64) = reclaim(env, released);
+    debug_assert!(interfaces64.is_empty());
+    for adapter in adapters {
         crate::dxgi::release_device_adapter(env, adapter);
     }
 }

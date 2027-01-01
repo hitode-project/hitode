@@ -191,8 +191,15 @@ pub trait Buffers: Sync {
         device: u32,
         buffers: &[u32],
         interfaces: &mut Vec<u32>,
+        interfaces64: &mut Vec<u64>,
     );
-    fn release(&self, env: &mut ServiceEnv<'_>, pointer: u32, interfaces: &mut Vec<u32>);
+    fn release(
+        &self,
+        env: &mut ServiceEnv<'_>,
+        pointer: u32,
+        interfaces: &mut Vec<u32>,
+        interfaces64: &mut Vec<u64>,
+    );
     fn present(
         &self,
         env: &mut ServiceEnv<'_>,
@@ -260,7 +267,13 @@ pub(super) struct Chain {
 }
 
 impl Chain {
-    pub fn destroy(self, env: &mut ServiceEnv<'_>, pointer: u32, interfaces: &mut Vec<u32>) {
+    pub fn destroy(
+        self,
+        env: &mut ServiceEnv<'_>,
+        pointer: u32,
+        interfaces: &mut Vec<u32>,
+        interfaces64: &mut Vec<u64>,
+    ) {
         if self.window != 0
             && let std::collections::btree_map::Entry::Occupied(mut entry) = env
                 .ext
@@ -278,7 +291,7 @@ impl Chain {
         }
         let backend = env.ext.get::<Services>().buffers;
         for buffer in self.buffers {
-            backend.release(env, buffer, interfaces);
+            backend.release(env, buffer, interfaces, interfaces64);
         }
         interfaces.push(self.device);
         if self.target != 0 {

@@ -98,8 +98,16 @@ impl Buffers for Device {
     fn referenced(&self, _: &ServiceEnv<'_>, _: u32) -> bool {
         false
     }
-    fn unbind(&self, _: &mut ServiceEnv<'_>, _: u32, _: &[u32], _: &mut Vec<u32>) {}
-    fn release(&self, env: &mut ServiceEnv<'_>, _: u32, _: &mut Vec<u32>) {
+    fn unbind(
+        &self,
+        _: &mut ServiceEnv<'_>,
+        _: u32,
+        _: &[u32],
+        _: &mut Vec<u32>,
+        _: &mut Vec<u64>,
+    ) {
+    }
+    fn release(&self, env: &mut ServiceEnv<'_>, _: u32, _: &mut Vec<u32>, _: &mut Vec<u64>) {
         env.ext.get_mut::<Fixture>().held[1] -= 1;
     }
     fn present(

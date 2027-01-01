@@ -141,10 +141,9 @@ pub(super) fn found(
     })())
 }
 
-pub(super) fn retire64(call: &mut Call<'_>, mut released: Release) -> ServiceOutcome {
+pub(super) fn retire64(call: &mut Call<'_>, released: Release) -> ServiceOutcome {
     let status = released.references;
-    let interfaces64 = std::mem::take(&mut released.private_interfaces64);
-    let interfaces32 = {
+    let (interfaces32, interfaces64) = {
         let env = &mut call.env();
         super::reclaim(env, released)
     };

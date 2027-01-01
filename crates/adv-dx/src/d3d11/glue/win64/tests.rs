@@ -1,6 +1,6 @@
 //! A device and its immediate context driven by a 64-bit caller.
 use super::*;
-use crate::win64::tests::{Arg, DATA, Guest, UNMAPPED, args, check_registered, slot};
+use crate::win64::tests::{Arg, CALLBACK, DATA, Guest, UNMAPPED, args, check_registered, slot};
 use adv_abi::types::{DXGI_MODE_DESC, DXGI_SWAP_CHAIN_DESC};
 
 mod bridged;
@@ -541,4 +541,126 @@ fn a_swap_chain_that_runs_out_of_room_leaves_nothing_behind() {
     // Seven for the device, one for the chain, three for each of two buffers
     // and one for the handle to wait on.
     assert_eq!(create_with_growing_room(&mut guest, 0), (0, 7 + 1 + 6 + 1));
+}
+
+// spec: GFX-INTEROP-1, GFX-RES-1
+#[test]
+fn binding_retirement_releases_win64_private_interfaces() {
+    let mut fixture = Fixture::new();
+    let guid = DATA + 0x40;
+    fixture.guest.put(guid, [0x11u8; 16]);
+
+    // Build two guest-implemented 64-bit COM objects above 4 GiB.
+    let vtable = DATA + 0x980;
+    let add_ref_fn = CALLBACK;
+    let release_fn = CALLBACK + 0x10;
+    fixture.guest.put(vtable, [0u64, add_ref_fn, release_fn]);
+    let guest_unk1 = DATA + 0x900;
+    let guest_unk2 = DATA + 0x940;
+    assert!(guest_unk1 >> 32 != 0 && guest_unk2 >> 32 != 0);
+    fixture.guest.put(guest_unk1, vtable);
+    fixture.guest.put(guest_unk2, vtable);
+
+    let set_private = |fixture: &mut Fixture, target: u64, unk: u64| {
+        let outcome = fixture.guest.outcome(
+            "d3d11.dll",
+            "ID3D11Buffer::SetPrivateDataInterface",
+            args![target, guid, unk],
+        );
+        assert!(outcome.is_none());
+        let (rip, reg_args) = fixture.guest.entered_code();
+        assert_eq!((rip, reg_args[0]), (add_ref_fn, unk));
+        assert_eq!(fixture.guest.answer(2), Some(0));
+    };
+
+    // Case 1: bind vertex buffer -> release public ref -> ClearState releases guest_unk1.
+    let vb = fixture.buffer(1);
+    set_private(&mut fixture, vb, guest_unk1);
+    fixture.guest.put(ARRAY, vb);
+    fixture.guest.put(WORDS, 16u32);
+    fixture.guest.put(MORE, 0u32);
+    fixture.context("IASetVertexBuffers", args![0u32, 1u32, ARRAY, WORDS, MORE]);
+    // Public ref drops to 0, but context binding keeps the buffer alive.
+    assert_eq!(
+        fixture
+            .guest
+            .call("d3d11.dll", "ID3D11Buffer::Release", args![vb]),
+        0
+    );
+    let clear_slot = slot("ID3D11DeviceContext2", "ClearState");
+    assert!(
+        fixture
+            .guest
+            .method_outcome(fixture.context, clear_slot, args![fixture.context])
+            .is_none()
+    );
+    let (rip, reg_args) = fixture.guest.entered_code();
+    assert_eq!((rip, reg_args[0]), (release_fn, guest_unk1));
+    assert_eq!(fixture.guest.answer(0), Some(0));
+
+    // Case 2: bind constant buffer -> release public ref -> rebind with null releases guest_unk2.
+    let cb = fixture.buffer(4);
+    set_private(&mut fixture, cb, guest_unk2);
+    fixture.guest.put(ARRAY, cb);
+    fixture.context("PSSetConstantBuffers", args![0u32, 1u32, ARRAY]);
+    assert_eq!(
+        fixture
+            .guest
+            .call("d3d11.dll", "ID3D11Buffer::Release", args![cb]),
+        0
+    );
+    fixture.guest.put(ARRAY, 0u64);
+    let ps_cb_slot = slot("ID3D11DeviceContext2", "PSSetConstantBuffers");
+    assert!(
+        fixture
+            .guest
+            .method_outcome(
+                fixture.context,
+                ps_cb_slot,
+                args![fixture.context, 0u32, 1u32, ARRAY]
+            )
+            .is_none()
+    );
+    let (rip, reg_args) = fixture.guest.entered_code();
+    assert_eq!((rip, reg_args[0]), (release_fn, guest_unk2));
+    assert_eq!(fixture.guest.answer(0), Some(0));
+
+    // Case 3: host COM object stored as private interface is also released on ClearState.
+    let before = owned(&fixture.guest.env());
+    let ib = fixture.buffer(2);
+    let priv_buf = fixture.buffer(4);
+    assert!(
+        fixture
+            .guest
+            .outcome(
+                "d3d11.dll",
+                "ID3D11Buffer::SetPrivateDataInterface",
+                args![ib, guid, priv_buf]
+            )
+            .is_none()
+    );
+    // `SetPrivateDataInterface` calls `priv_buf->AddRef()` through its ComArena64 stub;
+    // run that inner stub call and resume `SetPrivateDataInterface`.
+    let add_ref_ret = fixture.guest.within(|guest| {
+        let add_ref_slot = slot("ID3D11Buffer", "AddRef");
+        guest.method(priv_buf, add_ref_slot, args![])
+    });
+    assert_eq!(add_ref_ret, 2);
+    assert_eq!(fixture.guest.answer(u64::from(add_ref_ret)), Some(0));
+    // Drop public ref on priv_buf; ib holds the remaining ref via private_interfaces64.
+    assert_eq!(
+        fixture
+            .guest
+            .call("d3d11.dll", "ID3D11Buffer::Release", args![priv_buf]),
+        1
+    );
+    fixture.context("IASetIndexBuffer", args![ib, 42u32, 0u32]);
+    assert_eq!(
+        fixture
+            .guest
+            .call("d3d11.dll", "ID3D11Buffer::Release", args![ib]),
+        0
+    );
+    fixture.context("ClearState", args![]);
+    assert_eq!(owned(&fixture.guest.env()), before);
 }

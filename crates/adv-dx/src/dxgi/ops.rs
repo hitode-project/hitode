@@ -448,7 +448,7 @@ fn destroy(
                 if chain.fullscreen.Windowed == 0 {
                     release_output(env, this, interfaces);
                 }
-                chain.destroy(env, this, interfaces);
+                chain.destroy(env, this, interfaces, interfaces64);
             }
             Kind::Duplication(duplication) => {
                 env.ext.get_mut::<State>().output.duplicating = false;
@@ -464,6 +464,23 @@ fn destroy(
     released.references
 }
 
+pub(super) fn release_interfaces_all(
+    env: &mut ServiceEnv<'_>,
+    mut interfaces64: Vec<u64>,
+    interfaces: Vec<u32>,
+    result: u32,
+) -> ServiceOutcome {
+    while let Some(pointer) = interfaces64.pop() {
+        if pointer == 0 {
+            continue;
+        }
+        return unknown_call64(env, pointer, 2, move |env| {
+            release_interfaces_all(env, interfaces64, interfaces, result)
+        });
+    }
+    release_interfaces(env, interfaces, result)
+}
+
 pub(super) fn release_interfaces(
     env: &mut ServiceEnv<'_>,
     mut interfaces: Vec<u32>,
@@ -475,6 +492,23 @@ pub(super) fn release_interfaces(
         }),
         None => ServiceOutcome::Return(result),
     }
+}
+
+fn unknown_call64(
+    env: &mut ServiceEnv<'_>,
+    pointer: u64,
+    slot: u32,
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let target = env
+        .vm
+        .mem()
+        .read_u64(pointer)
+        .and_then(|vtable| env.vm.mem().read_u64(vtable + u64::from(slot) * 8));
+    let Ok(target) = target else {
+        return ServiceOutcome::Return(Error::InvalidCall.hresult());
+    };
+    ServiceOutcome::call(target, CallAbi::Windows, [pointer], move |env, _| then(env))
 }
 
 fn unknown_call(

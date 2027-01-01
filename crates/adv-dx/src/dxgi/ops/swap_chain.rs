@@ -513,6 +513,7 @@ pub fn resize_buffers(
     flags: u32,
 ) -> ServiceOutcome {
     let mut release = Vec::new();
+    let mut release64 = Vec::new();
     let result = (|| {
         let backend = services(env)?;
         let state = chain(env, this)?;
@@ -522,7 +523,7 @@ pub fn resize_buffers(
         if (raw.Flags ^ flags) & 64 != 0 {
             return Err(Error::InvalidCall);
         }
-        backend.unbind(env, device, &current, &mut release);
+        backend.unbind(env, device, &current, &mut release, &mut release64);
         let resize = Resize {
             buffers,
             size,
@@ -544,12 +545,12 @@ pub fn resize_buffers(
         chain.source = [desc.desc().Width, desc.desc().Height];
         chain.generation = 0;
         for pointer in previous {
-            backend.release(env, pointer, &mut release);
+            backend.release(env, pointer, &mut release, &mut release64);
         }
         Ok(())
     })();
     let status = result.map_or_else(|error: Error| error.hresult(), |()| 0);
-    release_interfaces(env, release, status)
+    release_interfaces_all(env, release64, release, status)
 }
 
 pub fn resize_target(env: &mut ServiceEnv<'_>, this: u32, mode: DXGI_MODE_DESC) -> ServiceOutcome {
