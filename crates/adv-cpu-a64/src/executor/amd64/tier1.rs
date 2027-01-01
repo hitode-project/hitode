@@ -15,7 +15,9 @@ use crate::{
         Size::{W, X},
     },
     policy::region::Budget,
-    translate::front::amd64::{Instruction, K, M, R, gpr, gpr_facts, width},
+    translate::front::amd64::{
+        ConditionCode as C, Instruction, K, M, R, RflagsBits as F, gpr, gpr_facts, width,
+    },
 };
 use std::mem::offset_of;
 
@@ -372,9 +374,16 @@ fn emit_site(
     #[cfg(test)]
     let mut offsets = Vec::new();
     let mut skip = false;
+    let mut parity_bit = false;
     for (n, i) in insns.iter().enumerate() {
         #[cfg(test)]
         offsets.push(l.a.offset() / 4);
+        // A scalar floating comparison writes a canonical 0 or 1 to
+        // the parity byte. Until the next writer or join, only bit 0
+        // can contribute to its parity.
+        if plan.joins[n] {
+            parity_bit = false;
+        }
         let before = n.checked_sub(1).map_or(0, |n| writes[n]);
         l.reuse.advance(before, n == 0 || plan.joins[n]);
         if skip {
@@ -448,6 +457,8 @@ fn emit_site(
                     );
                 } else if let Some(condition) = demand.condition {
                     l.a.b_cond(condition, dest);
+                } else if parity_bit && matches!(i.condition_code(), C::p | C::np) {
+                    l.a.tbz(i.condition_code() == C::np, abi::FLAGS, abi::PARITY, dest);
                 } else if let Some((bit, set)) = Lower::flag_bit(i.condition_code()) {
                     l.a.tbz(set, abi::FLAGS, bit, dest);
                 } else {
@@ -678,6 +689,12 @@ fn emit_site(
                 access.owed.clone_from(&demand.after);
                 access.completed = if optimize { insns.len() } else { n + 1 };
             }
+        }
+        if i.rflags_modified() & F::PF != 0 {
+            parity_bit = matches!(
+                i.mnemonic(),
+                M::Comiss | M::Ucomiss | M::Comisd | M::Ucomisd
+            );
         }
         recoveries.extend((sites..l.sites.len()).map(|_| l.slow));
     }

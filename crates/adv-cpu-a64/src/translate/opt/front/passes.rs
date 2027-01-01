@@ -375,25 +375,27 @@ fn entry_flags(func: &mut Func, demand: Option<&[FlagSet]>) -> bool {
         };
         let params = func.blocks[b].params.clone();
         for (p, &param) in params.iter().enumerate() {
-            let arrivals: Vec<Value> = func
+            if func.ty(param) != Type::Flags {
+                continue;
+            }
+            let mut replaces = false;
+            let safe = func
                 .blocks
                 .iter()
                 .flat_map(|block| block.end.targets())
                 .filter(|t| t.block.0 as usize == b)
-                .map(|t| t.args[p])
-                .collect();
-            if func.ty(param) != Type::Flags
-                || arrivals.iter().all(|&v| v == base)
-                || !arrivals
-                    .iter()
-                    .all(|&v| from_entry(v, param, observed[param.0 as usize]))
-            {
+                .all(|t| {
+                    let v = t.args[p];
+                    replaces |= v != base;
+                    from_entry(v, param, observed[param.0 as usize])
+                });
+            if !safe || !replaces {
                 continue;
             }
             changed = true;
             let mut edges = Vec::new();
             for (s, block) in func.blocks.iter_mut().enumerate() {
-                for (k, target) in targets_mut(&mut block.end).into_iter().enumerate() {
+                for (k, target) in targets_mut(&mut block.end).enumerate() {
                     if target.block.0 as usize == b && target.charge > 0 {
                         edges.push((s, k, target.args.clone()));
                     }
@@ -448,8 +450,7 @@ fn split_checkpoint(
     });
     let record = func.record(record);
     let split = func.block(Some(Head { record }));
-    let mut ends = targets_mut(&mut func.blocks[from].end);
-    let target = &mut ends[k];
+    let target = targets_mut(&mut func.blocks[from].end).nth(k).unwrap();
     let through = std::mem::take(&mut target.args);
     target.block = split;
     func.blocks[split.0 as usize].end = End::Jump(Target {
@@ -543,12 +544,13 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
     }
 }
 
-fn targets_mut(end: &mut End) -> Vec<&mut Target> {
-    match end {
-        End::Jump(t) => vec![t],
-        End::Branch { taken, fall, .. } => vec![taken, fall],
-        _ => Vec::new(),
-    }
+fn targets_mut(end: &mut End) -> impl Iterator<Item = &mut Target> {
+    let list = match end {
+        End::Jump(t) => [Some(t), None],
+        End::Branch { taken, fall, .. } => [Some(taken), Some(fall)],
+        End::Unset | End::Exit(_) => [None, None],
+    };
+    list.into_iter().flatten()
 }
 
 fn resolve(mut value: Value, aliases: &[Value]) -> Value {
@@ -706,11 +708,7 @@ fn propagate(func: &mut Func) -> bool {
         for (_, op) in &mut block.insts {
             map_op(op, &alias);
         }
-        for target in match &mut block.end {
-            End::Jump(t) => vec![t],
-            End::Branch { taken, fall, .. } => vec![taken, fall],
-            _ => Vec::new(),
-        } {
+        for target in targets_mut(&mut block.end) {
             for v in &mut target.args {
                 *v = resolve(*v, &alias);
             }
@@ -720,11 +718,7 @@ fn propagate(func: &mut Func) -> bool {
         }
     }
     for block in &mut func.blocks {
-        for target in match &mut block.end {
-            End::Jump(t) => vec![t],
-            End::Branch { taken, fall, .. } => vec![taken, fall],
-            _ => Vec::new(),
-        } {
+        for target in targets_mut(&mut block.end) {
             if let Some((_, indices)) = remove.iter().find(|(b, _)| *b == target.block) {
                 for &i in indices.iter().rev() {
                     target.args.remove(i);
@@ -1160,11 +1154,7 @@ fn reachable(func: &mut Func) -> bool {
         keep
     });
     for block in &mut func.blocks {
-        for target in match &mut block.end {
-            End::Jump(t) => vec![t],
-            End::Branch { taken, fall, .. } => vec![taken, fall],
-            _ => Vec::new(),
-        } {
+        for target in targets_mut(&mut block.end) {
             target.block = Block(ids[target.block.0 as usize]);
         }
     }
@@ -1249,11 +1239,7 @@ fn dead(func: &mut Func) {
         block
             .insts
             .retain(|(r, op)| r.is_some_and(|r| live[r.0 as usize]) || op.effect());
-        for t in match &mut block.end {
-            End::Jump(t) => vec![t],
-            End::Branch { taken, fall, .. } => vec![taken, fall],
-            _ => Vec::new(),
-        } {
+        for t in targets_mut(&mut block.end) {
             for &i in removed[t.block.0 as usize].iter().rev() {
                 t.args.remove(i);
             }
@@ -2454,35 +2440,37 @@ fn forward_stores(func: &mut Func) -> bool {
 }
 
 fn join(func: &mut Func) {
-    loop {
-        let mut preds = vec![0; func.blocks.len()];
-        for b in &func.blocks {
-            for t in b.end.targets() {
-                preds[t.block.0 as usize] += 1;
-            }
+    let mut preds = vec![0; func.blocks.len()];
+    for block in &func.blocks {
+        for target in block.end.targets() {
+            preds[target.block.0 as usize] += 1;
         }
-        let pair = func.blocks.iter().enumerate().find_map(|(i, b)| {
-            let End::Jump(t) = &b.end else {
-                return None;
-            };
+    }
+    // Absorbing a sole successor moves its outgoing edges to its predecessor.
+    // No surviving block changes its predecessor count or its index.
+    let mut changed = false;
+    for i in 0..func.blocks.len() {
+        while let End::Jump(t) = &func.blocks[i].end {
             let j = t.block.0 as usize;
-            (j != 0
-                && j != i
-                && t.charge == 0
-                && preds[j] == 1
-                && func.blocks[j].head.is_none()
-                && func.blocks[j].params.is_empty())
-            .then_some((i, j))
-        });
-        let Some((a, b)) = pair else {
-            break;
-        };
-        let insts = std::mem::take(&mut func.blocks[b].insts);
-        let pcs = std::mem::take(&mut func.blocks[b].pcs);
-        let end = std::mem::replace(&mut func.blocks[b].end, End::Unset);
-        func.blocks[a].insts.extend(insts);
-        func.blocks[a].pcs.extend(pcs);
-        func.blocks[a].end = end;
+            if j == 0
+                || j == i
+                || t.charge != 0
+                || preds[j] != 1
+                || func.blocks[j].head.is_some()
+                || !func.blocks[j].params.is_empty()
+            {
+                break;
+            }
+            let insts = std::mem::take(&mut func.blocks[j].insts);
+            let pcs = std::mem::take(&mut func.blocks[j].pcs);
+            let end = std::mem::replace(&mut func.blocks[j].end, End::Unset);
+            func.blocks[i].insts.extend(insts);
+            func.blocks[i].pcs.extend(pcs);
+            func.blocks[i].end = end;
+            changed = true;
+        }
+    }
+    if changed {
         reachable(func);
     }
 }

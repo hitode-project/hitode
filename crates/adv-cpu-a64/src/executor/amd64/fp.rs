@@ -357,15 +357,18 @@ impl Lower<'_> {
             (true, false) => a::fcmp(dst, src),
             (false, false) => a::fcmps(dst, src),
         });
+        // Save unordered before AXFLAG folds it into C and Z. Zero has
+        // even parity and the rest of the field clears AF.
+        a.emit_all(&[
+            a::cset(W, r(3), Cond::Vc),
+            a::bfi(X, FLAGS, r(3), PARITY, ADJUST + 8 - PARITY),
+        ]);
         if self.features.contains(H::FLAGM2) {
-            // AXFLAG packs unordered as C=0,Z=1 and clears N and V. XAFLAG
-            // recovers its distinct V bit for the guest parity flag.
             a.emit_all(&[
                 a::AXFLAG,
                 a::mrs_nzcv(r(1)),
-                a::XAFLAG,
-                a::lsr_imm(W, r(1), r(1), 28),
-                a::eor_imm(W, r(1), r(1), 1 << CARRY),
+                a::bfxil(X, FLAGS, r(1), 28, 4),
+                a::eor_imm(X, FLAGS, FLAGS, 1 << CARRY),
             ]);
         } else {
             a.emit_all(&[
@@ -375,15 +378,9 @@ impl Lower<'_> {
                 a::csinc(W, r(2), r(2), Reg::ZR, Cond::Vc),
                 a::lsl_imm(W, r(1), r(1), CARRY),
                 a::bfi(W, r(1), r(2), ZERO, 1),
+                a::bfi(X, FLAGS, r(1), 0, 4),
             ]);
         }
-        a.emit_all(&[
-            a::bfi(X, FLAGS, r(1), 0, 4),
-            // PF reports unordered operands: zero has even parity. The bits
-            // above its byte clear AF.
-            a::cset(W, r(3), Cond::Vc),
-            a::bfi(X, FLAGS, r(3), PARITY, ADJUST + 8 - PARITY),
-        ]);
     }
 
     pub fn simd(&mut self, i: &Instruction, exact: Label) {

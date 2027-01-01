@@ -459,7 +459,11 @@ fn transport(
                         forwarded.map_or(origin, |p| *p.operands.first_key_value().unwrap().0);
                     add_constant(func, Type::I32, u128::from(tags[&tag]))
                 };
-                targets_mut(&mut func.blocks[from].end)[k].args.push(value);
+                targets_mut(&mut func.blocks[from].end)
+                    .nth(k)
+                    .unwrap()
+                    .args
+                    .push(value);
             }
         }
     }
