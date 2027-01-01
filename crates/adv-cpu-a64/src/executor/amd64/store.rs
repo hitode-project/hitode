@@ -159,13 +159,18 @@ impl Entry {
         if let Some((source, _, _)) = patch.backedge
             && self.count == TRACE as u64
             && self.region.is_none()
-            && matches!(self.promotion, Promotion::None | Promotion::Discover)
+            && !matches!(
+                self.promotion,
+                Promotion::AwaitCall { .. } | Promotion::MonoSha256
+            )
         {
             // The head retains a patch into the source until installation.
             // Retiring that source must retire the head as well.
             callers.entry(source).or_default().push(rip);
             self.back.push(patch);
-            self.promotion = Promotion::Discover;
+            if matches!(self.promotion, Promotion::None) {
+                self.promotion = Promotion::Discover;
+            }
         } else {
             link(cache, patch, self.body);
         }
@@ -620,7 +625,7 @@ impl Store {
         let Some(root) = append(cache, &mut self.chunks, &self.soft, &unit) else {
             self.rollover(unit.words.len() * 4);
             if prefix && !self.entries.contains_key(&rip) {
-                self.place(memory, state, true, u64::MAX)?;
+                self.place(memory, state, false, u64::MAX)?;
             }
             return self.place(memory, state, checked, fuel);
         };
@@ -674,7 +679,18 @@ impl Store {
             self.free_counters.pop();
             self.counters[counter] = 0;
         }
-        let born = self.entries.get(&rip).map_or(cache.emitted(), |e| e.born);
+        let mut back = Vec::new();
+        let mut born = cache.emitted();
+        if let Some(old) = self.entries.get_mut(&rip) {
+            born = old.born;
+            // External latches still own live patches after a checked rebuild.
+            // Their reverse dependencies retire this head with the source.
+            back = std::mem::take(&mut old.back);
+            back.retain(|patch| patch.backedge.is_some());
+            if !back.is_empty() && matches!(promotion, Promotion::None) {
+                promotion = Promotion::Discover;
+            }
+        }
         let chunk = &mut self.chunks[(root - cache.base()) / CHUNK];
         chunk.owners.push((rip, born));
         let kernel = kernel.map(|kernel| {
@@ -689,7 +705,7 @@ impl Store {
                 root,
                 counter,
                 body,
-                back: vec![],
+                back,
                 region: None,
                 promotion,
                 kernel,
@@ -736,6 +752,7 @@ impl Store {
         Some(())
     }
 
+    #[cold]
     fn promote(&mut self, memory: &mut SparseMemory, state: &Amd64State, start: u64) {
         let rip = state.rip;
         let Some(entry) = self.entries.get(&rip) else {
@@ -837,18 +854,6 @@ impl Store {
         self.drain();
         let rip = state.rip;
         let fuel = limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE));
-        if limit.is_none()
-            && matches!(
-                self.entries.get(&rip).map(|e| &e.promotion),
-                Some(Promotion::MonoSha256)
-            )
-            && memory
-                .mono_sha256_blocks(state)
-                .is_some_and(|left| left >= 64)
-        {
-            // Poll before taking another bounded batch at this entry.
-            return Run::Complete;
-        }
         let Some(entry) = self.entries.get_mut(&rip) else {
             // Tier 0 already watches the bytes of known host boundaries.
             if tier0.boundary(rip, memory) {
@@ -856,6 +861,15 @@ impl Store {
             }
             return self.serial(memory, state, fuel);
         };
+        if limit.is_none()
+            && matches!(entry.promotion, Promotion::MonoSha256)
+            && memory
+                .mono_sha256_blocks(state)
+                .is_some_and(|left| left >= 64)
+        {
+            // Poll before taking another bounded batch at this entry.
+            return Run::Complete;
+        }
         let counter = entry.counter;
         if let Some(region) = &mut entry.region
             && let Some(plan) = &mut region.plan
@@ -960,26 +974,35 @@ impl Store {
 
     fn serial(&mut self, memory: &mut SparseMemory, state: &mut Amd64State, fuel: u64) -> Run {
         let rip = state.rip;
-        let place = match self.entries.get(&rip).map(|entry| &entry.promotion) {
-            None => true,
-            Some(Promotion::AwaitCall { leaf, continuation }) => {
-                self.entries.contains_key(leaf) && self.entries.contains_key(continuation)
+        let ready = self.entries.get(&rip).filter(|entry| {
+            !matches!(entry.promotion, Promotion::AwaitCall { leaf, continuation }
+                if self.entries.contains_key(&leaf) && self.entries.contains_key(&continuation))
+        });
+        let mut entry = if let Some(entry) = ready {
+            entry
+        } else {
+            if self.place(memory, state, false, u64::MAX).is_none() {
+                return Run::Interpret;
             }
-            _ => false,
+            if self.fibers.is_empty() {
+                self.select(0..u64::MAX);
+            }
+            self.ibt.resize(SLOTS, Target::default());
+            &self.entries[&rip]
         };
-        if place && self.place(memory, state, false, u64::MAX).is_none() {
-            return Run::Interpret;
-        }
-        let prefix = fuel < self.entries[&rip].count;
-        if prefix && !self.prefixes.contains_key(&(rip, fuel)) {
-            self.place(memory, state, true, fuel)
-                .expect("existing executable prefix");
-        }
-        if self.fibers.is_empty() {
-            self.select(0..u64::MAX)
-        }
-        self.ibt.resize(SLOTS, Target::default());
-        let entry = &self.entries[&rip];
+        let root = if fuel < entry.count {
+            if let Some(&root) = self.prefixes.get(&(rip, fuel)) {
+                root
+            } else {
+                self.place(memory, state, true, fuel)
+                    .expect("existing executable prefix");
+                // Placing a prefix can recycle and rebuild its parent.
+                entry = &self.entries[&rip];
+                self.prefixes[&(rip, fuel)]
+            }
+        } else {
+            entry.region.as_ref().map_or(entry.root, |r| r.root)
+        };
         if !matches!(entry.promotion, Promotion::MonoSha256) {
             self.ibt[rip as usize & (SLOTS - 1)] = Target {
                 rip,
@@ -1002,12 +1025,6 @@ impl Store {
             soft: Default::default(),
             #[cfg(test)]
             faults: Default::default(),
-        };
-        let entry = self.entries.get_mut(&rip).unwrap();
-        let root = if prefix {
-            self.prefixes[&(rip, fuel)]
-        } else {
-            entry.region.as_ref().map_or(entry.root, |r| r.root)
         };
         // SAFETY: a synchronized root with the entry ABI emitted by abi::enter.
         // Store, lease, shadow slots and fault sites are pinned until return.
@@ -1063,7 +1080,15 @@ impl Store {
             };
         }
         if result == 0 {
-            self.promote(memory, state, rip);
+            if state.rip < rip
+                || state.rip == rip
+                    && matches!(
+                        entry.promotion,
+                        Promotion::Discover | Promotion::Counting { .. }
+                    )
+            {
+                self.promote(memory, state, rip);
+            }
             return Run::Complete;
         }
         if (result & !abi::COUNTED == abi::LEGACY

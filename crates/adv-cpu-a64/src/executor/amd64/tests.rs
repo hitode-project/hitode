@@ -246,6 +246,29 @@ fn warm_long_loop(e: &mut Amd64Executor) {
 
 // spec: A64-AMD64-1, A64-AMD64-4
 #[test]
+fn a_checked_rebuild_keeps_the_external_latch() {
+    let mut e = long_loop();
+    // Replace two adds with a stack load and two nops.
+    e.memory
+        .write(HEAD, &[0x8b, 0x44, 0x24, 0xf8, 0x90, 0x90])
+        .unwrap();
+    for _ in 0..4 {
+        assert_eq!(e.dispatch(None), None);
+    }
+    assert_eq!(e.state.rip, HEAD);
+    // An unaligned, readable stack forces a checked rebuild of the head.
+    e.state.regs[4] = SP - 1;
+    assert_eq!(e.dispatch(None), None);
+    e.state.regs[4] = SP;
+    for _ in 0..super::tier2::HOT {
+        assert_eq!(e.dispatch(None), None);
+    }
+    e.code.native.finish_compilation();
+    assert!(e.code.native.optimized(HEAD));
+}
+
+// spec: A64-AMD64-1, A64-AMD64-4
+#[test]
 fn a_cold_second_backedge_does_not_hide_the_hot_latch() {
     let mut e = long_loop();
     let other = HEAD + 600;
