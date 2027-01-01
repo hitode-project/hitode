@@ -150,6 +150,13 @@ order, so earlier draws still read their original contents. Metal and Vulkan
 keep native views by description for the lifetime of their texture.
 ResolveSubresource requires a default-usage destination.
 
+A whole, single-slice copy to a CPU-readable staging texture with matching
+native layout can snapshot the source directly into a readback buffer.
+Map MUST wait for that copy or return DXGI_ERROR_WAS_STILL_DRAWING
+for DO_NOT_WAIT while it is pending. It MUST preserve guest row padding.
+A GPU read or partial write before Map uses that snapshot in queue order.
+After Map, the guest shadow supplies any image that missed the copy.
+
 ### GFX-REC-8 Frontend work counters
 
 **Rule**: Diagnostic counter builds MUST report retained bytes and lookups per draw, entries per successful StateBlock Apply, and dead frame/pass eliminations. They MUST report publication damage, queue submissions, upload and readback bytes, and constant-time maps for front-end comparisons. Ordinary builds MUST compile out work instrumentation.

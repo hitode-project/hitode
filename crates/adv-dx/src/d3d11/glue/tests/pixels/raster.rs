@@ -1713,7 +1713,8 @@ fn guest_constant_updates_keep_recorded_draws_in_order() {
             traffic.upload_bytes - before.upload_bytes,
             u64::from(UPDATES) * 16 + u64::from(width) * 48
         );
-        assert_eq!(traffic.submissions - before.submissions, 2);
+        // The draws and the staging download share the copy submission.
+        assert_eq!(traffic.submissions - before.submissions, 1);
         assert_eq!(
             traffic.readback_bytes - before.readback_bytes,
             u64::from(width) * 4

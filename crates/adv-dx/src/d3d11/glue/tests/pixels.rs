@@ -1089,10 +1089,103 @@ fn guest_staging_write_uploads_before_the_recorded_copy() {
         let traffic = gpu::traffic(&machine.ext).unwrap();
         assert_eq!(traffic.upload_bytes - before.upload_bytes, 16);
         assert_eq!(traffic.readback_bytes - before.readback_bytes, 16);
-        assert!(traffic.submissions > before.submissions);
+        assert_eq!(traffic.submissions - before.submissions, 1);
         let counters = gpu::frame_counters(&machine.ext).unwrap();
         assert_eq!((counters.maps, counters.constant_time_maps), (2, 0));
     }
+}
+
+// spec: GFX-REC-7
+#[test]
+fn staging_snapshot_preserves_padding_and_feeds_gpu_copies_before_and_after_map() {
+    let mut machine = machine();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
+    machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
+    let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
+    let source = texture(&mut machine, device, 0, Bind::SHADER, 0, 0, 4);
+    let staging = texture(&mut machine, device, 3, 0, 0x30000, 0, 2);
+    let result = texture(&mut machine, device, 3, 0, 0x20000, 0, 2);
+    let table = machine.ext.get::<State>().table;
+    let mapped = map(&mut machine, context, staging, 2);
+    write_value(&mut machine, mapped.pData + 8, 0xdead_beefu32);
+    method(&mut machine, context, 15, &[staging, 0]);
+    let copy = [staging, 0, 0, 0, 0, source, 0, DESCRIPTOR];
+    write_value(
+        &mut machine,
+        DESCRIPTOR,
+        D3D11_BOX {
+            left: 1,
+            top: 1,
+            front: 0,
+            right: 3,
+            bottom: 3,
+            back: 1,
+        },
+    );
+    for (value, gpu_first) in [(0, false), (100, true), (200, false)] {
+        let pixels: [u32; 16] = std::array::from_fn(|i| value + i as u32);
+        write_value(&mut machine, ARRAY, pixels);
+        assert_eq!(
+            method(&mut machine, context, 48, &[source, 0, 0, ARRAY, 16, 0]),
+            0
+        );
+        assert_eq!(method(&mut machine, context, 46, &copy), 0);
+        if gpu_first {
+            assert_eq!(method(&mut machine, context, 47, &[result, staging]), 0);
+        }
+        // Gate notification independently of GPU speed while retaining the
+        // real fence for the successful nonblocking call.
+        let object = table.get_mut(&mut machine.sys.objects, staging).unwrap();
+        if value == 0 {
+            assert!(object.backing().unwrap().is_none());
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let ready = object
+            .pending()
+            .get_mut(&0)
+            .unwrap()
+            .ready
+            .replace(receive)
+            .unwrap();
+        let args = [staging, 0, 1, 0x100000, INIT];
+        assert_eq!(method(&mut machine, context, 14, &args), 0x887a000a);
+        ready.recv().unwrap();
+        send.send(()).unwrap();
+        assert_eq!(method(&mut machine, context, 14, &args), 0);
+        assert_eq!(machine.cpu.read_u32(mapped.pData + 8).unwrap(), 0xdead_beef);
+        assert_eq!(machine.cpu.read_u32(mapped.pData).unwrap(), value + 5);
+        method(&mut machine, context, 15, &[staging, 0]);
+        if !gpu_first {
+            assert_eq!(method(&mut machine, context, 47, &[result, staging]), 0);
+        }
+        let copied = map(&mut machine, context, result, 1);
+        assert_eq!(machine.cpu.read_u32(copied.pData).unwrap(), value + 5);
+        assert_eq!(
+            machine
+                .cpu
+                .read_u32(copied.pData + copied.RowPitch + 4)
+                .unwrap(),
+            value + 10
+        );
+        method(&mut machine, context, 15, &[result, 0]);
+    }
+    // Overwrite one texel before Map. The other three still come from the snapshot.
+    assert_eq!(method(&mut machine, context, 46, &copy), 0);
+    write_value(
+        &mut machine,
+        DESCRIPTOR,
+        D3D11_BOX {
+            right: 1,
+            bottom: 1,
+            back: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(method(&mut machine, context, 46, &copy), 0);
+    let mapped = map(&mut machine, context, staging, 1);
+    assert_eq!(machine.cpu.read_u32(mapped.pData).unwrap(), 200);
+    assert_eq!(machine.cpu.read_u32(mapped.pData + 4).unwrap(), 206);
+    method(&mut machine, context, 15, &[staging, 0]);
 }
 
 // spec: GFX-REC-7

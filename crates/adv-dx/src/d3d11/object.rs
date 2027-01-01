@@ -106,13 +106,21 @@ enum Kind {
 }
 
 #[cfg(feature = "gpu")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StagingImage {
+    /// The buffer is the only current copy.
+    Stale,
+    /// A later GPU access reads the buffer into the image.
+    UploadQueued,
+    /// The readback came from the staging image itself.
+    Current,
+}
+
+#[cfg(feature = "gpu")]
 pub(super) struct PreReadback {
-    pub(super) buffer: adv_gpu::Buffer,
-    pub(super) pitch: u32,
+    pub(super) transfer: adv_device::gpu::TransferBuffer,
     pub(super) row: u32,
-    pub(super) rows: u32,
-    #[cfg(feature = "d3d9-counters")]
-    pub(super) bytes: u64,
+    pub(super) image: StagingImage,
 }
 
 #[cfg(feature = "gpu")]

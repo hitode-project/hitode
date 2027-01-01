@@ -7,6 +7,7 @@ mod gamma;
 mod queries;
 use crate::d3d11::{
     desc::{Bind, Texture, Usage},
+    object::{PendingStaging, PreReadback, StagingImage},
     recording::{Boundary, Command, Effects, Recording, ResourceKey},
     resource::{self, Backing, GuestRows, Pixels},
 };
@@ -33,7 +34,10 @@ pub(super) use draw::{
 pub(super) use queries::{
     begin_query, begin_query_args, end_query, end_query_args, get_data, get_data_args,
 };
-use std::sync::{Arc, mpsc::TryRecvError};
+use std::{
+    collections::btree_map::Entry,
+    sync::{Arc, mpsc::TryRecvError},
+};
 
 pub(super) struct Execution {
     gpu: Gpu,
@@ -158,7 +162,7 @@ impl Execution {
         }
         Ok(self.gpu.device().create_buffer(&BufferDesc {
             size,
-            usage: BufferUsage::COPY_DST,
+            usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
             memory: Memory::Readback,
             label: "D3D11 Map readback",
         })?)
@@ -554,21 +558,11 @@ pub(super) fn unmap_buffer(
     Ok(())
 }
 
-pub(super) fn wait_staging(
-    env: &mut ServiceEnv<'_>,
-    pointer: u32,
-    subresource: u32,
-    wait: bool,
-) -> Result<(), Error> {
-    let table = table(env);
-    let pending = table
-        .get_mut(&mut env.services.objects, pointer)
-        .unwrap()
-        .pending();
-    let Some(entry) = pending.get_mut(&subresource) else {
-        return Ok(());
-    };
-    if let Some(completion) = entry.ready.as_ref() {
+impl PendingStaging {
+    pub(super) fn wait(&mut self, wait: bool) -> Result<(), Error> {
+        let Some(completion) = &self.ready else {
+            return Ok(());
+        };
         if wait {
             completion.recv().map_err(|_| Error::Device)?;
         } else {
@@ -578,105 +572,101 @@ pub(super) fn wait_staging(
                 Err(TryRecvError::Disconnected) => return Err(Error::Device),
             }
         }
-        entry.ready = None;
-    }
-    if entry.readback.is_none() {
-        pending.remove(&subresource);
-    }
-    Ok(())
-}
-
-pub(super) fn clear_staging_pending(env: &mut ServiceEnv<'_>, pointer: u32, subresource: u32) {
-    let table = table(env);
-    let removed = table
-        .get_mut(&mut env.services.objects, pointer)
-        .unwrap()
-        .pending()
-        .remove(&subresource);
-    if let Some(entry) = removed
-        && entry.ready.is_none()
-        && let Some(rb) = entry.readback
-        && let Ok(exec) = execution(env.ext)
-    {
-        exec.return_readback_buffer(rb.buffer);
+        self.ready = None;
+        Ok(())
     }
 }
 
-pub(super) fn retire_pending(
-    ext: &mut Ext,
-    mut entry: crate::d3d11::object::PendingStaging,
-    wait: bool,
-) -> Result<(), Error> {
-    if wait && let Some(ready) = entry.ready.take() {
-        ready.recv().map_err(|_| Error::Device)?;
-    }
-    if entry.ready.is_none()
-        && let Some(rb) = entry.readback.take()
-        && let Ok(exec) = execution(ext)
-    {
-        exec.return_readback_buffer(rb.buffer);
-    }
-    Ok(())
-}
-
-pub(super) fn finish_pre_readback(
-    ext: &mut Ext,
-    mem: &mut dyn GuestMem,
-    entry: &mut Option<crate::d3d11::object::PendingStaging>,
-    resource: Resource,
-    subresource: u32,
-    shadow: Shadow,
-    parts: &[Rect],
-) -> Result<bool, Error> {
-    let Shadow {
-        base,
-        layout,
-        slice,
-        ..
-    } = shadow;
-    if parts.len() != 1 || parts[0] != layout.full() || layout.depth() != 1 || slice != 0 {
-        return Ok(false);
-    }
-    let Some(pre) = entry.as_ref().and_then(|e| e.readback.as_ref()) else {
-        return Ok(false);
-    };
-    if pre.rows != parts[0].h {
-        return Ok(false);
-    }
-    let mut pending = entry.take().unwrap();
-    if let Some(ready) = pending.ready.take() {
-        ready.recv().map_err(|_| Error::Device)?;
-    }
-    let rb = pending.readback.unwrap();
-    #[cfg(feature = "d3d9-counters")]
-    if let Ok(exec) = execution(ext) {
-        exec.gpu.count_readback(rb.bytes);
-    }
-    let readback = rb.buffer.mapped().unwrap();
-    // SAFETY: `ready` completed above and `rb.buffer` stays live through the copy.
-    let bytes = unsafe { readback.as_ref() };
-    let write_res = if rb.pitch == layout.row_pitch() && rb.row == rb.pitch {
-        let len = (u64::from(rb.rows) * u64::from(rb.pitch)) as usize;
-        mem.write(layout.slice(base, 0), &bytes[..len])
-            .map_err(|_| Error::InvalidArgument)
-    } else {
-        let mut res = Ok(());
-        for line in 0..rb.rows {
-            let src = (u64::from(line) * u64::from(rb.pitch)) as usize;
-            let dst = layout.slice(base, 0) + u64::from(line) * u64::from(layout.row_pitch());
-            if mem.write(dst, &bytes[src..src + rb.row as usize]).is_err() {
-                res = Err(Error::InvalidArgument);
-                break;
+impl PreReadback {
+    /// The completion orders this CPU read. Only the texels, never pitch
+    /// padding, belong to the copy.
+    fn publish(&self, mem: &mut dyn GuestMem, dst: u64, pitch: u32) -> Result<(), Error> {
+        let source = &self.transfer;
+        let len = u64::from(source.row_pitch) * u64::from(source.rows);
+        let readback = source.buffer.mapped_prefix(len).unwrap();
+        // SAFETY: Map waited for the writing submission and retains the buffer.
+        let bytes = unsafe { readback.as_ref() };
+        let row = self.row as usize;
+        if self.row == pitch && pitch == source.row_pitch {
+            return mem.write(dst, bytes).map_err(|_| Error::InvalidArgument);
+        }
+        let rows = bytes.chunks_exact(source.row_pitch as usize);
+        let size = pitch as usize * source.rows as usize;
+        if let Some(out) = mem.writable_bytes(dst, size) {
+            for (to, from) in out.chunks_exact_mut(pitch as usize).zip(rows) {
+                to[..row].copy_from_slice(&from[..row]);
+            }
+        } else {
+            for (i, from) in rows.enumerate() {
+                mem.write(dst + i as u64 * u64::from(pitch), &from[..row])
+                    .map_err(|_| Error::InvalidArgument)?;
             }
         }
-        res
-    };
-    if let Ok(exec) = execution(ext) {
-        exec.return_readback_buffer(rb.buffer);
+        Ok(())
     }
-    write_res?;
-    shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
-    Ok(true)
+}
+
+pub(super) fn map_staging(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    subresource: u32,
+    access: map::Access,
+    wait: bool,
+) -> Result<Option<map::MappedSubresource>, Error> {
+    let table = table(env);
+    let object = table.get_mut(&mut env.services.objects, pointer).unwrap();
+    let storage = object.shadow();
+    let layout = storage.layout(subresource);
+    let base = storage.pointer();
+    let Entry::Occupied(mut pending) = object.pending().entry(subresource) else {
+        return Ok(None);
+    };
+    let entry = pending.get_mut();
+    // A regular download will order itself after the pending write.
+    if entry.readback.is_none() && wait {
+        return Ok(None);
+    }
+    entry.wait(wait)?;
+    let Some(rb) = &entry.readback else {
+        pending.remove();
+        return Ok(None);
+    };
+    rb.publish(env.vm.mem_mut(), layout.slice(base, 0), layout.row_pitch())?;
+    let rb = pending.remove().readback.unwrap();
+    let execution = execution(env.ext)?;
+    #[cfg(feature = "d3d9-counters")]
+    execution
+        .gpu
+        .count_readback(u64::from(rb.row) * u64::from(rb.transfer.rows));
+    // A queued upload still owns a GPU read beyond this completion.
+    if rb.image != StagingImage::UploadQueued {
+        execution.return_readback_buffer(rb.transfer.buffer);
+    }
+    let resource = object.resource().unwrap();
+    let storage = object.mapping().unwrap();
+    storage.clear_needs_zero(subresource);
+    // The whole shadow was just published. If the staging image missed
+    // the copy, the next GPU access must upload even a read-only Map.
+    let access = if rb.image == StagingImage::Stale || access != map::Access::Read {
+        Access::Write
+    } else {
+        Access::Read
+    };
+    let mapped = storage.cpu_access(subresource, access, |_, _, _| Ok::<_, Error>(()))?;
+    Shadow {
+        base,
+        layout,
+        slice: 0,
+        text: shadow_text(env, pointer, subresource),
+    }
+    .noted(
+        env.ext,
+        resource,
+        subresource,
+        &[layout.full()],
+        MoveKind::Readback,
+    );
+    Ok(Some(mapped))
 }
 
 fn pixel_region(
@@ -1043,11 +1033,25 @@ pub(super) fn staging_access(
     let key = key(env, pointer, subresource);
     let text = shadow_text(env, pointer, subresource);
     let table = table(env);
-    let store = table
-        .get_mut(&mut env.services.objects, pointer)
-        .unwrap()
-        .mapping()
-        .unwrap();
+    let object = table.get_mut(&mut env.services.objects, pointer).unwrap();
+    // A partial overwrite also acquires the previous contents for reading.
+    if let (Resource::Texture(texture), Backing::Image(image)) = (resource, backing)
+        && let Some(rb) = object
+            .pending()
+            .get_mut(&subresource)
+            .and_then(|e| e.readback.as_mut())
+        && rb.image == StagingImage::Stale
+    {
+        let execution = execution(env.ext)?;
+        execution.barrier(Boundary::Map)?;
+        execution.gpu.transfer(ModernTransfer::Upload {
+            source: rb.transfer.clone(),
+            destination: resource::region(image, texture, subresource),
+        })?;
+        rb.image = StagingImage::UploadQueued;
+        object.mapping().unwrap().staging_gpu_overwrite(subresource);
+    }
+    let store = object.mapping().unwrap();
     let base = store.pointer();
     if store.take_needs_zero(subresource) {
         let layout = store.layout(subresource);
@@ -1282,65 +1286,84 @@ impl Location {
         if matches!(backing, Backing::Blocks(_)) {
             return Ok(());
         }
-        let execution = execution(env.ext)?;
-        execution.barrier(Boundary::Map)?;
-        let mut pre_readback = None;
         if whole
-            && self.resource.usage() == Usage::Staging
-            && self.resource.cpu_access().read()
             && let (Backing::Image(image), Resource::Texture(texture)) = (backing, self.resource)
-            && !image.desc().format.has_stencil()
-            && image.desc().format != adv_gpu::Format::Abgr4Unorm
+            && self.pre_readback(
+                env,
+                texture,
+                resource::region(image, texture, self.subresource),
+                StagingImage::Current,
+            )?
         {
-            let unit = u32::from(texture.format().aligned_unit_bytes);
-            let physical_unit = resource::transfer_unit(texture, image.desc().format);
-            let [w, h, d] = texture.extent(self.subresource % texture.levels());
-            let fmt = texture.format();
-            let bw = w.div_ceil(u32::from(fmt.alignment[0]));
-            let bh = h.div_ceil(u32::from(fmt.alignment[1]));
-            if d == 1 && physical_unit == unit && bw > 0 && bh > 0 {
-                let row = bw * unit;
-                let pitch = resource::CopyPitch::new(image.desc().format, row).pitch;
-                let bytes = u64::from(pitch) * u64::from(bh);
-                if bytes <= execution.gpu.device().caps().limits.max_buffer_size {
-                    let buffer = execution.take_readback_buffer(bytes)?;
-                    let rect = Rect {
-                        x: 0,
-                        y: 0,
-                        w: bw,
-                        h: bh,
-                    };
-                    execution.gpu.transfer(ModernTransfer::Download {
-                        source: pixel_region(image, texture, self.subresource, 0, rect),
-                        destination: TransferBuffer {
-                            buffer: buffer.clone(),
-                            offset: 0,
-                            row_pitch: pitch,
-                            rows: bh,
-                        },
-                    })?;
-                    pre_readback = Some(crate::d3d11::object::PreReadback {
-                        buffer,
-                        pitch,
-                        row,
-                        rows: bh,
-                        #[cfg(feature = "d3d9-counters")]
-                        bytes: u64::from(row) * u64::from(bh),
-                    });
-                }
-            }
+            return Ok(());
         }
-        let completion = execution.gpu.completion()?;
-        let table = table(env);
-        table
+        execution(env.ext)?.barrier(Boundary::Map)?;
+        self.complete_staging(env, None)
+    }
+
+    fn pre_readback(
+        self,
+        env: &mut ServiceEnv<'_>,
+        texture: Texture,
+        source: adv_device::gpu::ImageRegion,
+        image: StagingImage,
+    ) -> Result<bool, Error> {
+        let format = source.image.desc().format;
+        let unit = u32::from(texture.format().aligned_unit_bytes);
+        if self.resource.usage() != Usage::Staging
+            || !self.resource.cpu_access().read()
+            || source.extent.depth_or_layers != 1
+            || format.has_stencil()
+            || format == adv_gpu::Format::Abgr4Unorm
+            || resource::transfer_unit(texture, format) != unit
+        {
+            return Ok(false);
+        }
+        let [row, rows, _] = update_layout(self.resource, self.extent());
+        let row = row as u32;
+        let pitch = resource::CopyPitch::new(format, row).pitch;
+        let bytes = u64::from(pitch) * rows;
+        let execution = execution(env.ext)?;
+        if bytes > execution.gpu.device().caps().limits.max_buffer_size {
+            return Ok(false);
+        }
+        execution.barrier(Boundary::Map)?;
+        let transfer = TransferBuffer {
+            buffer: execution.take_readback_buffer(bytes)?,
+            offset: 0,
+            row_pitch: pitch,
+            rows: rows as u32,
+        };
+        execution.gpu.transfer(ModernTransfer::Download {
+            source,
+            destination: transfer.clone(),
+        })?;
+        self.complete_staging(
+            env,
+            Some(PreReadback {
+                transfer,
+                row,
+                image,
+            }),
+        )?;
+        Ok(true)
+    }
+
+    fn complete_staging(
+        self,
+        env: &mut ServiceEnv<'_>,
+        readback: Option<PreReadback>,
+    ) -> Result<(), Error> {
+        let completion = execution(env.ext)?.gpu.completion()?;
+        table(env)
             .get_mut(&mut env.services.objects, self.pointer)
             .unwrap()
             .pending()
             .insert(
                 self.subresource,
-                crate::d3d11::object::PendingStaging {
+                PendingStaging {
                     ready: Some(completion),
-                    readback: pre_readback,
+                    readback,
                 },
             );
         Ok(())
@@ -1382,22 +1405,42 @@ fn submit_copy(
         return Err(Error::InvalidArgument);
     }
     let whole = at == [0; 3] && size == destination.extent();
+    let source_region = |image: &adv_gpu::Image, texture| {
+        let mut region = resource::region(image, texture, source.subresource);
+        region.origin = origin.into();
+        region.extent = Extent {
+            width: size[0],
+            height: size[1],
+            depth_or_layers: size[2],
+        };
+        region
+    };
     let src = source.acquire(env, true)?;
-    let dest = destination.acquire(env, !whole)?;
-    if let (
-        Backing::Blocks(src),
-        Backing::Blocks(dst),
-        Resource::Texture(from),
-        Resource::Texture(to),
-    ) = (&src, &dest, source.resource, destination.resource)
+    if let (Resource::Texture(from), Resource::Texture(to)) =
+        (source.resource, destination.resource)
     {
         if from.format().parent != to.format().parent
             || from.kind() != to.kind()
+            || from.samples() != to.samples()
             || !aligned_box(from, source.extent(), origin, size)
             || !aligned_box(to, destination.extent(), at, size)
         {
             return Err(Error::InvalidArgument);
         }
+        // The buffer snapshots the source at this copy. A CPU-only consumer
+        // never needs an intermediate staging image.
+        if whole
+            && destination.resource.usage() == Usage::Staging
+            && let Backing::Image(image) = &src
+            && resource::backing_format(execution(env.ext)?.gpu.device().caps(), to.format().format)
+                == Some(image.desc().format)
+            && destination.pre_readback(env, to, source_region(image, from), StagingImage::Stale)?
+        {
+            return Ok(());
+        }
+    }
+    let dest = destination.acquire(env, !whole)?;
+    if let (Backing::Blocks(src), Backing::Blocks(dst)) = (&src, &dest) {
         let bytes = src.read(source.subresource, origin, size);
         dst.write(destination.subresource, at, size, &bytes);
         return destination.written(env, &dest, whole);
@@ -1430,19 +1473,8 @@ fn submit_copy(
             Backing::Image(destination_image),
             Resource::Texture(from),
             Resource::Texture(to),
-        ) if from.format().parent == to.format().parent
-            && from.kind() == to.kind()
-            && from.samples() == to.samples()
-            && aligned_box(from, source.extent(), origin, size)
-            && aligned_box(to, destination.extent(), at, size) =>
-        {
-            let mut source_region = resource::region(source_image, from, source.subresource);
-            source_region.origin = origin.into();
-            source_region.extent = Extent {
-                width: size[0],
-                height: size[1],
-                depth_or_layers: size[2],
-            };
+        ) => {
+            let source_region = source_region(source_image, from);
             let mut destination_region =
                 resource::region(destination_image, to, destination.subresource);
             destination_region.origin = at.into();
