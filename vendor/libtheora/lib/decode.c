@@ -1266,7 +1266,8 @@ static int oc_dec_postprocess_init(oc_dec_ctx *_dec){
     }
     return 1;
   }
-  if(_dec->pp_frame_data==NULL){
+  /*A reference slot can still own its output after level 1 freed the variances.*/
+  if(_dec->pp_frame_data==NULL||_dec->variances==NULL){
     size_t frame_sz;
     size_t c_sz;
     int    c_w;
@@ -1279,7 +1280,7 @@ static int oc_dec_postprocess_init(oc_dec_ctx *_dec){
        them; this simplifies allocation state management, though it may waste
        memory on the few systems that don't overcommit pages.*/
     frame_sz+=c_sz<<1;
-    _dec->pp_frame_data=(unsigned char *)_ogg_malloc(
+    if(_dec->pp_frame_data==NULL)_dec->pp_frame_data=(unsigned char *)_ogg_malloc(
      frame_sz*sizeof(_dec->pp_frame_data[0]));
     if(_dec->variances==NULL)_dec->variances=(int *)_ogg_malloc(
      _dec->state.nfrags*sizeof(_dec->variances[0]));
