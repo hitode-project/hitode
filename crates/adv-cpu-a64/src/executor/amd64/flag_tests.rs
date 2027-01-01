@@ -341,13 +341,14 @@ fn every_flag_image_crosses_native_code_with_all_its_readers() {
             reference.state = state;
             // A budget of one leaves before the first flag changes.
             for fuel in [1, steps - 1, steps] {
+                let before = native.charged_instructions();
                 assert_eq!(native.dispatch(fuel), None);
+                let charged = native.charged_instructions() - before;
+                assert!((1..=fuel).contains(&charged));
                 let mut left = [0; 16];
                 let mut right = [0; 16];
-                for _ in 0..fuel {
-                    if reference.state != native.state {
-                        reference.state.step(&mut reference.memory).unwrap();
-                    }
+                for _ in 0..charged {
+                    reference.state.step(&mut reference.memory).unwrap();
                 }
                 assert_eq!(native.state, reference.state, "{image:#x} {features}");
                 native.memory.read(DATA, &mut left).unwrap();
