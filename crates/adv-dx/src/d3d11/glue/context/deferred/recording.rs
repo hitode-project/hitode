@@ -96,28 +96,8 @@ fn record_update_win32(
     let Some(update) = gpu::Update::new(env, context, (resource_ptr, subresource), area)? else {
         return Ok(());
     };
-    let [row, rows, slices] = update.layout();
-    let row_pitch = if rows == 1 {
-        row
-    } else {
-        u64::from(arguments[5])
-    };
-    let slice_pitch = if slices == 1 {
-        row_pitch.saturating_mul(rows - 1).saturating_add(row)
-    } else {
-        u64::from(arguments[6])
-    };
-    let mut bytes = vec![0u8; (row * rows * slices) as usize];
-    for z in 0..slices {
-        for y in 0..rows {
-            let src = u64::from(arguments[4])
-                .checked_add(z * slice_pitch + y * row_pitch)
-                .ok_or(Error::InvalidArgument)?;
-            let dst = ((z * rows + y) * row) as usize;
-            read_bytes_into(env, src, &mut bytes[dst..dst + row as usize])?;
-        }
-    }
-    record_update(env, context, (resource_ptr, subresource), area, bytes)
+    let rows = update.rows(env, arguments[4].into(), (arguments[5], arguments[6]))?;
+    record_update(env, context, (resource_ptr, subresource), area, rows)
 }
 
 /// Record a deferred-context command with pre-decoded arguments and captured
@@ -190,14 +170,15 @@ pub(in crate::d3d11::glue::context) fn record_args(
     Ok(())
 }
 
-/// Record an `UpdateSubresource` with packed pixels read already.
+/// Capture the rows while the caller still owns the source.
 pub(in crate::d3d11::glue::context) fn record_update(
     env: &mut ServiceEnv<'_>,
     context: u32,
     (resource, subresource): (u32, u32),
     area: Option<D3D11_BOX>,
-    bytes: Vec<u8>,
+    rows: crate::d3d11::resource::GuestRows,
 ) -> Result<(), Error> {
+    let bytes = rows.packed(env.vm.mem())?;
     retain_binding(env, context, resource)?;
     recording_mut(env, context).list.push(Operation::Update {
         resource,

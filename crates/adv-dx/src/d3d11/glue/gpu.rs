@@ -8,7 +8,7 @@ mod queries;
 use crate::d3d11::{
     desc::{Bind, Texture, Usage},
     recording::{Boundary, Command, Effects, Recording, ResourceKey},
-    resource::{self, Backing},
+    resource::{self, Backing, GuestRows, Pixels},
 };
 use adv_abi::types::D3D11_BOX;
 use adv_cpu::GuestMem;
@@ -481,7 +481,7 @@ pub(super) fn backing(
                 index as u32,
                 [0; 3],
                 texture.extent(index as u32 % texture.levels()),
-                bytes,
+                Pixels::Packed(bytes),
             )?,
             _ => unreachable!(),
         };
@@ -1109,20 +1109,18 @@ fn upload_shadow(
             Resource::Texture(texture) => u32::from(texture.format().aligned_unit_bytes),
         };
         let row = rect.w * unit;
-        let mut bytes = vec![0u8; (row * rect.h) as usize];
-        for (line, output) in bytes.chunks_exact_mut(row as usize).enumerate() {
-            let address = shadow.layout.slice(shadow.base, shadow.slice)
-                + u64::from(rect.y + line as u32) * u64::from(shadow.layout.row_pitch())
-                + u64::from(rect.x * unit);
-            mem.read(address, output)
-                .map_err(|_| Error::InvalidArgument)?;
-        }
+        let pitch = shadow.layout.row_pitch();
+        let data = shadow.layout.slice(shadow.base, shadow.slice)
+            + u64::from(rect.y) * u64::from(pitch)
+            + u64::from(rect.x * unit);
+        let rows = GuestRows::new(mem, data, [row.into(), rect.h.into(), 1], (pitch, 0))?;
+        let pixels = Pixels::Guest(mem, rows);
         let transfer = match (backing, resource) {
             (Backing::Buffer(destination), Resource::Buffer(_)) => ModernTransfer::CopyBuffer {
                 source: BufferRange {
                     buffer: resource::upload(
                         &execution.gpu,
-                        &bytes,
+                        &pixels.packed()?,
                         BufferUsage::COPY_SRC,
                         u64::from(row).next_multiple_of(4),
                     )?,
@@ -1133,14 +1131,14 @@ fn upload_shadow(
             },
             (Backing::Image(image), Resource::Texture(texture)) => {
                 let destination = pixel_region(image, texture, subresource, shadow.slice, rect);
-                resource::texture_transfer(&execution.gpu, texture, destination, &bytes)?
+                resource::texture_transfer(&execution.gpu, texture, destination, pixels)?
             }
             (Backing::Blocks(blocks), Resource::Texture(_)) => {
                 blocks.write(
                     subresource,
                     [rect.x * 4, rect.y * 4, shadow.slice],
                     [rect.w * 4, rect.h * 4, 1],
-                    &bytes,
+                    &pixels.packed()?,
                 );
                 continue;
             }
@@ -1614,18 +1612,19 @@ pub(super) fn write_dynamic(
             offset: 0,
         }),
         (_, Resource::Texture(texture)) => {
-            let format = texture.format();
-            let row = size[0].div_ceil(u32::from(format.alignment[0]))
-                * u32::from(format.aligned_unit_bytes);
-            let rows = size[1].div_ceil(u32::from(format.alignment[1]));
-            let mut packed = Vec::with_capacity((row * rows * size[2]) as usize);
-            for z in 0..size[2] {
-                for y in 0..rows {
-                    let offset = (z * layout.depth_pitch() + y * layout.row_pitch()) as usize;
-                    packed.extend_from_slice(&bytes[offset..offset + row as usize]);
+            // A deferred map owns whole slices with a constant row pitch.
+            let [row, _, _] = update_layout(location.resource, size);
+            let pitch = layout.row_pitch() as usize;
+            let pixels = if row as usize == pitch {
+                Pixels::Packed(bytes)
+            } else {
+                Pixels::Pitched {
+                    bytes,
+                    row: row as usize,
+                    pitch,
                 }
-            }
-            backing.upload_texture(gpu, texture, subresource, [0; 3], size, &packed)?
+            };
+            backing.upload_texture(gpu, texture, subresource, [0; 3], size, pixels)?
         }
         _ => unreachable!(),
     };
@@ -1720,16 +1719,7 @@ pub(super) fn update_resource(env: &mut Env<'_>) -> Result<(), Error> {
             let Some(update) = Update::new(env, context, (resource, subresource), area)? else {
                 return Ok(());
             };
-            let pixels = Pixels::Guest {
-                data: u64::from(data),
-                row_pitch,
-                slice_pitch,
-            };
-            upload(env, update, pixels)?;
-            if crate::text::on_ext(env.ext) {
-                update.note(env, u64::from(data), row_pitch);
-            }
-            Ok(())
+            update.upload_guest(env, data.into(), row_pitch, slice_pitch)
         })
     })
 }
@@ -1745,7 +1735,7 @@ pub(super) fn update_packed(
         let Some(update) = Update::new(env, context, target, area)? else {
             return Ok(());
         };
-        upload(env, update, Pixels::Packed(bytes.to_vec()))
+        upload(env, update, Source::Packed(bytes))
     })
 }
 
@@ -1757,16 +1747,18 @@ pub(super) struct Update {
     size: [u32; 3],
 }
 
-/// The pixels of an [`Update`].
-pub(super) enum Pixels {
-    /// Rows a caller laid out in guest memory.
-    Guest {
-        data: u64,
-        row_pitch: u32,
-        slice_pitch: u32,
-    },
-    /// Rows with nothing between them, already read from the caller.
-    Packed(Vec<u8>),
+enum Source<'a> {
+    Guest(GuestRows),
+    Packed(&'a [u8]),
+}
+
+impl Source<'_> {
+    fn pixels<'a>(&'a self, mem: &'a dyn GuestMem) -> Pixels<'a> {
+        match *self {
+            Self::Guest(rows) => Pixels::Guest(mem, rows),
+            Self::Packed(bytes) => Pixels::Packed(bytes),
+        }
+    }
 }
 
 impl Update {
@@ -1806,8 +1798,37 @@ impl Update {
         }))
     }
 
+    pub(super) fn rows(
+        self,
+        env: &ServiceEnv<'_>,
+        data: u64,
+        pitches: (u32, u32),
+    ) -> Result<GuestRows, Error> {
+        GuestRows::new(
+            env.vm.mem(),
+            data,
+            update_layout(self.destination.resource, self.size),
+            pitches,
+        )
+    }
+
+    pub(super) fn upload_guest(
+        self,
+        env: &mut ServiceEnv<'_>,
+        data: u64,
+        row_pitch: u32,
+        slice_pitch: u32,
+    ) -> Result<(), Error> {
+        let rows = self.rows(env, data, (row_pitch, slice_pitch))?;
+        upload(env, self, Source::Guest(rows))?;
+        if crate::text::on_ext(env.ext) {
+            self.note(env, data, row_pitch);
+        }
+        Ok(())
+    }
+
     /// Note for text records that a completed update read its pixels at `data`.
-    pub(super) fn note(&self, env: &ServiceEnv<'_>, data: u64, row_pitch: u32) {
+    fn note(&self, env: &ServiceEnv<'_>, data: u64, row_pitch: u32) {
         let Self {
             destination,
             origin,
@@ -1828,11 +1849,6 @@ impl Update {
             crate::text::uploaded_service(env, plane, write, rect);
         }
     }
-
-    /// Bytes in a row, rows in a slice, and slices.
-    pub(super) fn layout(&self) -> [u64; 3] {
-        update_layout(self.destination.resource, self.size)
-    }
 }
 
 fn update_layout(resource: Resource, size: [u32; 3]) -> [u64; 3] {
@@ -1846,31 +1862,21 @@ fn update_layout(resource: Resource, size: [u32; 3]) -> [u64; 3] {
     [row, rows.into(), size[2].into()]
 }
 
-pub(super) fn upload(
-    env: &mut ServiceEnv<'_>,
-    update: Update,
-    pixels: Pixels,
-) -> Result<(), Error> {
-    let [row, rows, slices] = update.layout();
+fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Result<(), Error> {
     let Update {
         destination,
         origin,
         size,
     } = update;
     let extent = destination.extent();
-    if destination.resource.bind().contains(Bind::CONSTANT) {
-        let mem = env.vm.mem();
-        let source = execution(env.ext)?
+    let window = |env: &mut ServiceEnv<'_>| {
+        let pixels = source.pixels(env.vm.mem());
+        execution(env.ext)?
             .gpu
-            .uniform_window(size[0], |out| match &pixels {
-                Pixels::Guest { data, .. } => {
-                    mem.read(*data, out).map_err(|_| Error::InvalidArgument)
-                }
-                Pixels::Packed(bytes) => {
-                    out.copy_from_slice(bytes);
-                    Ok(())
-                }
-            })?;
+            .uniform_window(size[0], |out| pixels.write(out.len(), out.len(), out))
+    };
+    if destination.resource.bind().contains(Bind::CONSTANT) {
+        let source = window(env)?;
         if size == extent {
             replace_constants(env, destination.pointer, source);
             return Ok(());
@@ -1892,18 +1898,7 @@ pub(super) fn upload(
     let backing = destination.acquire(env, !whole)?;
     let transfer = match (&backing, destination.resource) {
         (Backing::Buffer(buffer), Resource::Buffer(_)) if size[0] > 0 && size[0] <= 2 << 20 => {
-            let mem = env.vm.mem();
-            let source = execution(env.ext)?
-                .gpu
-                .uniform_window(size[0], |out| match &pixels {
-                    Pixels::Guest { data, .. } => {
-                        mem.read(*data, out).map_err(|_| Error::InvalidArgument)
-                    }
-                    Pixels::Packed(bytes) => {
-                        out.copy_from_slice(bytes);
-                        Ok(())
-                    }
-                })?;
+            let source = window(env)?;
             Some(ModernTransfer::CopyBufferWindow {
                 source: BufferWindow::Uniform(source),
                 destination: BufferRange {
@@ -1914,14 +1909,7 @@ pub(super) fn upload(
             })
         }
         (Backing::Buffer(buffer), Resource::Buffer(_)) => {
-            let bytes = match pixels {
-                Pixels::Guest { data, .. } => {
-                    let mut out = vec![0u8; size[0] as usize];
-                    read_bytes_into(env, data, &mut out)?;
-                    out
-                }
-                Pixels::Packed(bytes) => bytes,
-            };
+            let bytes = source.pixels(env.vm.mem()).packed()?;
             let source = resource::upload(
                 &execution(env.ext)?.gpu,
                 &bytes,
@@ -1937,41 +1925,14 @@ pub(super) fn upload(
                 offset: u64::from(origin[0]),
             })
         }
-        (_, Resource::Texture(texture)) => {
-            let packed = match pixels {
-                Pixels::Packed(bytes) => bytes,
-                Pixels::Guest {
-                    data,
-                    row_pitch,
-                    slice_pitch,
-                } => {
-                    let row_len = row as usize;
-                    let total = (slices as usize)
-                        .checked_mul(rows as usize)
-                        .and_then(|n| n.checked_mul(row_len))
-                        .ok_or(Error::InvalidArgument)?;
-                    let mut packed = vec![0u8; total];
-                    let mut dst = 0usize;
-                    for z in 0..slices {
-                        for y in 0..rows {
-                            let offset = z * u64::from(slice_pitch) + y * u64::from(row_pitch);
-                            let addr = data.checked_add(offset).ok_or(Error::InvalidArgument)?;
-                            read_bytes_into(env, addr, &mut packed[dst..dst + row_len])?;
-                            dst += row_len;
-                        }
-                    }
-                    packed
-                }
-            };
-            backing.upload_texture(
-                &execution(env.ext)?.gpu,
-                texture,
-                destination.subresource,
-                origin,
-                size,
-                &packed,
-            )?
-        }
+        (_, Resource::Texture(texture)) => backing.upload_texture(
+            &execution(env.ext)?.gpu,
+            texture,
+            destination.subresource,
+            origin,
+            size,
+            source.pixels(env.vm.mem()),
+        )?,
         _ => unreachable!(),
     };
     if let Some(transfer) = transfer {

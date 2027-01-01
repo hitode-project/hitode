@@ -3,6 +3,7 @@ use super::{
     desc::{Bind, Misc, Resource, Texture, TextureKind, View, ViewKind},
     ops::Error,
 };
+use adv_cpu::{GuestMem, backend::Prot};
 use adv_device::gpu::{
     BufferRange, BufferWindow, Gpu, ImageAlias, ImageRegion, ModernTransfer, Staged,
     TransferBuffer, UniformWindow,
@@ -14,6 +15,7 @@ use adv_gpu::{
         ViewLayout,
     },
 };
+use std::borrow::Cow;
 
 mod blocks;
 use blocks::Blocks;
@@ -193,11 +195,11 @@ impl Backing {
         subresource: u32,
         origin: [u32; 3],
         size: [u32; 3],
-        bytes: &[u8],
+        pixels: Pixels<'_>,
     ) -> Result<Option<ModernTransfer>, Error> {
         match self {
             Self::Blocks(blocks) => {
-                blocks.write(subresource, origin, size, bytes);
+                blocks.write(subresource, origin, size, &pixels.packed()?);
                 Ok(None)
             }
             Self::Image(image) => {
@@ -208,7 +210,7 @@ impl Backing {
                     height: size[1],
                     depth_or_layers: size[2],
                 };
-                Ok(Some(texture_transfer(gpu, texture, destination, bytes)?))
+                Ok(Some(texture_transfer(gpu, texture, destination, pixels)?))
             }
             Self::Buffer(_) | Self::Constant(_) => unreachable!(),
         }
@@ -669,13 +671,147 @@ pub fn upload(gpu: &Gpu, bytes: &[u8], usage: BufferUsage, size: u64) -> Result<
     Ok(buffer)
 }
 
+/// Nonempty rows of an update, in the guest format. Only the payload of
+/// each row needs to be mapped, even when the slices are far apart.
+#[derive(Clone, Copy)]
+pub struct GuestRows {
+    data: u64,
+    row: usize,
+    rows: usize,
+    slices: usize,
+    row_pitch: u64,
+    slice_pitch: u64,
+}
+
+impl GuestRows {
+    pub fn new(
+        mem: &dyn GuestMem,
+        data: u64,
+        [row, rows, slices]: [u64; 3],
+        (row_pitch, slice_pitch): (u32, u32),
+    ) -> Result<Self, Error> {
+        let (row_pitch, slice_pitch) = (u64::from(row_pitch), u64::from(slice_pitch));
+        // The end of the last row bounds all starts, including overlapping rows.
+        let end = (slices - 1)
+            .checked_mul(slice_pitch)
+            .and_then(|z| z.checked_add((rows - 1).checked_mul(row_pitch)?))
+            .and_then(|offset| data.checked_add(offset)?.checked_add(row));
+        end.ok_or(Error::InvalidArgument)?;
+        row.checked_mul(rows)
+            .and_then(|n| n.checked_mul(slices))
+            .filter(|&n| n <= isize::MAX as u64)
+            .ok_or(Error::InvalidArgument)?;
+        let source = Self {
+            data,
+            row: row as usize,
+            rows: rows as usize,
+            slices: slices as usize,
+            row_pitch,
+            slice_pitch,
+        };
+        let (len, mut starts) = source.spans(source.row);
+        if data == 0 || starts.any(|at| !mem.accessible(at, len, Prot::READ)) {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(source)
+    }
+
+    /// Combine consecutive rows only when both layouts are tight.
+    fn spans(self, pitch: usize) -> (usize, impl Iterator<Item = u64>) {
+        let (mut rows, mut slices, mut len) = (self.rows, self.slices, self.row);
+        if pitch == self.row && (rows == 1 || self.row_pitch == self.row as u64) {
+            len *= rows;
+            rows = 1;
+            if self.slice_pitch == len as u64 {
+                len *= slices;
+                slices = 1;
+            }
+        }
+        let starts = (0..slices).flat_map(move |z| {
+            let start = self.data + z as u64 * self.slice_pitch;
+            (0..rows).map(move |y| start + y as u64 * self.row_pitch)
+        });
+        (len, starts)
+    }
+
+    fn len(self) -> usize {
+        self.row * self.rows * self.slices
+    }
+
+    fn read(self, mem: &dyn GuestMem, pitch: usize, out: &mut [u8]) -> Result<(), Error> {
+        let (len, starts) = self.spans(pitch);
+        for (at, dst) in starts.zip(out.chunks_exact_mut(pitch.max(len))) {
+            mem.read(at, &mut dst[..len])
+                .map_err(|_| Error::InvalidArgument)?;
+        }
+        Ok(())
+    }
+
+    pub fn packed(self, mem: &dyn GuestMem) -> Result<Vec<u8>, Error> {
+        let mut bytes = vec![0; self.len()];
+        self.read(mem, self.row, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+pub enum Pixels<'a> {
+    Guest(&'a dyn GuestMem, GuestRows),
+    Packed(&'a [u8]),
+    Pitched {
+        bytes: &'a [u8],
+        row: usize,
+        pitch: usize,
+    },
+}
+
+impl<'a> Pixels<'a> {
+    pub fn packed(self) -> Result<Cow<'a, [u8]>, Error> {
+        Ok(match self {
+            Self::Guest(mem, rows) => Cow::Owned(rows.packed(mem)?),
+            Self::Packed(bytes) => Cow::Borrowed(bytes),
+            Self::Pitched { bytes, row, pitch } => {
+                let mut packed = vec![0; bytes.len() / pitch * row];
+                self.write(row, row, &mut packed)?;
+                Cow::Owned(packed)
+            }
+        })
+    }
+
+    pub fn write(self, row: usize, pitch: usize, out: &mut [u8]) -> Result<(), Error> {
+        let (bytes, stride) = match self {
+            Self::Guest(mem, source) => {
+                // Padded staging can still borrow a contiguous source just once.
+                if row != pitch
+                    && source.spans(row).0 == source.len()
+                    && let Some(bytes) = mem.shared_bytes(source.data, source.len())
+                {
+                    (bytes, row)
+                } else {
+                    return source.read(mem, pitch, out);
+                }
+            }
+            Self::Packed(bytes) => (bytes, row),
+            Self::Pitched { bytes, pitch, .. } => (bytes, pitch),
+        };
+        if row == pitch && row == stride {
+            out.copy_from_slice(&bytes[..out.len()]);
+        } else {
+            for (dst, src) in out.chunks_exact_mut(pitch).zip(bytes.chunks_exact(stride)) {
+                dst[..row].copy_from_slice(&src[..row]);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn texture_transfer(
     gpu: &Gpu,
     texture: Texture,
     region: ImageRegion,
-    bytes: &[u8],
+    pixels: Pixels<'_>,
 ) -> Result<adv_device::gpu::ModernTransfer, Error> {
     if region.image.desc().format.has_stencil() {
+        let bytes = pixels.packed()?;
         let d24 = texture.format().parent == 44;
         let native_d24 = !cfg!(target_vendor = "apple")
             && region.image.desc().format == Format::Depth24UnormStencil8;
@@ -725,23 +861,25 @@ pub fn texture_transfer(
         .height
         .div_ceil(u32::from(format.alignment[1]));
     let expanded;
-    let bytes = match format.format {
+    let pixels = match format.format {
         5..=8 if unit == 16 => {
             let padding = if matches!(format.format, 5 | 6) {
                 1.0f32.to_le_bytes()
             } else {
                 1u32.to_le_bytes()
             };
-            expanded = bytes
+            expanded = pixels
+                .packed()?
                 .as_chunks::<12>()
                 .0
                 .iter()
                 .flat_map(|texel| texel.iter().copied().chain(padding))
                 .collect::<Vec<_>>();
-            expanded.as_slice()
+            Pixels::Packed(&expanded)
         }
         68 | 69 => {
-            expanded = bytes
+            expanded = pixels
+                .packed()?
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -754,20 +892,22 @@ pub fn texture_transfer(
                     [r, g0, bl, 255, r, g1, bl, 255]
                 })
                 .collect();
-            expanded.as_slice()
+            Pixels::Packed(&expanded)
         }
         115 if region.image.desc().format == Format::Abgr4Unorm => {
-            expanded = bytes
+            expanded = pixels
+                .packed()?
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .flat_map(|&texel| u16::from_le_bytes(texel).rotate_left(4).to_le_bytes())
                 .collect();
-            expanded.as_slice()
+            Pixels::Packed(&expanded)
         }
         85 | 86 | 115 if unit == 4 => {
             let widths = packed_widths(format.format);
-            expanded = bytes
+            expanded = pixels
+                .packed()?
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -784,13 +924,13 @@ pub fn texture_transfer(
                     })
                 })
                 .collect();
-            expanded.as_slice()
+            Pixels::Packed(&expanded)
         }
-        _ => bytes,
+        _ => pixels,
     };
     let packing = CopyPitch::new(region.image.desc().format, row);
     let source =
-        transfer_buffer_with_pitch(gpu, packing, rows, region.extent.depth_or_layers, bytes)?;
+        transfer_buffer_with_pitch(gpu, packing, rows, region.extent.depth_or_layers, pixels)?;
     Ok(ModernTransfer::UploadStaged {
         source,
         rows,
@@ -901,7 +1041,7 @@ fn transfer_buffer(
         CopyPitch::new(Format::Rgba8Unorm, row),
         rows,
         layers,
-        bytes,
+        Pixels::Packed(bytes),
     )
 }
 
@@ -910,20 +1050,14 @@ fn transfer_buffer_with_pitch(
     packing: CopyPitch,
     rows: u32,
     layers: u32,
-    bytes: &[u8],
+    pixels: Pixels<'_>,
 ) -> Result<Staged, Error> {
     let CopyPitch { row, pitch } = packing;
     let total_rows = rows.checked_mul(layers).ok_or(Error::InvalidArgument)?;
-    Ok(gpu.stage_image_bytes(row, pitch, total_rows, |output| {
-        if row == pitch {
-            output.copy_from_slice(&bytes[..output.len()]);
-            return;
-        }
-        for (destination, source) in output
-            .chunks_exact_mut(pitch as usize)
-            .zip(bytes.chunks_exact(row as usize))
-        {
-            destination[..row as usize].copy_from_slice(source);
-        }
-    })?)
+    let mut result = Ok(());
+    let staged = gpu.stage_image_bytes(row, pitch, total_rows, |output| {
+        result = pixels.write(row as usize, pitch as usize, output);
+    })?;
+    result?;
+    Ok(staged)
 }

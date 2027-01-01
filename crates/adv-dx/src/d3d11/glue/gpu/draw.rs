@@ -628,16 +628,14 @@ fn capture_texture(
     let storage = object.mapping().unwrap();
     let base = storage.pointer();
     let layout = storage.layout(0);
-    let [width, height, depth] = texture.extent(0);
-    let format = texture.format();
-    let rows = height.div_ceil(u32::from(format.alignment[1]));
-    let row = width.div_ceil(u32::from(format.alignment[0])) * u32::from(format.aligned_unit_bytes);
+    let extent = texture.extent(0);
+    let layout_bytes = update_layout(desc, extent);
     // A discard map may rewrite identical texels. Include row padding in
     // the identity so a pitched shadow needs no packing on a hit.
     let mem = env.vm.mem();
     let shadow = mem.shared_bytes(
         layout.slice(base, 0),
-        (layout.depth_pitch() * depth) as usize,
+        (layout.depth_pitch() * extent[2]) as usize,
     );
     let (identity, reuse) = storage.texture_capture(shadow);
     if reuse {
@@ -645,39 +643,27 @@ fn capture_texture(
         return Ok(current.unwrap());
     }
 
-    let mut packed;
-    let bytes = if let Some(bytes) = shadow.filter(|_| layout.row_pitch() == row) {
-        bytes
-    } else {
-        packed = vec![0; (row * rows * depth) as usize];
-        for (index, output) in packed.chunks_mut(row as usize).enumerate() {
-            let index = index as u32;
-            let address = layout.slice(base, index / rows)
-                + u64::from(index % rows) * u64::from(layout.row_pitch());
-            mem.read(address, output)
-                .map_err(|_| Error::InvalidArgument)?;
-        }
-        &packed
-    };
+    let pixels =
+        if let Some(bytes) = shadow.filter(|_| u64::from(layout.row_pitch()) == layout_bytes[0]) {
+            Pixels::Packed(bytes)
+        } else {
+            let rows = GuestRows::new(
+                mem,
+                layout.slice(base, 0),
+                layout_bytes,
+                (layout.row_pitch(), layout.depth_pitch()),
+            )?;
+            Pixels::Guest(mem, rows)
+        };
     let execution = execution(env.ext)?;
     let backing = match current {
         Some(backing) => backing,
         None => Backing::new(&execution.gpu, desc)?,
     };
-    if let Some(upload) = backing.upload_texture(
-        &execution.gpu,
-        texture,
-        0,
-        [0; 3],
-        [width, height, depth],
-        bytes,
-    )? {
-        execution.append(
-            Command::Transfer(upload),
-            extent_rect([width, height, depth]),
-            None,
-            write,
-        )?;
+    if let Some(upload) =
+        backing.upload_texture(&execution.gpu, texture, 0, [0; 3], extent, pixels)?
+    {
+        execution.append(Command::Transfer(upload), extent_rect(extent), None, write)?;
     }
     object.take_initial_data();
     *object.backing().unwrap() = Some(backing.clone());

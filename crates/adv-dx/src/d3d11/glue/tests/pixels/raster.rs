@@ -2731,3 +2731,33 @@ fn deferred_map_requires_an_initial_discard_and_replays_its_bytes() {
     r.call(58, &[list, 0]);
     assert_eq!(r.read(buffer, staging, 1, 4), [0xc1234567]);
 }
+
+// spec: GFX-CTX-1
+#[test]
+fn deferred_dynamic_texture_replays_rows_from_its_own_snapshot() {
+    let mut r = Raster::new();
+    let deferred = create_object(&mut r.machine, r.device, 27, &[0]);
+    for size in [2, 64] {
+        let target = texture(&mut r.machine, r.device, 2, Bind::SHADER, 0x10000, 0, size);
+        let staging = texture(&mut r.machine, r.device, 3, 0, 0x20000, 0, size);
+        let input = map(&mut r.machine, deferred, target, 4);
+        for y in 0..size {
+            write_value(&mut r.machine, input.pData + y * input.RowPitch, y + 1);
+        }
+        assert_eq!(method(&mut r.machine, deferred, 15, &[target, 0]), 0);
+        let list = create_object(&mut r.machine, deferred, 114, &[0]);
+        for _ in 0..2 {
+            let changed = map(&mut r.machine, r.context, target, 4);
+            write_value(&mut r.machine, changed.pData, 0u32);
+            r.call(15, &[target, 0]);
+            r.call(58, &[list, 0]);
+            r.call(47, &[staging, target]);
+            let output = map(&mut r.machine, r.context, staging, 1);
+            for y in 0..size {
+                let ptr = GuestPtr::<u32>::new(output.pData + y * output.RowPitch);
+                assert_eq!(ptr.read(&r.machine.cpu).unwrap(), y + 1);
+            }
+            r.call(15, &[staging, 0]);
+        }
+    }
+}

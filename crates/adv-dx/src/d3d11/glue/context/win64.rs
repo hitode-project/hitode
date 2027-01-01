@@ -8,8 +8,6 @@ use super::{bindings, *};
 use crate::win64::{Call, Entry, Interface, entries};
 use adv_abi::guest::GuestPtr64;
 use adv_abi::types::D3D11_BOX;
-#[cfg(feature = "gpu")]
-use adv_cpu::amd64::Access;
 
 /// `D3D11_MAPPED_SUBRESOURCE` in 64-bit layout.
 #[repr(C)]
@@ -1640,8 +1638,6 @@ type UpdateCall = (
     u32,
 );
 
-/// An update reads the caller's rows, and nothing between them, into the one
-/// packed copy the upload takes or a deferred context keeps.
 fn update(call: &mut Call<'_>, arguments: UpdateCall) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     {
@@ -1653,19 +1649,14 @@ fn update(call: &mut Call<'_>, arguments: UpdateCall) -> ServiceOutcome {
             let Some(update) = gpu::Update::new(&call.env(), context.0, target, area)? else {
                 return Ok(());
             };
-            let layout = update.layout();
-            let bytes = packed(call, data, layout, (row_pitch, slice_pitch))?;
             let env = &mut call.env();
             if is_recording(env, context.0) {
-                return deferred::record_update(env, context.0, target, area, bytes);
+                let rows = update.rows(env, data.addr(), (row_pitch, slice_pitch))?;
+                return deferred::record_update(env, context.0, target, area, rows);
             }
             with_context(env, context.0, |env| {
-                gpu::upload(env, update, gpu::Pixels::Packed(bytes))
-            })?;
-            if crate::text::on_ext(env.ext) {
-                update.note(env, data.addr(), row_pitch);
-            }
-            Ok(())
+                update.upload_guest(env, data.addr(), row_pitch, slice_pitch)
+            })
         })())
     }
     #[cfg(not(feature = "gpu"))]
@@ -1685,41 +1676,4 @@ fn update_10(call: &mut Call<'_>, mut arguments: UpdateCall) -> ServiceOutcome {
         Ok(None) => ServiceOutcome::Return(0),
         Err(error) => ServiceOutcome::Return(error.hresult()),
     }
-}
-
-/// The rows at `data` without the gaps between them.
-#[cfg(feature = "gpu")]
-pub(in crate::d3d11::glue) fn packed(
-    call: &mut Call<'_>,
-    data: GuestPtr64<u8>,
-    [row, rows, slices]: [u64; 3],
-    (row_pitch, slice_pitch): (u32, u32),
-) -> Result<Vec<u8>, Error> {
-    let (row_pitch, slice_pitch) = (u64::from(row_pitch), u64::from(slice_pitch));
-    let slice = rows * row;
-    let total = slices.checked_mul(slice).ok_or(Error::InvalidArgument)?;
-    let tight = (rows == 1 || row_pitch == row) && (slices == 1 || slice_pitch == slice);
-    if tight {
-        return array(call, data, total);
-    }
-    // No row starts past the last one, so its end bounds every address.
-    let last = (slices - 1) * slice_pitch + (rows - 1) * row_pitch;
-    let end = data.addr().checked_add(last + row);
-    end.ok_or(Error::InvalidArgument)?;
-    let total = usize::try_from(total).map_err(|_| Error::InvalidArgument)?;
-    let row = usize::try_from(row).map_err(|_| Error::InvalidArgument)?;
-    let starts = (0..slices)
-        .flat_map(|z| (0..rows).map(move |y| (z, y)))
-        .map(|(z, y)| GuestPtr64::<u8>::new(data.addr() + z * slice_pitch + y * row_pitch));
-    // The rows are mapped before their size is allocated.
-    for at in starts.clone() {
-        call.range(at, row, Access::Read)
-            .map_err(|_| Error::InvalidArgument)?;
-    }
-    let mut bytes = vec![0; total];
-    for (at, out) in starts.zip(bytes.chunks_exact_mut(row)) {
-        call.read_bytes(at, out)
-            .map_err(|_| Error::InvalidArgument)?;
-    }
-    Ok(bytes)
 }

@@ -426,7 +426,7 @@ fn volume(f: &mut Fixture) -> (u64, u64) {
     )
 }
 
-// spec: GFX-RES-1
+// spec: GFX-RES-1 GFX-SAMPLER-4 GFX-CTX-1
 #[test]
 fn updates_need_no_memory_between_the_rows_they_name() {
     use adv_machine::text_records;
@@ -858,10 +858,14 @@ fn rows_out_of_reach_take_no_memory() {
     // More than any host has, which only the caller's address tells.
     const LAYOUT: [u64; 3] = [1 << 20, 1 << 20, 1 << 10];
     let mut f = fixture();
-    let data = GuestPtr64::new(UNMAPPED);
     let pitches = (2 << 20, 1 << 31);
-    let packed = |call: &mut Call<'_>| context::win64::packed(call, data, LAYOUT, pitches);
-    assert!(f.guest.on_call(packed).is_err());
+    f.guest.on_call(|call| {
+        let env = call.env();
+        assert!(
+            crate::d3d11::resource::GuestRows::new(env.vm.mem(), UNMAPPED, LAYOUT, pitches)
+                .is_err()
+        );
+    });
 }
 
 // spec: GFX-DXGI-1
