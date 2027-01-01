@@ -92,7 +92,7 @@ Range guards over page facts use the Memory permission tables and stay outside t
 **Applies to**: AArch64
 **Verification**: Test
 
-I386 and AMD64 share the Tier-1 call budget check, prepaid instruction arithmetic, integer identities on typed values, SSA branch layout and parallel moves. I386 prices the caller in weighted instructions. AMD64 keeps the selected callee path and continuation below the trace limit. The owner freezes its runs for later bounded entries. Each front end proves its own call and return semantics. Each backend supplies its exit records. The owner compares the live register inputs of a cached proof before reusing it. Each mode validates the memory on which its proof depends.
+I386 and AMD64 share prepaid instruction arithmetic, integer identities on typed values, SSA branch layout and parallel moves. I386 prices the caller in weighted instructions. AMD64 keeps the selected callee path and continuation below the trace limit. The owner freezes its runs for later bounded entries. Each front end proves its own call and return semantics. Each backend supplies its exit records. The owner compares the live register inputs of a cached proof before reusing it. Each mode validates the memory on which its proof depends.
 
 ### A64A-ROLE-5 Code store
 

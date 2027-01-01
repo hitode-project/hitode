@@ -1181,7 +1181,7 @@ impl Store {
                             break;
                         }
                         assert!(matches!(
-                            self.serial(memory, state, fuel, limit.is_none()),
+                            self.serial(memory, state, fuel, false),
                             Run::Complete
                         ));
                     }

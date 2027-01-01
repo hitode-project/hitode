@@ -1437,16 +1437,15 @@ impl Trace {
         Some(trace)
     }
 
-    /// An appended arm can jump to a lower guest address simply to rejoin
-    /// its own prepaid path. A loop that crosses a real call can pay for
-    /// the next iteration at the continuation instead of at the latch.
+    /// The branch may enter an appended loop body whose last edge pays
+    /// for the next iteration. A join that only reaches the branch after
+    /// returning to the caller belongs to another invocation.
     pub(in crate::translate) fn discovery_edge(&self, from: usize, to: usize) -> bool {
-        self.insts[from].resident_backedge(self.insts[to].pc)
-            && (self.net(from, to) > 0
-                || to < from
-                    && self.insts[to..from]
-                        .iter()
-                        .any(|inst| inst.mode == Mode::Real))
+        let branch = &self.insts[from];
+        branch.resident_backedge(self.insts[to].pc)
+            && self.reaches(to, from, |inst| {
+                inst.frame == branch.frame && matches!(inst.op, Op::Ret(_))
+            })
     }
 
     pub(in crate::translate) fn resident_edge(&self, from: usize, to: usize) -> bool {
@@ -1480,10 +1479,15 @@ impl Trace {
 
     /// A resident cut keeps the loop only if a path still takes a latch.
     pub(crate) fn reaches_latch_without(&self, cut: &dyn Fn(u32) -> bool) -> bool {
+        self.reaches(0, 0, |inst| cut(inst.pc))
+    }
+
+    /// Reach an instruction through at least one internal edge.
+    fn reaches(&self, start: usize, target: usize, cut: impl Fn(&Inst) -> bool) -> bool {
         let mut seen = vec![false; self.len()];
-        let mut work = vec![0];
+        let mut work = vec![start];
         while let Some(i) = work.pop() {
-            if seen[i] || cut(self.insts[i].pc) {
+            if seen[i] || cut(&self.insts[i]) {
                 continue;
             }
             seen[i] = true;
@@ -1495,7 +1499,7 @@ impl Trace {
             };
             for edge in [next, inst.taken].into_iter().flatten() {
                 match edge {
-                    Edge::Internal(0) => return true,
+                    Edge::Internal(to) if to == target => return true,
                     Edge::Internal(to) => work.push(to),
                     _ => {}
                 }
@@ -1612,6 +1616,51 @@ mod tests {
         assert_eq!(a.observe_out, b.observe_out, "{label}: observe_out");
         assert_eq!(a.bodies.len(), b.bodies.len(), "{label}: bodies");
         assert_eq!(a.helpers.len(), b.helpers.len(), "{label}: helpers");
+    }
+
+    // spec: A64-OPT-8
+    #[test]
+    fn a_pretested_loop_discovers_the_body_even_when_it_pays_at_the_test() {
+        use crate::translate::front::decode::Cc;
+
+        let instruction = |pc, op: Op, next, taken| Inst {
+            pc,
+            next_pc: pc + 1,
+            op,
+            effects: op.effects(),
+            mode: Mode::Plain,
+            next,
+            taken,
+            call: None,
+            guarded_slot: None,
+            expects: None,
+            row_alignment: None,
+            locked: None,
+            spin: false,
+            frame: 0,
+        };
+        let mut trace = Trace::default();
+        let branch = |pc, dest, to| {
+            instruction(
+                pc,
+                Op::Jcc(Cc::EcxZero, dest),
+                Next::Fall,
+                Some(Edge::Internal(to)),
+            )
+        };
+        trace.insts = vec![
+            instruction(0, Op::Jmp(2), Next::Edge(Edge::Internal(1)), None),
+            instruction(2, Op::Nop, Next::Fall, None),
+            branch(3, 1, 5),
+            branch(4, 0, 0),
+            instruction(5, Op::Nop, Next::Dynamic, None),
+            instruction(1, Op::Nop, Next::Edge(Edge::Internal(1)), None),
+        ];
+        trace.analyze();
+        assert!(trace.net(2, 5) <= 0);
+        let linked = trace.with_resident_links().unwrap();
+        assert!(linked.discovery_edge(2, 5));
+        assert!(linked.resident_edge(2, 5));
     }
 
     // spec: A64-TR-3
