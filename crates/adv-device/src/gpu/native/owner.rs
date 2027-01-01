@@ -521,6 +521,7 @@ impl State {
                 view,
                 depth,
                 stencil,
+                area,
             } => {
                 let size = view.size();
                 drop(encoder.render_pass(&RenderPassDesc {
@@ -531,12 +532,12 @@ impl State {
                         stencil: (stencil.map_or(Load::Load, Load::Clear), Store::Store),
                         read_only: false,
                     }),
-                    area: adv_gpu::Rect {
+                    area: area.unwrap_or(adv_gpu::Rect {
                         x: 0,
                         y: 0,
                         w: size.width,
                         h: size.height,
-                    },
+                    }),
                     timestamps: None,
                     label: "clear modern depth and stencil",
                 }));

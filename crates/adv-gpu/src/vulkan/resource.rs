@@ -66,6 +66,9 @@ impl Drop for BufferCore {
     }
 }
 impl Buffer {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn desc(&self) -> &BufferDesc {
         &self.0.desc
     }
@@ -600,6 +603,11 @@ impl ImageView {
 }
 #[derive(Clone)]
 pub(crate) struct Sampler(pub(super) Arc<SamplerCore>);
+impl Sampler {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 pub(crate) struct SamplerCore {
     context: Arc<Context>,
     pub(super) handle: vk::Sampler,

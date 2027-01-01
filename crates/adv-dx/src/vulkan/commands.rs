@@ -618,6 +618,7 @@ impl State {
                                         view: view.clone(),
                                         depth: Some(f32::from_bits(word(m, at)?)),
                                         stencil: None,
+                                        area: None,
                                     }
                                 } else {
                                     Transfer::ClearColor {
@@ -663,6 +664,7 @@ impl State {
                                     view: view.clone(),
                                     depth: Some(f32::from_bits(word(m, info + 52)?)),
                                     stencil: None,
+                                    area: None,
                                 })));
                             }
                             Some(view)

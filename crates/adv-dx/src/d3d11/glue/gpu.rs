@@ -2288,6 +2288,7 @@ pub(super) fn clear_depth_args(
             view,
             depth: (flags & 1 != 0).then(|| f32::from_bits(depth).clamp(0., 1.)),
             stencil: (flags & 2 != 0).then_some(stencil & 255),
+            area: None,
         });
         execution(env.ext)?.append(command, extent, None, key)?;
     }
