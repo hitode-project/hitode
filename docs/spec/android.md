@@ -34,6 +34,14 @@ This spec covers the Android player: its package, its lifecycle and input, and t
 **Applies to**: Android
 **Verification**: Review — thread priority depends on the device.
 
+### AND-APP-21 Performance hint periods
+
+**Rule**: The execution owner MUST report new work to an active performance hint session at slice boundaries after 25 ms of non-idle work. Reports MUST exclude host idle, helper credits, paused time and work already reported for that frame. Pointer moves MUST NOT consume the cooldown for discrete input hints, which follow dispatch through the input sequencer.
+**Applies to**: Android
+**Verification**: Test
+
+All processes on the execution owner share one measurement interval. Successive in-frame reports are at least 30 ms apart. Completion reports the remainder, if any. Each period is capped at 250 ms. The first frame establishes the baseline, including after resuming. The session uses the same 12.5 ms target for every period. A wake or workload increase can request a CPU reset and increase once per frame where supported. Sustained heavy work continues reporting durations without repeating transition hints.
+
 ### AND-APP-9 Game import
 
 **Rule**: Direct access MUST use writable external-storage volume real paths, while other folders MUST copy through SAF into private storage before discovery. Copies MUST report byte progress, publish complete by same-parent rename, and remove temporary directories on failure or cancellation without modifying sources. Shared Rust library, settings and playtime storage MUST live under `app_data_dir`, and `reveal_path` MUST open only external-storage volume folders, in DocumentsUI.
