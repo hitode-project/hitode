@@ -22,6 +22,7 @@ mod locale;
 mod migration;
 use family::Mixed;
 pub use migration::migrate_prefix_to_win64;
+mod polling64;
 mod probes;
 mod registry;
 pub mod saves;
@@ -227,6 +228,8 @@ pub struct Session64 {
     time_skip: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
     held_input: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     idle_until: Option<Option<u64>>,
+    /// The polling round of its threads (PROC-CLOCK-7).
+    round: polling64::Round,
     pub processes_spawned: u32,
     root: Option<Box<NativeRoot>>,
 }

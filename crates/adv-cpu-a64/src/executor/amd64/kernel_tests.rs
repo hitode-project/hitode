@@ -233,8 +233,11 @@ impl Case {
     fn run(&self, what: &str, change: &Setup, fuel: u64, expected: u64) {
         let what = format!("{} {what}", self.name);
         let (mut e, mut oracle) = self.pair(change);
+        let before = e.charged_instructions();
         assert_eq!(e.dispatch(fuel), None, "{what}");
-        for _ in 0..fuel / self.count * self.count {
+        let steps = fuel / self.count * self.count;
+        assert_eq!(e.charged_instructions() - before, steps, "{what}");
+        for _ in 0..steps {
             assert_eq!(
                 oracle.tier0.step(&mut oracle.state, &mut oracle.memory),
                 None
@@ -1012,14 +1015,17 @@ fn linked_backedges_call_the_kernel_directly() {
                 cpu.state.xmm[14] = 3f32.to_le_bytes().repeat(4).try_into().unwrap();
                 cpu.state.xmm[15] = 1f32.to_le_bytes().repeat(4).try_into().unwrap();
             }
+            let mut steps = 0;
             while oracle.state.rip != end {
                 let exit = oracle.tier0.step(&mut oracle.state, &mut oracle.memory);
                 assert_eq!(exit, None);
+                steps += 1;
             }
             while e.state.rip != end {
                 assert_eq!(e.dispatch(None), None);
             }
             assert_eq!(e.state, oracle.state, "{} {rows}", case.name);
+            assert_eq!(e.charged_instructions(), steps, "{} {rows}", case.name);
             assert_eq!(e.state.mxcsr, 0x7fa0);
             compare_memory(&e, &oracle, case.name);
             assert_eq!(e.interpreter_fallbacks(), 0);

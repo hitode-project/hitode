@@ -106,6 +106,41 @@ const HWND_PARAM_SCREEN_TO_CLIENT: u32 = 0x17;
 const QS_MOUSEBUTTON: u32 = 4;
 const MWMO_WAITALL: u32 = 1;
 
+/// A system call that only observes the message queue or a window, including
+/// the calls nested in it (PROC-CLOCK-7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Query {
+    /// NtUserPeekMessage, which a found message makes productive.
+    Peek,
+    Coordinates,
+}
+
+impl Query {
+    /// The query that `number` makes with its third argument.
+    pub fn of(number: u32, third: impl FnOnce() -> Option<u32>) -> Option<Self> {
+        match number {
+            PEEK_MESSAGE => Some(Self::Peek),
+            CALL_HWND_PARAM => matches!(
+                third(),
+                Some(HWND_PARAM_CLIENT_TO_SCREEN | HWND_PARAM_SCREEN_TO_CLIENT)
+            )
+            .then_some(Self::Coordinates),
+            _ => None,
+        }
+    }
+
+    /// Whether a query that returned `value` found nothing to do.
+    pub fn empty(self, value: u32) -> bool {
+        self == Self::Coordinates || value == 0
+    }
+}
+
+/// Whether user-mode callback `id` runs application code. Dispatch callbacks
+/// only save and restore Wine's thunk locks around a yield.
+pub fn application_callback(id: u32) -> bool {
+    id != 0
+}
+
 /// System call `number` of a table other than the NT table, entered like
 /// [`crate::dispatch`]'s system calls: argument `i` is `env.arg(i + 1)`.
 pub fn call(env: &mut Env<'_>, number: u32) -> Outcome {
@@ -131,13 +166,8 @@ pub fn call(env: &mut Env<'_>, number: u32) -> Outcome {
     {
         return outcome;
     }
-    let peek = number == PEEK_MESSAGE;
-    let coord_query = number == CALL_HWND_PARAM
-        && matches!(
-            args.get(2).copied(),
-            Some(HWND_PARAM_CLIENT_TO_SCREEN | HWND_PARAM_SCREEN_TO_CLIENT)
-        );
-    if peek || coord_query {
+    let query = Query::of(number, || args.get(2).copied());
+    if query.is_some() {
         env.sys.begin_poll_peek();
     }
     if number == MSG_WAIT
@@ -154,10 +184,8 @@ pub fn call(env: &mut Env<'_>, number: u32) -> Outcome {
         }
     }
     Outcome::call_aligned(env, function, args, move |env, returned| {
-        if peek {
-            env.sys.end_poll_peek(returned.value() == 0);
-        } else if coord_query {
-            env.sys.end_poll_peek(true);
+        if let Some(query) = query {
+            env.sys.end_poll_peek(query.empty(returned.value()));
         }
         Outcome::Return(returned.value())
     })
@@ -174,9 +202,8 @@ pub fn user_mode_callback(
     ret_ptr: u32,
     ret_length: u32,
 ) -> Outcome {
-    // Dispatch callbacks include Wine's thunk-lock save/restore around a yield.
     // Window procedures, hooks and other application callbacks perform new work.
-    if id != 0 {
+    if application_callback(id) {
         env.sys.poll_work();
     }
     let Some(&Dispatcher(dispatcher)) = env.ext.try_get::<Dispatcher>() else {
@@ -255,4 +282,26 @@ pub fn callback_return(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         return Outcome::Return(status::ACCESS_VIOLATION);
     }
     Outcome::ReturnFromCall(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: PROC-CLOCK-7
+    #[test]
+    fn only_peeks_and_coordinate_calls_are_queries() {
+        let of = |number, third| Query::of(number, || third);
+        assert_eq!(of(PEEK_MESSAGE, None), Some(Query::Peek));
+        for third in [HWND_PARAM_CLIENT_TO_SCREEN, HWND_PARAM_SCREEN_TO_CLIENT] {
+            assert_eq!(of(CALL_HWND_PARAM, Some(third)), Some(Query::Coordinates));
+        }
+        assert_eq!(of(CALL_HWND_PARAM, Some(u32::MAX)), None);
+        assert_eq!(of(CALL_HWND_PARAM, None), None);
+        assert_eq!(of(MSG_WAIT, Some(0)), None);
+        // A found message is work, a converted point never is.
+        assert!(Query::Peek.empty(0) && !Query::Peek.empty(1));
+        assert!(Query::Coordinates.empty(1));
+        assert!(!application_callback(0) && application_callback(1));
+    }
 }

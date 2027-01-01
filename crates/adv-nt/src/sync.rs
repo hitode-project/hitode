@@ -135,8 +135,9 @@ pub fn release_mutant<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
 }
 
 /// NtYieldExecution(): another thread runs if one is ready.
-pub fn yield_execution(env: &mut Env<'_>, _: &[u32]) -> Outcome {
-    Outcome::block_then_return(env.yielded(), status::SUCCESS)
+pub fn yield_execution<H: Host>(env: &mut H, _: &[u64]) -> Reply<H> {
+    let wait = env.yielded();
+    H::World::block(wait, false, |_, _| status::done(status::SUCCESS))
 }
 
 /// NtSetEvent(handle, *previous_state)

@@ -14,6 +14,9 @@
 //! bounds its round: a quiet interval that read no clock sees nothing new
 //! before the next delivery or deadline (PROC-CLOCK-6). An unclassified host
 //! call may read anything, so it keeps the clock's ticks.
+//!
+//! The i386 scheduler and the AMD64 session own their threads differently. They
+//! share these intervals, what a call observes and when a round may wait.
 
 /// Recent yield intervals a repeat may match; covers loops with several yields.
 const HISTORY: usize = 4;
@@ -62,16 +65,60 @@ pub struct PollProgress {
     quiet: bool,
     /// The last closed interval read a clock.
     read_clock: bool,
+    /// Message peeks it is inside, whose nested calls are part of the peek.
+    peeks: u32,
 }
 
 impl PollProgress {
-    pub(crate) fn call(&mut self, thunk: u32, observation: Option<Observation>) {
+    pub fn begin_peek(&mut self) {
+        self.peeks += 1;
+    }
+
+    /// True when the peek found something, which is new work.
+    pub fn end_peek(&mut self, empty: bool) -> bool {
+        self.peeks -= 1;
+        if !empty {
+            self.new_work();
+        }
+        !empty
+    }
+
+    pub(crate) fn peeking(&self) -> bool {
+        self.peeks != 0
+    }
+
+    /// What a call observed, given what its implementation reported.
+    pub fn classify(&self, reported: Option<Observation>) -> Option<Observation> {
+        reported.or(self.peeking().then_some(Observation::Event))
+    }
+
+    /// Whether a round of the `ready` contexts, which all ran and yielded, may
+    /// wait. Those of `paced` frames and those of quiet intervals need no full
+    /// proof unless time skipping is requested. Quiet ones need `deliveries`
+    /// to wake the host.
+    pub fn round_waits<'a>(
+        ready: impl Iterator<Item = &'a Self> + Clone,
+        paced: bool,
+        deliveries: bool,
+        skipping: impl FnOnce() -> bool,
+    ) -> bool {
+        ready.clone().all(Self::settled)
+            || ((paced || deliveries && ready.clone().all(Self::quiet)) && !skipping())
+    }
+
+    /// A native body did the work of guest code over `bytes` of memory.
+    pub fn body(&mut self, entry: u64, bytes: u64) {
+        self.mix(entry);
+        self.ran(bytes);
+    }
+
+    pub fn call(&mut self, thunk: u64, observation: Option<Observation>) {
         self.work |= observation.is_none();
         self.sensed |= matches!(observation, Some(Observation::Event | Observation::Clock));
         if observation == Some(Observation::Clock) {
             self.read_clock();
         }
-        self.mix(u64::from(thunk) ^ 0x100);
+        self.mix(thunk ^ 0x100);
     }
 
     /// Guest code read a clock without a host call: RDTSC, a direct body or a
@@ -87,15 +134,15 @@ impl PollProgress {
     }
 
     /// Guest instructions completed by one run of the context.
-    pub(crate) fn ran(&mut self, retired: u64) {
+    pub fn ran(&mut self, retired: u64) {
         self.retired = self.retired.wrapping_add(retired);
     }
 
     /// The context yielded at `site`, closing its interval.
-    pub(crate) fn yielded(&mut self, site: u32) {
+    pub fn yielded(&mut self, site: u64) {
         let retired = std::mem::take(&mut self.retired);
         self.mix(retired);
-        self.mix(u64::from(site));
+        self.mix(site);
         let interval = std::mem::take(&mut self.current);
         let computing = !std::mem::take(&mut self.sensed) && retired > SPIN_LAP;
         let repeat = !computing && self.history.contains(&interval);
@@ -112,11 +159,11 @@ impl PollProgress {
     }
 
     /// Its last `STREAK` intervals were repeats: it only polls.
-    pub(crate) fn settled(&self) -> bool {
+    pub fn settled(&self) -> bool {
         self.repeats >= STREAK
     }
 
-    pub(crate) fn quiet(&self) -> bool {
+    pub fn quiet(&self) -> bool {
         self.quiet
     }
 
@@ -132,7 +179,7 @@ impl PollProgress {
         self.quiet && !self.read_clock
     }
 
-    pub(crate) fn new_work(&mut self) {
+    pub fn new_work(&mut self) {
         self.work = true;
         self.quiet = false;
     }
@@ -151,11 +198,27 @@ mod tests {
     /// One interval: `calls`, `retired` instructions, then a Sleep(0).
     fn interval(progress: &mut PollProgress, calls: &[(u32, Option<Observation>)], retired: u64) {
         for &(call, observation) in calls {
-            progress.call(call, observation);
+            progress.call(call.into(), observation);
         }
         progress.ran(retired);
-        progress.call(YIELD, Some(Observation::Yield));
+        progress.call(YIELD.into(), Some(Observation::Yield));
         progress.yielded(0x40);
+    }
+
+    // spec: PROC-CLOCK-5
+    #[test]
+    fn a_different_high_half_is_a_new_call_or_yield_site() {
+        for (call, site) in [(1u64 << 32, 0), (0, 1u64 << 32)] {
+            let mut progress = PollProgress::default();
+            for _ in 0..=STREAK {
+                interval(&mut progress, &[], 10);
+            }
+            assert!(progress.settled());
+            progress.ran(10);
+            progress.call(call + u64::from(YIELD), Some(Observation::Yield));
+            progress.yielded(site + 0x40);
+            assert!(!progress.settled());
+        }
     }
 
     #[test]
@@ -244,6 +307,57 @@ mod tests {
             interval(&mut unknown, &[(4, None)], 40);
         }
         assert!(unknown.settled() && !unknown.timeless());
+    }
+
+    // spec: PROC-CLOCK-5, PROC-CLOCK-7
+    #[test]
+    fn a_round_waits_for_the_proof_its_contexts_and_skipping_allow() {
+        let polled = |laps, observation| {
+            let mut progress = PollProgress::default();
+            for _ in 0..=laps {
+                interval(&mut progress, &[(1, observation)], 10);
+            }
+            progress
+        };
+        let quiet = polled(QUIET_STREAK, Some(Observation::Clock));
+        let settled = polled(STREAK, None);
+        let busy = polled(0, None);
+        let waits = |ready: &[&PollProgress], paced, deliveries, skipping| {
+            PollProgress::round_waits(ready.iter().copied(), paced, deliveries, || skipping)
+        };
+        // A full proof needs nothing else, a quiet one a wake and no skipping.
+        assert!(waits(&[&settled], false, false, true));
+        assert!(waits(&[&quiet], false, true, false));
+        assert!(!waits(&[&quiet], false, false, false));
+        assert!(!waits(&[&quiet], false, true, true));
+        // One context without a proof keeps all of them running.
+        assert!(!waits(&[&settled, &busy], false, true, false));
+        assert!(!waits(&[&quiet, &busy], false, true, false));
+        // A paced frame stands in for the proof, except while skipping.
+        assert!(waits(&[&busy], true, false, false));
+        assert!(!waits(&[&busy], true, false, true));
+    }
+
+    // spec: PROC-CLOCK-7
+    #[test]
+    fn calls_inside_a_peek_are_part_of_it_until_it_finds_something() {
+        let mut progress = PollProgress::default();
+        let peek = |progress: &mut PollProgress, empty| {
+            progress.begin_peek();
+            let inner = progress.classify(None);
+            assert_eq!(inner, Some(Observation::Event));
+            progress.call(7, inner);
+            let found = progress.end_peek(empty);
+            assert_eq!(progress.classify(None), None);
+            interval(progress, &[], 10);
+            found
+        };
+        for _ in 0..=QUIET_STREAK {
+            assert!(!peek(&mut progress, true));
+        }
+        assert!(progress.quiet());
+        assert!(peek(&mut progress, false));
+        assert!(!progress.quiet());
     }
 
     // spec: PROC-CLOCK-5, PROC-CLOCK-7

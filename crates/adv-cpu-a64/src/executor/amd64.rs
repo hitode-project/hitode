@@ -99,6 +99,8 @@ pub struct Amd64Executor {
     pub memory: SparseMemory,
     pub code: CodeStore,
     tier0: Tier0,
+    /// Instructions that Tier 0 was given.
+    interpreted: u64,
 }
 
 impl Amd64Executor {
@@ -108,6 +110,7 @@ impl Amd64Executor {
             memory,
             code: CodeStore::default(),
             tier0: Tier0::default(),
+            interpreted: 0,
         }
     }
 
@@ -172,13 +175,30 @@ impl Amd64Executor {
         self.code.native.completed = matches!(result, Run::Complete);
         match result {
             Run::Complete => None,
-            Run::Replay => self.tier0.replay(&mut self.state, &mut self.memory),
-            Run::Interpret => self.tier0.step(&mut self.state, &mut self.memory),
+            Run::Replay => {
+                self.interpreted += 1;
+                self.tier0.replay(&mut self.state, &mut self.memory)
+            }
+            Run::Interpret => {
+                self.interpreted += 1;
+                self.tier0.step(&mut self.state, &mut self.memory)
+            }
         }
     }
 
     pub fn step(&mut self) -> Option<Exit64> {
         self.run_chunk(1)
+    }
+
+    /// Guest instructions charged so far (PROC-CLOCK-5). Native slices add the
+    /// fuel they spent when they end. A trace, or a strip of iterations, is
+    /// charged when it is entered, so one left early counts in full.
+    pub fn charged_instructions(&self) -> u64 {
+        #[cfg(native)]
+        let native = self.code.native.charged;
+        #[cfg(not(native))]
+        let native = 0;
+        native + self.interpreted
     }
 
     /// Ordinary steps delegated to Tier 0 by the native dispatcher.
@@ -302,6 +322,7 @@ impl Amd64Executor {
         }
         #[cfg(not(native))]
         {
+            self.interpreted += 1;
             self.tier0.step(&mut self.state, &mut self.memory)
         }
     }

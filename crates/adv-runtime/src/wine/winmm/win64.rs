@@ -102,7 +102,7 @@ fn stub(_: &mut ServiceEnv<'_>) -> ServiceOutcome {
 }
 
 fn time_get_time(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
-    ServiceOutcome::Return((env.services.clock.now_us() / 1000) as u32)
+    adv_machine::clock::poll_clock_service(env, |_, us| ServiceOutcome::Return((us / 1000) as u32))
 }
 
 /// Build the module for the process that owns `vm`, after its drivers are

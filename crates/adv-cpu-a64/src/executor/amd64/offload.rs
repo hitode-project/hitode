@@ -60,7 +60,7 @@ pub(super) struct OffloadPlan {
     limit: Limit,
     branch: M,
     exit: u64,
-    count: u64,
+    pub count: u64,
     fp: bool,
     mapping: u64,
     delay: u16,

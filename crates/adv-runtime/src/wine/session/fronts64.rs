@@ -669,6 +669,8 @@ impl Session64 {
     pub(super) fn handle_direct(&mut self, id: u32) -> Result<bool, String> {
         #[cfg(feature = "gpu")]
         if id == adv_dx::vulkan::DIRECT {
+            // Recording commands is work even without a queue submission.
+            self.host.services.note_poll_work();
             return self.handle_thunk(id);
         }
         let entry = self.machine.state.rip - 1;

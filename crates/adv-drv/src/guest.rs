@@ -233,9 +233,7 @@ pub(crate) fn returned(env: &ServiceEnv<'_>, resume: Resume) -> u64 {
 
 /// Tell the scheduler that throttles idle polling about work.
 pub(crate) fn poll_work(env: &mut ServiceEnv<'_>) {
-    if !env.is_64() {
-        env.services.note_poll_work();
-    }
+    env.services.note_poll_work();
 }
 
 /// Run `run` directly over the current guest's memory.

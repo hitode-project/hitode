@@ -816,15 +816,18 @@ pub(super) fn closest(
         .ok_or(Error::NotFound)
 }
 
-pub(super) fn wait_vblank(env: &ServiceEnv<'_>, this: u32) -> ServiceOutcome {
+pub(super) fn wait_vblank(env: &mut ServiceEnv<'_>, this: u32) -> ServiceOutcome {
     if let Err(error) = output_display(env, this) {
         return ServiceOutcome::Return(error.hresult());
     }
     match (env.ext.get::<State>().provider.next_vblank)(env.ext) {
-        Some(delay) => ServiceOutcome::block(
-            Wait::Until(env.services.clock.now_us() + delay.as_micros() as u64),
-            |_, _| ServiceOutcome::Return(0),
-        ),
+        Some(delay) => {
+            env.services.mark_exact_deadline();
+            ServiceOutcome::block(
+                Wait::Until(env.services.clock.now_us() + delay.as_micros() as u64),
+                |_, _| ServiceOutcome::Return(0),
+            )
+        }
         None => ServiceOutcome::Return(0),
     }
 }

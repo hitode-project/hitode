@@ -3122,6 +3122,291 @@ mod launch {
         assert!(matches!(stop, Stop::Exited(0x102)), "{stop:?}");
     }
 
+    /// Tells whether the host may move the clock on.
+    type Skip = std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>;
+
+    // The loops below count their laps here, and may keep a worker's handle,
+    // the flag it sets and the start and end of their time in ticks of 100 ns.
+    const LAPS: u64 = DATA;
+    const FLAG: u64 = DATA + 8;
+    const WORKER: u64 = DATA + 16;
+    const MAIN: u64 = DATA + 24;
+    const TIMES: u64 = DATA + 32;
+    /// 50 ms, which a loop that does not wait laps thousands of times.
+    const DELAY: u64 = DATA + 48;
+    const WORKER_CODE: u64 = PREFERRED + 0x1800;
+
+    /// Run `main` beside `worker` until it returns 0.
+    fn polled(
+        host: &mut Host,
+        config: &Config<'_>,
+        skip: Option<Skip>,
+        main: impl FnOnce(&mut iced_x86::code_asm::CodeAssembler),
+        worker: impl FnOnce(&mut iced_x86::code_asm::CodeAssembler),
+    ) -> Session64 {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        a.mov(rbx, DATA).unwrap();
+        main(&mut a);
+        a.xor(eax, eax).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        a.mov(rbx, DATA).unwrap();
+        worker(&mut a);
+        invoke(&mut a, "NtTerminateThread", &[u64::MAX - 1, 0], &[]);
+        a.ud2().unwrap();
+        let body = a.assemble(WORKER_CODE).unwrap();
+        file[0xe00..][..body.len()].copy_from_slice(&body);
+        fs::write(config.exe.unwrap(), file).unwrap();
+        let mut options = adv_runtime::wine::session::SessionOptions::default().with_graphics();
+        options.time_skip = skip;
+        let mut session = host
+            .start_amd64_with_options(config, options, |_, _| Ok(()))
+            .unwrap();
+        let delay = (-500_000i64).to_le_bytes();
+        session.machine.vm.memory.write(DELAY, &delay).unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(20)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+        assert_eq!(session.interpreter_fallbacks(), 0);
+        session
+    }
+
+    /// Check a loop of at least 200 laps and 50 ms. Returns its laps that did
+    /// not wait.
+    fn rested(session: &Session64, what: &str) -> u64 {
+        let laps = word(&session.machine, LAPS);
+        let rounds = session.scheduling().polling_rounds;
+        // A lap per millisecond, those that prove the loop idle and some for
+        // wakes, however slow the host is.
+        assert!(laps < 500, "{what}: {laps} laps, {rounds} rounds");
+        assert!(
+            laps >= 200 && rounds > 0,
+            "{what}: {laps} laps, {rounds} rounds"
+        );
+        laps - rounds.min(laps)
+    }
+
+    // spec: PROC-CLOCK-5, PROC-CLOCK-6, PROC-CLOCK-7, PROC-CLOCK-1, PROC-MACH-2
+    fn polling_loops(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let thread = |a: &mut CodeAssembler| {
+            let args = [
+                WORKER,
+                0x1fffff,
+                0,
+                u64::MAX,
+                WORKER_CODE,
+                DATA,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            invoke(a, "NtCreateThreadEx", &args, &[]);
+        };
+        let now = |a: &mut CodeAssembler, slot: u64| {
+            invoke(a, "NtQueryPerformanceCounter", &[slot, 0], &[]);
+        };
+        let rest = |a: &mut CodeAssembler| {
+            invoke(a, "NtDelayExecution", &[0, DELAY], &[]);
+        };
+        // Sleep until the other thread lapped often enough to prove its loop.
+        let rest_laps = |a: &mut CodeAssembler| {
+            let mut again = a.create_label();
+            a.set_label(&mut again).unwrap();
+            rest(a);
+            a.cmp(qword_ptr(rbx), 200).unwrap();
+            a.jb(again).unwrap();
+        };
+        // Yield until the flag is set, after `observe` in each lap.
+        let wait_flag = |a: &mut CodeAssembler, observe: &dyn Fn(&mut CodeAssembler)| {
+            let mut lap = a.create_label();
+            a.nop().unwrap(); // `invoke` ends in a label
+            a.set_label(&mut lap).unwrap();
+            a.inc(qword_ptr(rbx)).unwrap();
+            observe(a);
+            invoke(a, "NtYieldExecution", &[], &[]);
+            a.cmp(dword_ptr(rbx + 8), 0).unwrap();
+            a.je(lap).unwrap();
+        };
+        let clock_poll = |a: &mut CodeAssembler| {
+            now(a, TIMES);
+            let mut lap = a.create_label();
+            a.nop().unwrap(); // `invoke` ends in a label
+            a.set_label(&mut lap).unwrap();
+            a.inc(qword_ptr(rbx)).unwrap();
+            now(a, TIMES + 8);
+            invoke(a, "NtYieldExecution", &[], &[]);
+            a.mov(rax, qword_ptr(rbx + 40)).unwrap();
+            a.sub(rax, qword_ptr(rbx + 32)).unwrap();
+            a.cmp(rax, 500_000).unwrap();
+            a.jl(lap).unwrap();
+            a.cmp(qword_ptr(rbx), 200).unwrap();
+            a.jb(lap).unwrap();
+        };
+        let idle = |_: &mut CodeAssembler| ();
+
+        // A loop that reads the clock rests until the next tick in each lap,
+        // and its clock keeps the time of the host.
+        let start = Instant::now();
+        let session = polled(host, config, None, clock_poll, idle);
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        rested(&session, "clock");
+        drop(session);
+
+        // With a skip requested it needs the full proof, rests all the same
+        // and never moves the clock on itself.
+        let skip: Skip = std::sync::Arc::new(|_| true);
+        let start = Instant::now();
+        let session = polled(host, config, Some(skip), clock_poll, idle);
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        assert!(rested(&session, "skipping") >= 64);
+        assert_eq!(session.scheduling().active_time_skips, 0);
+        drop(session);
+
+        // Each lap computes longer than the one before, so none waits.
+        let compute = |a: &mut CodeAssembler| {
+            let (mut lap, mut spin) = (a.create_label(), a.create_label());
+            a.set_label(&mut lap).unwrap();
+            a.inc(qword_ptr(rbx)).unwrap();
+            a.mov(rcx, qword_ptr(rbx)).unwrap();
+            a.set_label(&mut spin).unwrap();
+            a.dec(rcx).unwrap();
+            a.jnz(spin).unwrap();
+            invoke(a, "NtYieldExecution", &[], &[]);
+            a.cmp(qword_ptr(rbx), 2000).unwrap();
+            a.jb(lap).unwrap();
+        };
+        let session = polled(host, config, None, compute, idle);
+        assert_eq!(word(&session.machine, LAPS), 2000);
+        assert_eq!(session.scheduling().polling_rounds, 0);
+        drop(session);
+
+        // While a worker computes, a loop on its flag never holds it up, even
+        // with a proof of its own.
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                thread(a);
+                wait_flag(a, &|_| ());
+            },
+            |a| {
+                let mut spin = a.create_label();
+                a.mov(ecx, 100_000_000).unwrap();
+                a.set_label(&mut spin).unwrap();
+                a.dec(ecx).unwrap();
+                a.jnz(spin).unwrap();
+                a.mov(dword_ptr(rbx + 8), 1).unwrap();
+            },
+        );
+        assert_eq!(session.scheduling().polling_rounds, 0);
+        drop(session);
+
+        // A flag in guest memory, which no host call reports.
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                thread(a);
+                wait_flag(a, &|_| ());
+            },
+            |a| {
+                rest_laps(a);
+                a.mov(dword_ptr(rbx + 8), 1).unwrap();
+            },
+        );
+        rested(&session, "memory");
+        drop(session);
+
+        // An APC that arrives while its thread polls with alerts.
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                let me = [u64::MAX, u64::MAX - 1, u64::MAX, MAIN, 0, 0, 2];
+                invoke(a, "NtDuplicateObject", &me, &[]);
+                thread(a);
+                wait_flag(a, &|a| {
+                    invoke(a, "NtTestAlert", &[], &[]);
+                    a.mov(rax, RESULTS + 64).unwrap();
+                    a.mov(rax, qword_ptr(rax)).unwrap();
+                    a.mov(dword_ptr(rbx + 8), eax).unwrap();
+                });
+            },
+            |a| {
+                rest_laps(a);
+                let apc = [MAIN, WORKER_CODE, FLAG, 0, 0];
+                invoke(a, "NtQueueApcThread", &apc, &[0]);
+            },
+        );
+        rested(&session, "APC");
+        assert_eq!(word(&session.machine, RESULTS + 64), FLAG);
+        drop(session);
+
+        // A message that is posted while its thread peeks.
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                a.mov(rax, qword_ptr(0x48u64).gs()).unwrap();
+                a.mov(qword_ptr(rbx + 24), rax).unwrap();
+                thread(a);
+                wait_flag(a, &|a| {
+                    a.mov(r10, RESULTS).unwrap();
+                    a.xor(edx, edx).unwrap();
+                    a.xor(r8d, r8d).unwrap();
+                    a.xor(r9d, r9d).unwrap();
+                    a.mov(qword_ptr(rsp + 40), 1).unwrap(); // PM_REMOVE
+                    a.mov(eax, 0x14ca).unwrap(); // NtUserPeekMessage
+                    a.syscall().unwrap();
+                    a.mov(dword_ptr(rbx + 8), eax).unwrap();
+                });
+            },
+            |a| {
+                rest_laps(a);
+                a.mov(r10, qword_ptr(rbx + 24)).unwrap();
+                a.mov(edx, 0x8003).unwrap();
+                a.xor(r8d, r8d).unwrap();
+                a.xor(r9d, r9d).unwrap();
+                a.mov(eax, 0x14d2).unwrap(); // NtUserPostThreadMessage
+                a.syscall().unwrap();
+            },
+        );
+        rested(&session, "messages");
+        assert_eq!(word(&session.machine, RESULTS + 8) as u32, 0x8003);
+        drop(session);
+
+        // A wait of 0.1 ms ends on a whole millisecond.
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                a.mov(qword_ptr(rbx + 48), -1000).unwrap();
+                now(a, TIMES);
+                rest(a);
+                now(a, TIMES + 8);
+            },
+            idle,
+        );
+        let [start, end] = [0, 8].map(|at| word(&session.machine, TIMES + at));
+        let tick = (start + 1000).next_multiple_of(10_000);
+        assert!(end >= tick, "{start} to {end}");
+    }
+
     /// Where the fronts' COM interface headers live below 4 GiB.
     const INTERFACES: std::ops::Range<u64> = 0x1_0000..0x1_0000_0000;
 
@@ -4734,6 +5019,7 @@ mod launch {
         concurrent_writeback(&mut host, &config);
         worker_event(&mut host, &config);
         paused_wait(&mut host, &config);
+        polling_loops(&mut host, &config);
         inspected_messages(&mut host, &config);
         native_win32k(&mut host, &config);
         automatic_fronts(&mut host, &config);

@@ -215,6 +215,8 @@ impl Session64 {
                     return Err(format!("unsupported Win64 continuation in {name}"));
                 }
             };
+            let mut wait = wait;
+            host.owner.services.settle_wait(&mut wait);
             self.threads[self.current].wait_front(wait, then, entry, skip);
             return Ok(());
         }

@@ -55,7 +55,6 @@ pub enum Action {
         address: u64,
         len: u32,
     },
-    Yield,
     Wait(adv_machine::Wait, ServiceContinuation, bool),
     SpawnThread(Box<thread::Spawn>),
     File(Box<file::Request>),
@@ -298,10 +297,6 @@ pub fn syscall(
                 let action = thread::control(process, env, &mut machine.vm.memory, name, &a)?;
                 machine.state.regs[0] = 0;
                 return Ok(action);
-            }
-            "NtYieldExecution" => {
-                machine.state.regs[0] = 0;
-                return Ok(Action::Yield);
             }
             "NtCreateUserProcess" => {
                 return creation::create(env, process, &mut machine.vm, thread, &a);

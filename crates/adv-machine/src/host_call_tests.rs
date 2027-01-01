@@ -992,7 +992,7 @@ fn direct_body_clock_read_does_not_mask_following_host_call() {
     for _ in 0..8 {
         machine.sys.contexts[current].services.clock_read.set(true);
         run(&mut machine);
-        machine.sys.contexts[current].progress.yielded(CODE);
+        machine.sys.contexts[current].progress.yielded(CODE.into());
     }
 
     let ctx = &machine.sys.contexts[current];

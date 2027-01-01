@@ -982,7 +982,7 @@ fn closest_mode1(
 }
 
 fn wait_vblank(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
-    ops::wait_vblank(&call.env(), this.0)
+    ops::wait_vblank(&mut call.env(), this.0)
 }
 
 fn has_devices(env: &ServiceEnv<'_>) -> bool {

@@ -33,6 +33,12 @@ impl Amd64Cpu {
         self.executor.interpreter_fallbacks()
     }
 
+    /// Guest instructions charged so far (PROC-CLOCK-5). A native trace left
+    /// early counts in full.
+    pub fn charged_instructions(&self) -> u64 {
+        self.executor.charged_instructions()
+    }
+
     pub fn async_tier2_compilations(&self) -> u64 {
         self.executor.async_tier2_compilations()
     }

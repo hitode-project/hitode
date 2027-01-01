@@ -502,6 +502,33 @@ fn a_chain_is_settled_before_its_caller_is_read() {
     }
 }
 
+// spec: PROC-CLOCK-6
+#[test]
+fn a_vblank_wait_keeps_the_display_deadline() {
+    let (mut guest, _) = guest();
+    let env = &mut host(&mut guest);
+    let output = ops::create(
+        env,
+        ops::VtableKind::Output,
+        Kind::Output,
+        None,
+        [IID_IDXGIOBJECT],
+    )
+    .unwrap();
+    assert!(matches!(
+        ops::wait_vblank(env, output),
+        ServiceOutcome::Return(0)
+    ));
+    assert!(!env.services.take_exact_deadline());
+    env.ext.get_mut::<State>().provider.next_vblank =
+        |_| Some(std::time::Duration::from_micros(16_667));
+    assert!(matches!(
+        ops::wait_vblank(env, output),
+        ServiceOutcome::Block { .. }
+    ));
+    assert!(env.services.take_exact_deadline());
+}
+
 // spec: GFX-DXGI-1
 #[test]
 fn an_output_that_cannot_be_returned_is_not_retained() {

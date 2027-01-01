@@ -47,7 +47,7 @@ pub(super) struct Strip {
     counter: usize,
     narrow: bool,
     packed_fp: bool,
-    count: u64,
+    pub count: u64,
 }
 
 impl Strip {

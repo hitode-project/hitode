@@ -631,6 +631,7 @@ impl Host {
             time_skip: None,
             held_input: None,
             idle_until: None,
+            round: Default::default(),
             processes_spawned: 1,
         };
         if graphics || frames.is_some() {

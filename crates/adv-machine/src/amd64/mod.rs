@@ -315,6 +315,11 @@ impl Machine64 {
         self.cpu.interpreter_fallbacks()
     }
 
+    /// Guest instructions charged so far (PROC-CLOCK-5).
+    pub fn charged_instructions(&self) -> u64 {
+        self.cpu.charged_instructions()
+    }
+
     /// Current executable guest addresses and their hit counts, hottest first.
     pub fn observed_entries(&mut self) -> Vec<(u64, u32)> {
         self.with_memory(|executor| executor.observed_entries())

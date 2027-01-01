@@ -186,7 +186,7 @@ pub enum Wait {
 pub(crate) const TICK_US: u64 = 1000;
 
 /// The first timer tick at or after `us`.
-pub(crate) fn next_tick(us: u64) -> u64 {
+pub fn next_tick(us: u64) -> u64 {
     us.div_ceil(TICK_US).saturating_mul(TICK_US)
 }
 
@@ -330,7 +330,6 @@ pub struct Context {
     pub(crate) spin: crate::frame_spin::FrameSpin,
     pub(crate) progress: crate::poll_progress::PollProgress,
     pub(crate) services: std::rc::Rc<crate::service::Thread>,
-    pub(crate) poll_peek_depth: u32,
     /// Kernel object signaled when this context ends.
     pub thread_handle: Handle,
 }
@@ -640,7 +639,6 @@ mod active_tests {
     fn wait_sys() -> Sys {
         Sys {
             services: crate::Services::new(Clock::virtual_time()),
-            poll_observed: None,
             invocation_arguments: None,
             trace: Trace::default(),
             thunks: ThunkTable::new(Box::new(Empty)),
@@ -745,7 +743,6 @@ mod active_tests {
             spin: Default::default(),
             progress: Default::default(),
             services: Default::default(),
-            poll_peek_depth: 0,
             thread_handle,
             wait_objects: Vec::new(),
         });

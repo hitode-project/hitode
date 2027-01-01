@@ -157,6 +157,8 @@ pub struct Services {
     submitted_vsync: Option<(CtxId, u64)>,
     /// Set by `note_poll_work` inside `ServiceEnv`; drained by Win32 `Sys`.
     pub(crate) service_poll_work: bool,
+    /// What the running host call observed, if its implementation said so.
+    poll_observed: Option<crate::Observation>,
     /// Recorded when `set_event_object` signals an event; drained by Win32 `Sys`.
     pub(crate) pending_signal: Option<(Handle, CtxId)>,
     /// Count of frame completions recorded inside Win32 [`ServiceEnv`]; drained
@@ -203,6 +205,7 @@ impl Services {
             keep_exact_deadline: false,
             submitted_vsync: None,
             service_poll_work: false,
+            poll_observed: None,
             pending_signal: None,
             pending_frame_completions: 0,
             pending_submitted_frame: false,
@@ -340,6 +343,54 @@ impl Services {
         self.service_poll_work = true;
     }
 
+    /// Take and clear what [`Self::note_poll_work`] noted.
+    pub fn take_poll_work(&mut self) -> bool {
+        std::mem::take(&mut self.service_poll_work)
+    }
+
+    /// Classify this host call as a clock read, empty message peek or yield.
+    pub fn poll_observation(&mut self, observation: crate::Observation) {
+        self.poll_observed = Some(observation);
+    }
+
+    /// Take the observation of the host call that ran.
+    pub fn take_poll_observation(&mut self) -> Option<crate::Observation> {
+        self.poll_observed.take()
+    }
+
+    /// Productive work, object changes and host deliveries so far. A change
+    /// of any invalidates a quiet round (PROC-CLOCK-7).
+    pub fn poll_generation(&self) -> (u64, u64, Option<u64>) {
+        (
+            self.clock.activity(),
+            self.objects.generation(),
+            self.poll_wake.as_ref().map(|wake| wake.generation()),
+        )
+    }
+
+    /// When a timer due at `at` expires: on a tick in real time (PROC-CLOCK-6).
+    pub fn timer_tick(&self, at: u64) -> u64 {
+        if self.clock.is_virtual() {
+            at
+        } else {
+            crate::sched::next_tick(at)
+        }
+    }
+
+    /// Settle the deadline of a wait that the running call of a standalone
+    /// (non-`Sys`) runner blocks in.
+    pub fn settle_wait(&mut self, wait: &mut crate::Wait) {
+        let exact = self.take_exact_deadline();
+        self.round_wait(wait, exact);
+    }
+
+    /// Move the deadline of `wait` to its timer tick, unless it is `exact`.
+    pub(crate) fn round_wait(&self, wait: &mut crate::Wait, exact: bool) {
+        if !exact && !self.clock.is_virtual() {
+            wait.round_to_tick();
+        }
+    }
+
     /// Defer [`Sys::complete_frame`] to the enclosing Win32 [`crate::Env::with_service_env`].
     pub fn note_frame_completed(&mut self) {
         self.pending_frame_completions = self.pending_frame_completions.saturating_add(1);
@@ -444,5 +495,58 @@ impl ServiceEnv<'_> {
     /// Whether the current guest uses 64-bit pointers.
     pub fn is_64(&self) -> bool {
         self.vm.mem().ptr_width() == 8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Wait;
+
+    // spec: PROC-CLOCK-6
+    #[test]
+    fn waits_end_on_a_tick_unless_marked_exact_or_virtual() {
+        let mut real = Services::new(Clock::real());
+        assert_eq!(
+            [0, 1, 1000, 1001].map(|at| real.timer_tick(at)),
+            [0, 1000, 1000, 2000]
+        );
+        let mut settled = |exact| {
+            let mut wait = Wait::Until(1500);
+            if exact {
+                real.mark_exact_deadline();
+            }
+            real.settle_wait(&mut wait);
+            wait.deadline()
+        };
+        assert_eq!(settled(true), Some(1500));
+        // The mark is spent on one wait.
+        assert_eq!(settled(false), Some(2000));
+        let mut wait = Wait::Until(1500);
+        let mut fixed = Services::new(Clock::virtual_time());
+        fixed.settle_wait(&mut wait);
+        assert_eq!(wait.deadline(), Some(1500));
+        assert_eq!(fixed.timer_tick(1500), 1500);
+    }
+
+    // spec: PROC-CLOCK-7
+    #[test]
+    fn observations_are_taken_once_and_wakes_change_the_generation() {
+        let mut services = Services::new(Clock::real());
+        services.poll_observation(crate::Observation::Event);
+        assert_eq!(
+            services.take_poll_observation(),
+            Some(crate::Observation::Event)
+        );
+        assert_eq!(services.take_poll_observation(), None);
+        let wake = adv_sync::WakeEvent::new().unwrap();
+        services.poll_wake = Some(wake.clone());
+        let before = services.poll_generation();
+        assert_eq!(services.poll_generation(), before);
+        wake.signal();
+        assert_ne!(services.poll_generation(), before);
+        let before = services.poll_generation();
+        services.clock.work();
+        assert_ne!(services.poll_generation(), before);
     }
 }

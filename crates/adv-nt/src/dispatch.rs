@@ -429,7 +429,7 @@ const IMPLEMENTED: &[(&str, Syscall)] = &[
     ("NtWriteFileGather", shared!(file::write_gather)),
     ("NtWriteRequestData", win32(sync::port_stub)),
     ("NtWriteVirtualMemory", win32(memory::write_virtual)),
-    ("NtYieldExecution", win32(sync::yield_execution)),
+    ("NtYieldExecution", shared!(sync::yield_execution)),
 ];
 
 /// The implementation of each system call, by number.

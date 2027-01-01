@@ -101,6 +101,8 @@ pub(super) struct Recovery<'a> {
 pub(super) struct Slice {
     /// The iterations that it began.
     pub iterations: u64,
+    /// The instructions that it completed.
+    pub charged: u64,
     /// The fuel for the ordinary code where an access of the form failed.
     pub rest: Option<u64>,
     #[cfg(test)]
@@ -323,7 +325,10 @@ impl Installed {
                 break;
             };
             if slice.fuel < LEAST {
-                return None;
+                if *limit == PROBES[0] {
+                    return None;
+                }
+                break;
             }
             let grants: Vec<_> = (slice.grants.into_iter())
                 .map(|(span, write)| (span, if write { Access::Write } else { Access::Read }))
@@ -359,8 +364,10 @@ impl Installed {
             let left = unsafe { run(root, memory, state, &grants, slice.fuel, features) };
             if let Some((leave, left)) = left {
                 debug_assert_ne!(leave, Leave::Deopt);
+                let charged = slice.fuel - left;
                 return Some(Slice {
-                    iterations: (slice.fuel - left).div_ceil(self.entry.count),
+                    iterations: charged.div_ceil(self.entry.count),
+                    charged,
                     rest: None,
                     #[cfg(test)]
                     faults: 0,
@@ -503,6 +510,7 @@ pub(super) unsafe fn recover(
     let deopt = LEAVES[leave as usize] == Leave::Deopt;
     Slice {
         iterations: (fuel - left).div_ceil(count),
+        charged: fuel - left,
         rest: deopt.then_some(left),
         #[cfg(test)]
         faults: active.faults.get(),

@@ -38,7 +38,7 @@ impl FileQueue {
         }
     }
 
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.active.is_some() || self.writeback.is_some()
     }
 }
@@ -68,11 +68,12 @@ pub(super) struct ThreadSlot64 {
     signal_wait: bool,
     // The active thread lives in Session64, so switching has one mutable
     // owner of the TEB, dispatch frames and ELF TLS at all times.
-    parked: Option<(Context64<Thread64>, Elf64Thread)>,
+    pub(super) parked: Option<(Context64<Thread64>, Elf64Thread)>,
     state: State64,
     suspended: Option<Suspension>,
     pub(super) unix: Vec<(adv_unix::sysv64::Call, unix64::Return)>,
     pub(super) callbacks: Vec<amd64::win32k::Callback>,
+    pub(super) poller: polling64::Poller,
 }
 
 impl ThreadSlot64 {
@@ -85,6 +86,31 @@ impl ThreadSlot64 {
     ) {
         self.state = State64::Front(wait, then, entry, skip);
     }
+    pub(super) fn exited(&self) -> bool {
+        matches!(self.state, State64::Exited)
+    }
+
+    /// What the thread waits for, which includes a yield.
+    pub(super) fn wait(&self) -> Option<&Wait> {
+        match &self.state {
+            State64::Waiting(wait, ..) | State64::Front(wait, ..) | State64::Driver(wait, _) => {
+                Some(wait)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the thread can run as it stands, with file work that `busy`
+    /// says is under way.
+    pub(super) fn runnable(&self, busy: bool) -> bool {
+        let ready = match &self.state {
+            State64::Ready => true,
+            State64::Boundary(..) => !busy,
+            _ => matches!(self.wait(), Some(Wait::Yield)),
+        };
+        ready && self.suspended.is_none() && !self.signal_wait
+    }
+
     pub(super) fn suspend_start(&mut self, host: &mut Host64) -> Result<(), String> {
         self.signal_wait = amd64::thread::suspend_signal(&mut nt(host, 0))
             .map_err(|e| format!("suspended startup: {e:?}"))?;
@@ -99,6 +125,7 @@ impl ThreadSlot64 {
             parked: None,
             unix: Vec::new(),
             callbacks: Vec::new(),
+            poller: Default::default(),
             state: State64::Ready,
             suspended: None,
         }
@@ -179,6 +206,7 @@ impl Session64 {
             parked: Some((context, tls)),
             unix: Vec::new(),
             callbacks: Vec::new(),
+            poller: Default::default(),
             state: State64::Ready,
         };
         if id == self.threads.len() {
@@ -283,9 +311,12 @@ impl Session64 {
         match flow {
             Flow::Run => return Ok(false),
             Flow::Block {
-                wait,
+                mut wait,
                 allow_time_skip,
-            } => self.threads[self.current].state = State64::Driver(wait, allow_time_skip),
+            } => {
+                self.host.services.settle_wait(&mut wait);
+                self.threads[self.current].state = State64::Driver(wait, allow_time_skip);
+            }
             Flow::HostRequest => {
                 self.threads[self.current].state = State64::Driver(Wait::Yield, false)
             }
@@ -379,8 +410,8 @@ impl Session64 {
                         .into();
                 return Ok(false);
             }
-            Action::Yield => {}
-            Action::Wait(wait, then, skip) => {
+            Action::Wait(mut wait, then, skip) => {
+                self.host.services.settle_wait(&mut wait);
                 self.threads[current].state = State64::Waiting(wait, then, skip);
             }
             Action::File(request) => {
@@ -650,13 +681,15 @@ impl Session64 {
                 self.wake.wait(timeout).map_err(|e| e.to_string())?;
                 continue;
             }
-            let mut next = None;
             serve64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
             server::run(&mut nt(&mut self.host, self.current as u32));
             self.signals()?;
             if matches!(self.threads[self.current].state, State64::Stopping(_)) {
                 continue;
             }
+            let polling = self.polling_until();
+            let busy = self.workers.files.busy();
+            let mut next = None;
             for delta in 1..=self.threads.len() {
                 let id = (self.current + delta) % self.threads.len();
                 let slot = &mut self.threads[id];
@@ -677,8 +710,13 @@ impl Session64 {
                     if let Some(wait) = slot.suspended.take() {
                         wait.resume();
                     }
+                    if polling.is_some() {
+                        // This thread was absent from the polling proof.
+                        self.begin_round();
+                        continue 'select;
+                    }
                 }
-                if slot.suspended.is_some() {
+                if slot.suspended.is_some() || polling.is_some() && slot.runnable(busy) {
                     continue;
                 }
                 let wake = match &slot.state {
@@ -724,6 +762,7 @@ impl Session64 {
                 if let Some(reason) = wake {
                     if matches!(slot.state, State64::Driver(..)) {
                         slot.state = State64::Ready;
+                        self.dispatched(id);
                         self.switch_to(id)?;
                         let flow = driver::resume(
                             &mut self.machine,
@@ -742,6 +781,7 @@ impl Session64 {
                         State64::Front(_, then, entry, _) => {
                             // The method goes on in its caller's memory and may
                             // call it or wait again, so its thread runs first.
+                            self.dispatched(id);
                             self.switch_to(id)?;
                             self.run_front(entry, Some((then, Resume::Woke(reason))))?;
                             if matches!(self.threads[id].state, State64::Front(..)) {
@@ -771,10 +811,11 @@ impl Session64 {
                             }
                         }
                         ServiceOutcome::Block {
-                            wait,
+                            mut wait,
                             then,
                             allow_time_skip,
                         } => {
+                            self.host.services.settle_wait(&mut wait);
                             slot.state = State64::Waiting(wait, then, allow_time_skip);
                             next = Some(self.host.services.clock.now_us());
                             continue;
@@ -787,6 +828,7 @@ impl Session64 {
                         _ => return Err("unsupported AMD64 wait continuation".into()),
                     }
                 }
+                self.dispatched(id);
                 self.switch_to(id)?;
                 return Ok(true);
             }
@@ -797,9 +839,10 @@ impl Session64 {
                 .driver
                 .borrow()
                 .guest_deadline
-                .map(|ticks| ticks.div_ceil(10));
-            let until = next.into_iter().chain(server).min();
+                .map(|ticks| self.host.services.timer_tick(ticks.div_ceil(10)));
+            let until = next.into_iter().chain(server).chain(polling).min();
             if !self.family_slice
+                && polling.is_none()
                 && let Some(at) = until
                 && at > now
                 && self.skip_idle(at, next)
@@ -813,7 +856,7 @@ impl Session64 {
             let delay = until.map(|t| Duration::from_micros(t.saturating_sub(now)));
             let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
             let timeout = delay.into_iter().chain(remaining).min();
-            self.host.services.clock.begin_wait(until);
+            self.begin_idle(until);
             let result = self.wake.wait(timeout);
             self.host.services.clock.begin_work();
             result.map_err(|e| e.to_string())?;
@@ -829,7 +872,7 @@ impl Session64 {
                 matches!(
                     slot.state,
                     State64::Ready | State64::File | State64::Boundary(..) | State64::Stopping(_)
-                )
+                ) || matches!(slot.wait(), Some(Wait::Yield))
             })
     }
 
@@ -860,7 +903,7 @@ impl Session64 {
             let deadline = match wait {
                 Wait::Until(t) | Wait::ClockPoll(t) => Some(*t),
                 Wait::Object { deadline, .. } | Wait::Objects { deadline, .. } => *deadline,
-                Wait::Yield => None,
+                Wait::Yield => return None,
             };
             let matches_target = match exact {
                 Some(next) => deadline == Some(next),
@@ -995,12 +1038,17 @@ impl Session64 {
                         reentry = true;
                         self.machine
                             .set_execution_budget(Some(end.saturating_duration_since(now)));
+                        let before = self.machine.charged_instructions();
                         let stop = self.process.execute(&mut self.machine, refresh);
+                        let retired = self.machine.charged_instructions() - before;
+                        self.threads[self.current].poller.ran(retired);
                         self.machine.set_execution_budget(budget);
                         let stop = stop.map_err(|s| format!("shared mapping: {s:#x}"))?;
+                        let (entry, size) = (self.machine.state.rip, self.machine.state.regs[8]);
                         if let Stop64::HostCall(id) = stop
                             && self.handle_direct(id)?
                         {
+                            self.threads[self.current].poller.body(entry, size);
                             refresh = false;
                             if self.interruptible && self.wake.frontend_pending() {
                                 break Stop64::Budget;
@@ -1028,6 +1076,7 @@ impl Session64 {
                 continue;
             }
             let running = self.current;
+            let call = self.call(stop);
             if matches!(stop, Stop64::HostCall(_)) {
                 let flow = driver::handle(
                     &mut self.machine,
@@ -1037,6 +1086,9 @@ impl Session64 {
                 )?;
                 if let Some(flow) = flow {
                     schedule = self.driver_flow(flow)?;
+                    if let Some(call) = call {
+                        self.called(running, call);
+                    }
                     self.frame_boundary(running, schedule)?;
                     continue;
                 }
@@ -1090,6 +1142,9 @@ impl Session64 {
                     schedule = self.action(action)?;
                     if schedule && !self.host.ext.get::<process::Children>().pending.is_empty() {
                         self.reschedule = true;
+                        if let Some(call) = call {
+                            self.called(running, call);
+                        }
                         self.frame_boundary(running, schedule)?;
                         return Ok(FrameExit64::Paused);
                     }
@@ -1108,6 +1163,9 @@ impl Session64 {
                         ));
                     }
                 }
+            }
+            if let Some(call) = call {
+                self.called(running, call);
             }
             self.frame_boundary(running, schedule)?;
         }

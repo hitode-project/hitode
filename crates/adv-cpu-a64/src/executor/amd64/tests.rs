@@ -1968,7 +1968,9 @@ fn check_map(
     };
     init(&mut oracle);
     let mut tier0 = Tier0::default();
+    let mut steps = 0;
     let exit = loop {
+        steps += 1;
         if let Some(exit) = tier0.step(&mut oracle.state, &mut oracle.memory) {
             break exit;
         }
@@ -1986,7 +1988,14 @@ fn check_map(
         let mut cpu = crate::amd64::Amd64Cpu::new(e.memory);
         cpu.executor.state = e.state;
         cpu.executor.code = e.code;
+        let before = cpu.charged_instructions();
         assert_eq!(cpu.run(None), exit, "{profile}");
+        // The last trace can end early, as can a strip at a refused page.
+        let charged = cpu.charged_instructions() - before;
+        assert!(
+            (steps..steps + 256).contains(&charged),
+            "{profile}: {charged} for {steps}"
+        );
         assert!(cpu.async_tier2_compilations() >= 1);
         assert_eq!(cpu.offloaded_iterations(), expected(profile), "{profile}");
         assert_eq!(cpu.offloaded_loop_runs(), u64::from(expected(profile) != 0));
@@ -2852,10 +2861,15 @@ fn strip_exits_restore_pointers_and_flags() {
             cpu.memory.write(DATA + n * 4, &[0; 4]).unwrap();
             cpu.memory.write(DATA + 4096, &[0; 160]).unwrap();
         }
+        let mut steps = 0u64;
         while oracle.state.rip != G + 20 {
             oracle.state.step(&mut oracle.memory).unwrap();
+            steps += 1;
         }
+        let before = e.charged_instructions();
         assert_eq!(e.dispatch(320), None);
+        // The zero leaves the trace of eight instructions early.
+        assert_eq!(e.charged_instructions() - before, steps.next_multiple_of(8));
         assert_eq!(e.state, oracle.state);
         let mut actual = [0; 160];
         let mut expected = [0; 160];

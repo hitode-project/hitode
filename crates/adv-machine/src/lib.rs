@@ -33,7 +33,7 @@ pub mod outcome;
 pub mod patch;
 mod poll_progress;
 pub mod probes;
-pub use poll_progress::Observation;
+pub use poll_progress::{Observation, PollProgress};
 pub mod process;
 pub mod sched;
 pub mod schedule_trace;
@@ -138,7 +138,6 @@ type HeldListener = dyn Fn(bool) + Send + Sync;
 pub struct Sys {
     /// Architecture-independent host services (clock, objects, pacing, diagnostics).
     pub services: Services,
-    poll_observed: Option<Observation>,
     /// Explicit arguments exist only while a host invocation or its continuation runs.
     invocation_arguments: Option<invocation::Arguments>,
     /// Real time: reusable scheduler slot where round-robin resumes after a host return.
@@ -359,7 +358,7 @@ impl Env<'_> {
         {
             self.sys.submitted_frame();
         }
-        if std::mem::take(&mut self.sys.services.service_poll_work) {
+        if self.sys.services.take_poll_work() {
             self.sys.poll_work();
         }
         if std::mem::take(&mut self.sys.services.pending_timer_wake) {
@@ -725,7 +724,6 @@ impl Sys {
             spin: Default::default(),
             progress: Default::default(),
             services: Default::default(),
-            poll_peek_depth: 0,
             thread_handle,
             wait_objects: Vec::new(),
         });
@@ -835,7 +833,7 @@ impl Sys {
         })
     }
 
-    pub fn active_contexts(&self) -> impl Iterator<Item = &Context> {
+    pub fn active_contexts(&self) -> impl Iterator<Item = &Context> + Clone {
         self.wakes
             .entries()
             .iter()
@@ -1381,14 +1379,12 @@ impl Sys {
     }
 
     fn register_waiter(&mut self, i: usize) {
-        let is_virtual = self.services.clock.is_virtual();
         let context = &mut self.contexts[i];
         let State::Blocked { wait, .. } = &mut context.state else {
             unreachable!()
         };
-        if !std::mem::take(&mut context.exact_deadline) && !is_virtual {
-            wait.round_to_tick();
-        }
+        let exact = std::mem::take(&mut context.exact_deadline);
+        self.services.round_wait(wait, exact);
         let deadline = wait.deadline();
         let (handles, notification) = wait.objects();
         let mut objects = Vec::new();
@@ -1550,21 +1546,18 @@ impl Sys {
         ready.peek().is_some() && ready.all(|c| c.yielded)
     }
 
-    /// Classify this host call as a clock read, empty message peek or yield.
-    pub fn poll_observation(&mut self, observation: Observation) {
-        self.poll_observed = Some(observation);
-    }
-
     /// Begin the implementation of a message peek, including its nested host calls.
     pub fn begin_poll_peek(&mut self) {
         self.poll_observation(Observation::Event);
-        self.contexts[self.current as usize].poll_peek_depth += 1;
+        self.contexts[self.current as usize].progress.begin_peek();
     }
 
     pub fn end_poll_peek(&mut self, empty: bool) {
-        self.contexts[self.current as usize].poll_peek_depth -= 1;
-        if !empty {
-            self.poll_work();
+        if self.contexts[self.current as usize]
+            .progress
+            .end_peek(empty)
+        {
+            self.clock.work();
         }
     }
 
@@ -1572,22 +1565,6 @@ impl Sys {
     pub fn poll_work(&mut self) {
         self.clock.work();
         self.contexts[self.current as usize].progress.new_work();
-    }
-
-    fn poll_generation(&self) -> (u64, u64, Option<u64>) {
-        (
-            self.clock.activity(),
-            self.objects.generation(),
-            self.poll_wake.as_ref().map(|wake| wake.generation()),
-        )
-    }
-
-    fn quiet_polling(&self) -> bool {
-        self.poll_wake.is_some()
-            && self
-                .active_contexts()
-                .filter(|c| c.is_ready())
-                .all(|c| c.progress.quiet())
     }
 
     /// No ready polling context observed anything time alone changes.
@@ -1627,13 +1604,11 @@ impl Sys {
             .first()
             .map(|&(deadline, _)| deadline)
             .into_iter()
-            .chain(self.objects.next_timer_deadline().map(|at| {
-                if self.clock.is_virtual() {
-                    at
-                } else {
-                    sched::next_tick(at)
-                }
-            }))
+            .chain(
+                self.objects
+                    .next_timer_deadline()
+                    .map(|at| self.timer_tick(at)),
+            )
             .min()
     }
 
@@ -2253,7 +2228,7 @@ impl Dispatch<'_> {
                 context.progress.saw_event();
             }
         }
-        self.sys.poll_observed = None;
+        self.sys.take_poll_observation();
         let out = (f.handler)(&mut Env {
             context: self.sys.current,
             cpu: &mut *cpu,
@@ -2261,16 +2236,17 @@ impl Dispatch<'_> {
             ext: &mut *self.ext,
             thunk: index,
         });
-        let observed = std::mem::take(&mut self.sys.poll_observed);
+        let observed = self.sys.take_poll_observation();
         let context = &mut self.sys.contexts[self.sys.current as usize];
         let body_new_work = context.services.new_work.replace(false);
         let body_clock = context.services.clock_read.replace(false);
         let body_peek = context.services.peeked.replace(false);
-        let observation = observed
-            .or((context.poll_peek_depth != 0).then_some(Observation::Event))
+        let observation = context
+            .progress
+            .classify(observed)
             .or((!body_new_work && body_clock).then_some(Observation::Clock))
             .or((!body_new_work && body_peek).then_some(Observation::Event));
-        context.progress.call(index, observation);
+        context.progress.call(index.into(), observation);
         if observation.is_none() {
             self.sys.clock.work();
         }
@@ -2697,7 +2673,6 @@ impl<B: Backend> Machine<B> {
         }
         let sys = Sys {
             services: Services::new(clock),
-            poll_observed: None,
             invocation_arguments: None,
             trace: Trace::default(),
             thunks,
@@ -3108,7 +3083,7 @@ impl<B: Backend> Machine<B> {
             }
             Parked::ServiceYield { resume_eip } => {
                 self.cpu.set_reg(Reg::Eip, resume_eip);
-                ctx.progress.yielded(resume_eip);
+                ctx.progress.yielded(resume_eip.into());
                 self.sys.set_yielded(id, true);
                 self.sys.schedule_trace.event("yield", id, 0, 0, 0);
             }
@@ -3159,7 +3134,7 @@ impl<B: Backend> Machine<B> {
                         reason: WakeReason::Timeout,
                     }),
                 };
-                ctx.progress.yielded(site);
+                ctx.progress.yielded(site.into());
                 self.sys.set_yielded(id, true);
                 self.sys.services.schedule_trace.event("yield", id, 0, 0, 0);
             }
@@ -3399,7 +3374,7 @@ impl<B: Backend> Machine<B> {
                     .sys
                     .active_contexts()
                     .filter(|c| c.is_ready())
-                    .all(|c| c.poll_peek_depth != 0 && !c.spin.yielded_frame)
+                    .all(|c| c.progress.peeking() && !c.spin.yielded_frame)
                 && !self.sys.frame_pacer_input_held();
             // Real time: polling contexts would spin the host. Hand control back so the host
             // can wait until what they observed can change (PROC-CLOCK-6).
@@ -3407,12 +3382,19 @@ impl<B: Backend> Machine<B> {
             // can repeat quiet APIs while still advancing the game.
             if !self.sys.clock.is_virtual()
                 && self.sys.only_polling()
-                && (self.sys.polling_settled()
-                    || ((paced_peeks || self.sys.quiet_polling())
-                        && !self
-                            .time_skip_source
+                && PollProgress::round_waits(
+                    self.sys
+                        .active_contexts()
+                        .filter(|c| c.is_ready())
+                        .map(|c| &c.progress),
+                    paced_peeks,
+                    self.sys.poll_wake.is_some(),
+                    || {
+                        self.time_skip_source
                             .as_ref()
-                            .is_some_and(|source| source(false))))
+                            .is_some_and(|source| source(false))
+                    },
+                )
                 && self
                     .sys
                     .wakes

@@ -304,7 +304,7 @@ impl Clock {
         self.state.activity.get()
     }
 
-    pub(crate) fn work(&self) {
+    pub fn work(&self) {
         self.state.work();
     }
 
@@ -349,7 +349,7 @@ impl Clock {
 
     /// Only idle host waits may defer a late wake. A runnable peer can
     /// already have observed a later timestamp and must never be rewound.
-    pub(crate) fn idle_until_poll(&mut self, deadline: u64) {
+    pub fn idle_until_poll(&mut self, deadline: u64) {
         self.begin_wait(Some(deadline));
         let mut progress = self.state.real_progress.get();
         progress.poll_deadline = Some(deadline);
@@ -576,6 +576,7 @@ pub fn poll_clock_service(
     env: &mut ServiceEnv<'_>,
     finish: impl FnOnce(&mut ServiceEnv<'_>, u64) -> ServiceOutcome + 'static,
 ) -> ServiceOutcome {
+    env.services.poll_observation(crate::Observation::Clock);
     match env.services.clock.poll_read(env.context) {
         Ok(now) => finish(env, now),
         Err((until, activity)) => {

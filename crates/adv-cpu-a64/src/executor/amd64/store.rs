@@ -216,6 +216,8 @@ pub(super) struct Store {
     pool: Option<Pool>,
     pub offloaded_loop_runs: u64,
     pub offloaded_iterations: u64,
+    /// Guest instructions charged, summed from the fuel each slice spent.
+    pub charged: u64,
     pub kernel_runs: u64,
     pub kernel_iterations: u64,
     pub ssa_runs: u64,
@@ -871,6 +873,7 @@ impl Store {
         let counter = entry.counter;
         if let Some(region) = &mut entry.region
             && let Some(plan) = &mut region.plan
+            && let count = plan.count
             && let Some(outcome) = plan.run(
                 (region.root, region.strip.as_ref().map(|s| s.offset)),
                 memory,
@@ -884,6 +887,7 @@ impl Store {
                 Outcome::Complete(n) => {
                     self.offloaded_loop_runs += 1;
                     self.offloaded_iterations += n;
+                    self.charged += n * count;
                     self.counters[counter] = self.counters[counter].saturating_add(n as u32);
                 }
                 Outcome::Replay(round) => {
@@ -913,6 +917,7 @@ impl Store {
                 self.counters[counter].saturating_add(iterations.min(u32::MAX as u64) as u32);
             // Compiled code finishes scratch state and flags in this slice.
             let used = iterations * entry.count;
+            self.charged += used;
             return self.serial(memory, state, fuel - used);
         }
         // Bytes that one lease refused do not go to another one.
@@ -924,6 +929,7 @@ impl Store {
         {
             match strip.run(region.root, memory, state, fuel) {
                 Ok(iterations) => {
+                    self.charged += iterations * strip.count;
                     self.counters[counter] = self.counters[counter]
                         .saturating_add(iterations.min(u32::MAX as u64) as u32);
                     return Run::Complete;
@@ -944,6 +950,7 @@ impl Store {
                 ssa::Attempt::Ran(slice) => {
                     self.ssa_runs += 1;
                     self.ssa_iterations += slice.iterations;
+                    self.charged += slice.charged;
                     self.counters[counter] =
                         self.counters[counter].saturating_add(slice.iterations as u32);
                     #[cfg(test)]
@@ -1071,6 +1078,7 @@ impl Store {
         }
         runtime.fp.fold(state);
         let remaining = runtime.remaining;
+        self.charged += fuel - remaining;
         self.kernel_runs += runtime.kernel_runs;
         self.kernel_iterations += runtime.kernel_iterations;
         fiber.finish(runtime);

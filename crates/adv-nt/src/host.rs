@@ -376,8 +376,15 @@ impl Host for ServiceEnv<'_> {
     }
     fn yielded(&mut self) -> Wait {
         match self.services.take_submitted_vsync(self.context) {
-            Some(until) => Wait::Until(until),
-            None => Wait::Yield,
+            Some(until) => {
+                self.services.mark_exact_deadline();
+                Wait::Until(until)
+            }
+            None => {
+                self.services
+                    .poll_observation(adv_machine::Observation::Yield);
+                Wait::Yield
+            }
         }
     }
     fn run_apc(&mut self, apc: UserApc, code: Status) -> ServiceOutcome {

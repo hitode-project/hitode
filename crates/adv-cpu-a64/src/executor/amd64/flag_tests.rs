@@ -234,7 +234,9 @@ fn check(seed: u64) {
         }
         let fuel = r.pick(&[1, 3, 17, 64, 200, 200, 200]);
         let from = native.state.clone();
+        let before = native.charged_instructions();
         let stopped = native.dispatch(fuel).is_some();
+        let charged = native.charged_instructions() - before;
         let mut steps = 0;
         let mut fault = false;
         while reference.state != native.state && !fault && steps <= fuel {
@@ -244,6 +246,11 @@ fn check(seed: u64) {
         assert_eq!(
             native.state, reference.state,
             "seed {seed:#x} round {round} fuel {fuel} from {from:x?}\n{code:02x?}"
+        );
+        // A trace left early counts in full, and no instruction goes uncounted.
+        assert!(
+            (steps..=fuel.max(code.len() as u64)).contains(&charged),
+            "seed {seed:#x} round {round} fuel {fuel}: {charged} for {steps}\n{code:02x?}"
         );
         if stopped {
             assert!(
@@ -264,7 +271,7 @@ fn check(seed: u64) {
     assert_eq!(native.interpreter_fallbacks(), 0);
 }
 
-// spec: A64-FLAG-2, A64-AMD64-3
+// spec: A64-FLAG-2, A64-AMD64-3, PROC-CLOCK-5
 #[test]
 fn generated_loops_match_the_reference_at_every_stop() {
     // The rarest plans first decide a stop after about 3000 seeds.

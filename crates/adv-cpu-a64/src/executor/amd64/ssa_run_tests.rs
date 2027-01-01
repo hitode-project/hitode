@@ -583,7 +583,9 @@ fn lookup_loops_check_each_table_once_per_slice() {
         let mut pair = Pair::new(&code, prepare_lookups);
         let count = insns.len() as u64;
         let pages = pair.native.memory.lease_page_checks;
+        let before = pair.native.charged_instructions();
         assert_eq!(pair.native.dispatch(count * 511 + 3), None);
+        assert_eq!(pair.native.charged_instructions() - before, count * 511);
         pair.retire(count * 511, "budget");
         assert_eq!(pair.native.optimized_iterations(), 511);
         // One input page, two table pages and one output page.
@@ -706,10 +708,18 @@ fn a_dependent_load_recovers_after_the_committed_store() {
             e.memory.write(DATA, &[0; 4096]).unwrap();
             e.memory.write(DATA + 4 * 600, &[255]).unwrap();
         }
+        let before = pair.native.charged_instructions();
         let Some(Exit64::Fault(fault)) = pair.finish(Some(5003), "dependent") else {
             panic!("the dependent load should fault");
         };
         assert_eq!(fault.rip, GuestVa(G + 28));
+        // 423 whole iterations precede the eighth operation of the next.
+        // The ordinary retry can charge the whole final trace and replay.
+        let charged = pair.native.charged_instructions() - before;
+        assert!(
+            (423 * 10 + 8..=424 * 10 + 1).contains(&charged),
+            "{charged}"
+        );
         assert_eq!(pair.native.optimized_iterations(), 424);
         assert_eq!(pair.native.optimized_recoveries(), 1);
         assert_eq!(pair.native.code.native.faults != 0, !outside);

@@ -152,12 +152,14 @@ An interval that read no clock, saw no event and made no host call besides its y
 CPU spin handoffs MUST leave the context ready and MUST NOT qualify as a polling or idle proof.
 Completed computations MUST contribute their retired instructions to the same accounting as owner execution.
 Direct bodies that read the clock or find the message queue empty MUST record those observations like host calls.
+I386 contexts and AMD64 threads MUST share this proof. AMD64 code MAY count a trace or strip that it leaves early in full.
 **Verification**: Test
 
 ### PROC-CLOCK-6 Timer ticks
 
 **Rule**: In real time, timed waits and waitable timers MUST expire on the first whole guest millisecond at or after their deadline. Display-paced waits MUST keep exact deadlines. Polling rounds MUST end on the next whole millisecond unless they are timeless.
 A round is timeless when every ready context's last interval was quiet and read no clock. It MUST wait only for a delivery or the next deadline.
+AMD64 rounds MUST NOT be timeless, because loads from the shared clock fields are not observed there.
 Clock reads are clock system calls and services, RDTSC, and loads from the constant addresses of the shared clock fields.
 **Verification**: Test
 
