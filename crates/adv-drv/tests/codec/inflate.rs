@@ -25,6 +25,8 @@ fn image(pe: &adv_pe::Pe) -> Image {
             })
             .collect(),
         exports: Vec::new(),
+        library: false,
+        cancelled: false.into(),
     }
 }
 

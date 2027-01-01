@@ -32,6 +32,8 @@ fn empty(base: u32) -> recognition::Image {
         bytes: Vec::new().into(),
         code: Vec::new(),
         exports: Vec::new(),
+        library: false,
+        cancelled: false.into(),
     }
 }
 

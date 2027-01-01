@@ -94,7 +94,7 @@ pub(super) fn recognize(image: &Image) -> Vec<Recognized> {
     }
     let code = Code::read(code.iter().cloned(), &mut read);
     let places = code.references(&messages[2]);
-    let fuel = Fuel::new(FUEL);
+    let fuel = Fuel::new(FUEL, &image.cancelled);
     let mut tried = std::collections::BTreeSet::new();
     let mut found = Vec::new();
     for (&place, entries) in places

@@ -81,6 +81,8 @@ pub fn install(ext: &mut Ext, mode: Mode) {
                     .map(|range| range.start..range.start.saturating_add(range.len))
                     .collect(),
                 exports: exports(base, &pe),
+                library: pe.is_dll(),
+                cancelled: false.into(),
                 bytes: pe.image,
             };
             note_image(env, &ranges, image)
@@ -136,10 +138,10 @@ fn note_image(env: &mut Env<'_>, ranges: &[ExecutableRange], image: recognition:
     env.ext.get_mut::<Images>().mapped.insert(base, size);
     // No library depends on another one's admission.
     let results = [mdct::bind(env, base, size, ranges), ogg::bind(env, ranges)];
-    recognition::start(env.ext, mode, image);
     if let Some(error) = results.into_iter().find_map(Result::err) {
         mdct::rejected(env.ext, error);
     }
+    recognition::start(env, mode, image);
 }
 
 fn forget_image(env: &mut Env<'_>, base: u32) {

@@ -51,6 +51,8 @@ impl Library {
             bytes: self.pe.image.clone(),
             code: self.code.clone(),
             exports: self.exports.clone(),
+            library: false,
+            cancelled: false.into(),
         }
     }
 
@@ -344,7 +346,8 @@ fn a_function_that_never_returns_uses_up_the_images_allowance_once() {
         bytes[..2].copy_from_slice(&[0xeb, 0xfe]);
         true
     };
-    let fuel = Fuel::new(1 << 16);
+    let cancelled = false.into();
+    let fuel = Fuel::new(1 << 16, &cancelled);
     let image = 0x40_0000..0x40_1000;
     let mut sandbox = Sandbox::new(image, 0x1000, 0, &[], &fuel, &mut read).unwrap();
     assert_eq!(sandbox.call(0x40_0000, &[], 1 << 15), None);

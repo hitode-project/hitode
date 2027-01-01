@@ -5,14 +5,15 @@
 //! Until then guest code runs, which costs speed and nothing else, except for
 //! a decoder: the one that creates it also decodes its whole stream. A function
 //! that creates one therefore waits for its proof if the guest calls it before
-//! that ends.
-use super::{Mode, inflate, mdct, original, retranslate, theora};
+//! that ends. Mapping a DLL with a decoder waits until that function is known.
+use super::{Mode, inflate, mdct, original, retranslate, theora, theora_proof};
 use adv_cpu::backend::Backend;
 use adv_machine::{Conv, Env, Ext, HostFn, Machine, Outcome};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{
     Arc,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender, TryRecvError},
 };
 
@@ -24,6 +25,10 @@ pub(super) struct Image {
     pub bytes: adv_pe::Image,
     pub code: Vec<Range<u32>>,
     pub exports: Vec<u32>,
+    /// A DLL, which the program may call as soon as it is mapped.
+    pub library: bool,
+    /// Set once nobody wants the results.
+    pub cancelled: AtomicBool,
 }
 
 impl Image {
@@ -52,10 +57,18 @@ type Job = (Arc<Image>, Sender<Found>);
 
 /// The workers' results for one image.
 struct Pending {
+    image: Arc<Image>,
     theora: Option<Receiver<Found>>,
     inflate: Option<Receiver<Found>>,
     /// Functions that wait for the Theora proof.
     waiting: Vec<u32>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // Its workers must not keep later images waiting.
+        self.image.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Each library has its own worker, so that neither waits for the other.
@@ -78,14 +91,19 @@ fn worker(name: &str, run: fn(&Image, &Sender<Found>)) -> Sender<Job> {
     let thread = std::thread::Builder::new().name(name.into());
     let _ = thread.spawn(move || {
         for (image, found) in jobs {
-            run(&image, &found);
+            if !image.cancelled.load(Ordering::Relaxed) {
+                run(&image, &found);
+            }
         }
     });
     sender
 }
 
-pub(super) fn start(ext: &mut Ext, mode: Mode, image: Image) {
-    let recognition = ext.get_or_default::<Recognition>();
+pub(super) fn start(e: &mut Env<'_>, mode: Mode, image: Image) {
+    // A program runs long after its start before it plays anything, but may
+    // load a library only to open a stream at once.
+    let prompt = image.library && theora_proof::likely(&image);
+    let recognition = e.ext.get_or_default::<Recognition>();
     let workers = recognition.workers.get_or_insert_with(|| Workers {
         theora: worker("codec-theora", |image, found| {
             let result = theora::recognize(image, &mut |creator| {
@@ -110,8 +128,15 @@ pub(super) fn start(ext: &mut Ext, mode: Mode, image: Image) {
             .then(|| submit(&workers.inflate))
             .flatten(),
         waiting: Vec::new(),
+        image,
     };
+    let first = prompt
+        .then(|| pending.theora.as_ref()?.recv().ok())
+        .flatten();
     recognition.pending.insert(base, pending);
+    if first.is_some() {
+        apply(e, base, first);
+    }
 }
 
 /// Drops what is still to come for an unmapped image.
@@ -133,7 +158,8 @@ fn poll(results: &mut Option<Receiver<Found>>) -> Option<Option<Found>> {
     }
 }
 
-/// Binds what the workers have found, while no guest code runs.
+/// Binds what the workers have found. Called before each slice, so that guest
+/// code never runs past a result that has arrived.
 pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
     let Some(recognition) = machine.ext.try_get_mut::<Recognition>() else {
         return Ok(());
@@ -220,14 +246,14 @@ fn wait(e: &mut Env<'_>) -> Outcome {
     let held = pending
         .iter_mut()
         .find(|(_, pending)| pending.waiting.contains(&entry));
-    let Some((&base, pending)) = held else {
-        return Outcome::Fail("codec recognition lost a waiting function".into());
-    };
-    let results = pending.theora.take();
-    for found in results.into_iter().flatten() {
-        apply(e, base, Some(found));
+    // The proof may have ended after the thread got here and before it ran on.
+    if let Some((&base, pending)) = held {
+        let results = pending.theora.take();
+        for found in results.into_iter().flatten() {
+            apply(e, base, Some(found));
+        }
+        release(e, base);
     }
-    release(e, base);
     original(e, entry)
 }
 

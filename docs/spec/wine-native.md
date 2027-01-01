@@ -211,7 +211,8 @@ The data MUST reach every pixel format, filter level, block end, error and windo
 All proofs for one image MUST share one bounded amount of work.
 Calling conventions, structure offsets and mode numbers MUST come from what the function does, never from a game's name, address or hash.
 Proofs MUST run on workers, over the image as it was mapped. The owner MUST bind a result only between guest instructions and only to unchanged code. It MUST then drop what was translated from the entry.
-Once a worker has found a function that creates a decoder, a guest call of it MUST wait for the proof.
+Once a worker has found a function that creates a decoder, a guest call of it MUST wait for the proof. Mapping a DLL that contains a decoder's tables MUST wait until the worker has found that function or has ended.
+Unmapping an image MUST cancel its proofs.
 **Verification**: Test
 
 Every build of a library keeps its constant tables and messages. They only select the functions worth a proof.

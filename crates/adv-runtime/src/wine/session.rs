@@ -755,6 +755,9 @@ fn run(
         if let Err(error) = deliver_signals(machine) {
             return Stop::Failed(error);
         }
+        if let Err(error) = adv_drv::codec::pump(machine) {
+            return Stop::Failed(error);
+        }
         let step = Instant::now();
         let result = machine.run_slice(Duration::from_millis(10));
         if let Some(metrics) = metrics.as_deref_mut() {
@@ -880,7 +883,6 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
     let video = adv_dx::dshow::pump_video(machine)?;
     machine.ext.insert(VideoDeadline(video));
     let media = adv_drv::media::pump(machine)?;
-    adv_drv::codec::pump(machine)?;
     let woke = machine.sys.released_waits() != released;
     #[cfg(feature = "gpu")]
     {
@@ -1215,6 +1217,9 @@ impl Session {
             let before = self.presented_frames();
             // Images mapped in the last slice take their text probes now.
             probes::refresh(&mut self.machine);
+            if let Err(error) = adv_drv::codec::pump(&mut self.machine) {
+                return Stop::Failed(error);
+            }
             let started = Instant::now();
             let result =
                 if let Some(code) = self.machine.sys.process_identity.completion.exit_code() {

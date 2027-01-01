@@ -13,6 +13,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Copies guest bytes, or reports that some are unreadable.
 pub(super) type Read<'a> = dyn FnMut(u32, &mut [u8]) -> bool + 'a;
@@ -126,26 +127,36 @@ impl Random {
     }
 }
 
-/// The work one image may take, in instructions. It bounds how long an
-/// image that only looks like it holds a library can delay its loading.
-pub(super) struct Fuel(Cell<u64>);
-impl Fuel {
+/// The work one image may take, in instructions. It bounds how long a worker
+/// keeps an image, and the guest a call that waits for it.
+pub(super) struct Fuel<'a> {
+    left: Cell<u64>,
+    /// Set once nobody wants the result.
+    cancelled: &'a AtomicBool,
+}
+impl<'a> Fuel<'a> {
     /// What a call or a copy of 64 KB takes at least.
     const STEP: u64 = 4096;
 
-    pub(super) fn new(instructions: u64) -> Self {
-        Self(Cell::new(instructions))
+    pub(super) fn new(instructions: u64, cancelled: &'a AtomicBool) -> Self {
+        Self {
+            left: Cell::new(instructions),
+            cancelled,
+        }
     }
 
     /// Whether there was enough left.
     fn burn(&self, instructions: u64) -> bool {
-        let left = self.0.get().checked_sub(instructions);
-        self.0.set(left.unwrap_or(0));
+        let left = self.left().checked_sub(instructions);
+        self.left.set(left.unwrap_or(0));
         left.is_some()
     }
 
     pub(super) fn left(&self) -> u64 {
-        self.0.get()
+        if self.cancelled.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.left.get()
     }
 }
 
@@ -175,7 +186,7 @@ pub(super) struct Sandbox<'a> {
     data: u32,
     stack: u32,
     imports: &'a [Import],
-    fuel: &'a Fuel,
+    fuel: &'a Fuel<'a>,
     /// Free memory for the image's allocations, and the live ones.
     heap: Range<u32>,
     blocks: BTreeMap<u32, u32>,
@@ -191,7 +202,7 @@ impl<'a> Sandbox<'a> {
         data: u32,
         heap: u32,
         imports: &'a [Import],
-        fuel: &'a Fuel,
+        fuel: &'a Fuel<'a>,
         read: &'a mut Read<'a>,
     ) -> Result<Self, String> {
         let end = image.end.next_multiple_of(PAGE_SIZE as u32);

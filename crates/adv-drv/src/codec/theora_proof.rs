@@ -151,18 +151,27 @@ impl Function {
     }
 }
 
-/// The decoder the image contains, if it behaves like the native one.
-/// `candidate` learns of each function that creates a decoder before its proof.
-pub(super) fn recognize(image: &Image, candidate: &mut dyn FnMut(&Creator)) -> Option<Build> {
-    let read: &mut Read<'_> = &mut |address, out| image.read(address, out);
-    let (code, exports) = (&image.code, &image.exports);
-    let image = image.range.clone();
+/// Where the image keeps the coefficient order.
+fn tables(image: &Image, read: &mut Read<'_>) -> Vec<u32> {
     let bytes = zigzag();
     let words: Vec<u8> = bytes
         .iter()
         .flat_map(|&n| u32::from(n).to_le_bytes())
         .collect();
-    let tables = find(image.clone(), &[&bytes, &words], read).concat();
+    find(image.range.clone(), &[&bytes, &words], read).concat()
+}
+
+/// Whether the image may contain a decoder, which takes one search to tell.
+pub(super) fn likely(image: &Image) -> bool {
+    !tables(image, &mut |address, out| image.read(address, out)).is_empty()
+}
+
+/// The decoder the image contains, if it behaves like the native one.
+/// `candidate` learns of each function that creates a decoder before its proof.
+pub(super) fn recognize(image: &Image, candidate: &mut dyn FnMut(&Creator)) -> Option<Build> {
+    let read: &mut Read<'_> = &mut |address, out| image.read(address, out);
+    let (code, exports) = (&image.code, &image.exports);
+    let tables = tables(image, read);
     if tables.is_empty() {
         return None;
     }
@@ -171,13 +180,13 @@ pub(super) fn recognize(image: &Image, candidate: &mut dyn FnMut(&Creator)) -> O
     let targets: Vec<_> = tables.iter().flat_map(|&at| [at, at + 1, at + 4]).collect();
     let users = code.references(&targets);
     let near = code.called_near(&users, exports, REACH);
-    let imports = imports(image.clone(), read);
+    let imports = imports(image.range.clone(), read);
     let heap_handles = heap_handles(&code, &imports);
     let mut proof = Proof {
-        image,
+        image: image.range.clone(),
         imports: &imports,
         heap_handles,
-        fuel: Fuel::new(FUEL),
+        fuel: Fuel::new(FUEL, &image.cancelled),
         read,
     };
     proof.run(&code, &near.into_iter().collect::<Vec<_>>(), candidate)
@@ -210,7 +219,7 @@ struct Proof<'a, 'r> {
     image: Range<u32>,
     imports: &'a [Import],
     heap_handles: Vec<u32>,
-    fuel: Fuel,
+    fuel: Fuel<'a>,
     read: &'a mut Read<'r>,
 }
 
