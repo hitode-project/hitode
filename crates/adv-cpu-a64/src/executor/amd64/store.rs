@@ -753,7 +753,7 @@ impl Store {
     }
 
     #[cold]
-    fn promote(&mut self, memory: &mut SparseMemory, state: &Amd64State, start: u64) {
+    fn promote(&mut self, memory: &mut SparseMemory, state: &Amd64State) {
         let rip = state.rip;
         let Some(entry) = self.entries.get(&rip) else {
             return;
@@ -813,9 +813,7 @@ impl Store {
         }
         let entry = self.entries.get_mut(&rip).unwrap();
         if let Promotion::Counting { hits, insns } = &mut entry.promotion {
-            if start == rip {
-                *hits = (*hits + 1).min(tier2::HOT);
-            }
+            *hits = (*hits + 1).min(tier2::HOT);
             if *hits == tier2::HOT
                 && let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
                     rip,
@@ -990,6 +988,14 @@ impl Store {
             self.ibt.resize(SLOTS, Target::default());
             &self.entries[&rip]
         };
+        // A chain can start below a loop and take a backedge before
+        // returning to the owner. The head's counter covers that arrival.
+        if matches!(entry.promotion, Promotion::Discover)
+            && self.counters[entry.counter] >= u32::from(tier2::HOT)
+        {
+            self.promote(memory, state);
+            entry = &self.entries[&rip];
+        }
         let root = if fuel < entry.count {
             if let Some(&root) = self.prefixes.get(&(rip, fuel)) {
                 root
@@ -1080,14 +1086,13 @@ impl Store {
             };
         }
         if result == 0 {
-            if state.rip < rip
-                || state.rip == rip
-                    && matches!(
-                        entry.promotion,
-                        Promotion::Discover | Promotion::Counting { .. }
-                    )
+            if state.rip == rip
+                && matches!(
+                    entry.promotion,
+                    Promotion::Discover | Promotion::Counting { .. }
+                )
             {
-                self.promote(memory, state, rip);
+                self.promote(memory, state);
             }
             return Run::Complete;
         }

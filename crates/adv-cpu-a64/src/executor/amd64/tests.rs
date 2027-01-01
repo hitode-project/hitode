@@ -246,6 +246,27 @@ fn warm_long_loop(e: &mut Amd64Executor) {
 
 // spec: A64-AMD64-1, A64-AMD64-4
 #[test]
+fn a_backedge_inside_a_forward_chain_promotes_short_visits() {
+    let mut e = long_loop();
+    // Each call starts below the loop and takes exactly one backedge.
+    e.memory.write(G, &[0xb9, 2, 0, 0, 0, 0xe9]).unwrap();
+    e.memory
+        .write(G + 6, &((HEAD - G - 10) as u32).to_le_bytes())
+        .unwrap();
+    let end = HEAD + 115 * 3 + 2 + 2 + 6;
+    e.memory.write(end, &[0xcc]).unwrap();
+    for _ in 0..2 * super::tier2::HOT {
+        e.state.rip = G;
+        while e.state.rip != end {
+            assert_eq!(e.dispatch(None), None);
+        }
+    }
+    e.code.native.finish_compilation();
+    assert!(e.code.native.optimized(HEAD));
+}
+
+// spec: A64-AMD64-1, A64-AMD64-4
+#[test]
 fn a_checked_rebuild_keeps_the_external_latch() {
     let mut e = long_loop();
     // Replace two adds with a stack load and two nops.
