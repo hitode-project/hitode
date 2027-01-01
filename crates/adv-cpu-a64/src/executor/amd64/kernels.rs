@@ -25,7 +25,7 @@ use crate::{
     policy::amd64::{MIN_BLOCK_BYTES, MIN_LINKED_COPY_BYTES, MIN_PACK, MIN_ROWS, TRACE},
     translate::front::amd64::{FlowControl, Instruction, K, M, gpr, trace, width},
 };
-use adv_cpu_core::amd64::{Access, Amd64State, GuestVa, SparseMemory};
+use adv_cpu_core::amd64::{Access, Amd64State, SparseMemory};
 use std::{arch::aarch64::*, ops::Range};
 
 const PAGE: u64 = adv_cpu_core::amd64::PAGE_SIZE as u64;
@@ -693,10 +693,9 @@ impl Kernel {
                 return None;
             }
         }
-        let window = memory.aperture()?;
-        let mut hosts = [(0, 0); MAX_STREAMS];
+        let mut addresses = [(0, 0); MAX_STREAMS];
         let mut spans: [Range<u64>; MAX_STREAMS] = Default::default();
-        for ((s, host), to) in self.operands.iter().zip(&mut hosts).zip(&mut spans) {
+        for ((s, address), to) in self.operands.iter().zip(&mut addresses).zip(&mut spans) {
             let start = s.start.eval(regs);
             let step = s.step.eval(regs) as i64;
             if s.align.is_some_and(|at| start % 16 != at || step % 16 != 0) {
@@ -705,11 +704,8 @@ impl Kernel {
             let last = i128::from(start) + i128::from(step) * i128::from(n);
             let low = u64::try_from(last.min(start.into())).ok()?;
             let high = u64::try_from(last.max(start.into())).ok()?;
-            let span = low..high.checked_add(s.bytes)?;
-            // The whole span lies in the view, so no address wraps.
-            window.offset(GuestVa(low), usize::try_from(span.end - low).ok()?)?;
-            *host = (window.offset(GuestVa(start), 1)?, step);
-            *to = span;
+            *address = (start, step);
+            *to = low..high.checked_add(s.bytes)?;
         }
         let mut grants: Grants = [const { (0..0, Access::Read) }; _];
         let grants = self.grants(&spans[..self.operands.len()], &mut grants)?;
@@ -717,11 +713,11 @@ impl Kernel {
         // Written spans are disjoint from all others, apart from the filter
         // reading its own output row first. All pointers end with the lease.
         unsafe {
-            memory.with_native_lease(grants, |base, _| {
+            memory.with_direct_lease(grants, |base| {
                 let cursor = |p: Pointer| {
-                    let (offset, step) = hosts[p.stream];
+                    let (start, step) = addresses[p.stream];
                     Cursor {
-                        at: (base + offset + p.offset as usize) as *mut u8,
+                        at: base.wrapping_add((start + p.offset) as usize) as *mut u8,
                         step: step as isize,
                     }
                 };
