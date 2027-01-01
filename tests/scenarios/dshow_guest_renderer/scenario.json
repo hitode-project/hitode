@@ -1,5 +1,5 @@
 {
-  "spec": ["MEDIA-DMO-2"],
+  "spec": ["MEDIA-DMO-2", "MEDIA-GRAPH-29"],
   "exe": "dshow_guest_renderer.exe",
   "seconds": 60,
   "outputs": ["dshow-guest-renderer.bin"]

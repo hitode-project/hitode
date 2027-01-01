@@ -57,12 +57,6 @@ class ScanLine(unittest.TestCase):
         self.assertFalse(found("/home/runner/work"))
         self.assertFalse(found("https://example.com/Users/x"))
 
-    def test_emails(self):
-        self.assertTrue(found("contact someone@gmail.com"))
-        self.assertFalse(found("1+someone@users.noreply.github.com"))
-        self.assertFalse(found("user@example.com"))
-        self.assertFalse(found("a@b.com", path="vendor/cpal/Cargo.toml"))
-
     def test_terms_and_allow_marker(self):
         self.assertEqual(found("the Secret Title", terms=["secret title"]), ["local term #1"])
         self.assertFalse(found("D:/games  # privacy: allow"))

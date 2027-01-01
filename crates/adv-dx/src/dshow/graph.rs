@@ -30,6 +30,7 @@ pub(crate) const EC_USERABORT: u32 = 2;
 const EC_ERRORABORT: u32 = 3;
 const EC_REPAINT: u32 = 5;
 pub(super) const EC_CLOCK_CHANGED: u32 = 13;
+const EC_PAUSED: u32 = 14;
 const E_ABORT: u32 = 0x8000_4004;
 const E_FAIL: u32 = 0x8000_4005;
 const TIME_FORMAT_MEDIA_TIME: Iid = guid(
@@ -138,6 +139,10 @@ pub(crate) struct Graph {
     pub completed: u32,
     complete_sent: bool,
     transition_generation: u64,
+    /// The transition whose worker is waiting for every member to finish
+    /// pausing. `state` says whether the graph then stays paused or runs.
+    cueing: Option<u64>,
+    /// The graph reports Running while its members are still paused.
     pending_run: Option<u64>,
     /// Duration reported by a guest source filter feeding a host decoder.
     pub guest_duration: i64,
@@ -399,6 +404,7 @@ pub(crate) fn create(env: &mut Env<'_>, iid: Iid, outer: u32, output: u32) -> Ou
             completed: 0,
             complete_sent: false,
             transition_generation: 0,
+            cueing: None,
             pending_run: None,
             guest_duration: 0,
             video: video::window::WindowState::default(),
@@ -729,7 +735,7 @@ pub(crate) fn call(env: &mut Env<'_>, face: Face, method: &str, this: u32) -> Op
         (Face::MediaControl, "Run") => Some(run(env, graph, state::reply())),
         (Face::MediaControl, "Pause") => Some(pause(env, graph, state::reply())),
         (Face::MediaControl, "Stop") => Some(stop(env, graph, state::reply())),
-        (Face::MediaControl, "StopWhenReady") => Some(pause(
+        (Face::MediaControl, "StopWhenReady") => Some(pause_quietly(
             env,
             graph,
             Box::new(move |env, paused| {
@@ -1187,6 +1193,7 @@ impl Transition {
     fn begin(env: &mut Env<'_>, graph: u32) -> Self {
         let state = g(env, graph);
         state.transition_generation = state.transition_generation.wrapping_add(1);
+        state.cueing = None;
         state.pending_run = None;
         Self {
             graph,
@@ -1227,7 +1234,36 @@ fn transition_nodes(
     }
 }
 
+/// IMediaControl::Pause. EC_PAUSED follows once every member has paused, also
+/// when the graph was paused already. A graph whose members are still pausing
+/// does not pause them again; it only drops the run that was to follow.
 pub(crate) fn pause(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
+    let graph_state = g(env, graph);
+    if graph_state.cueing.is_some() {
+        graph_state.pending_run = None;
+        graph_state.state = PAUSED;
+        return then(env, vec![S_FALSE]);
+    }
+    let request = Transition::begin(env, graph);
+    pause_for(
+        env,
+        request,
+        Box::new(move |env, results| {
+            let hr = state::combined(&results);
+            if !request.current(env) || hr & 0x8000_0000 != 0 {
+                return then(env, results);
+            }
+            if hr != S_OK {
+                return cue(env, request, PAUSED, hr, then);
+            }
+            notify(env, graph, EC_PAUSED, S_OK, 0);
+            flush_posts(env, Box::new(move |env, _| then(env, results)))
+        }),
+    )
+}
+
+/// Pause within another operation, which raises no EC_PAUSED.
+fn pause_quietly(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
     let request = Transition::begin(env, graph);
     pause_for(env, request, then)
 }
@@ -1304,10 +1340,55 @@ fn pause_members(env: &mut Env<'_>, request: Transition, previous: u32, then: Th
     )
 }
 
-/// IMediaControl::Run. From Stopped the graph pauses first; when a member is
-/// still pausing (S_FALSE) and none says it cannot cue, the graph reports
-/// Running and S_FALSE while a worker runs the members once every one has
-/// paused, as quartz does.
+/// The members accepted Pause, but `hr` (S_FALSE) says that some are still
+/// pausing. The graph reports `target` at once, and a worker queues EC_PAUSED
+/// and runs the members if the graph is to run, once every one has paused. As
+/// in quartz, a member that says it cannot cue is not waited for, yet the
+/// caller still gets `hr`.
+fn cue(env: &mut Env<'_>, request: Transition, target: u32, hr: u32, then: Then) -> Outcome {
+    let graph = request.graph;
+    state::cue(
+        env,
+        graph,
+        Box::new(move |env, cued| {
+            if !request.current(env) {
+                return then(env, vec![S_FALSE]);
+            }
+            if !cued {
+                notify(env, graph, EC_PAUSED, S_OK, 0);
+                if target == RUNNING {
+                    return ran(
+                        env,
+                        request,
+                        None,
+                        Box::new(move |env, mut results| {
+                            results.push(hr);
+                            then(env, results)
+                        }),
+                    );
+                }
+                return flush_posts(env, Box::new(move |env, _| then(env, vec![hr])));
+            }
+            let graph_state = g(env, graph);
+            graph_state.state = target;
+            graph_state.cueing = Some(request.generation);
+            if target == RUNNING {
+                graph_state.pending_run = Some(request.generation);
+            }
+            stream::spawn_cue(env, graph, request.generation, move |env, result| {
+                if result != S_OK {
+                    fail_cue(env, graph, request.generation, result);
+                }
+                let result = if result == S_OK { hr } else { result };
+                flush_posts(env, Box::new(move |env, _| then(env, vec![result])))
+            })
+        }),
+    )
+}
+
+/// IMediaControl::Run. From Stopped the graph pauses first. While members are
+/// still pausing, the graph reports Running and S_FALSE, and the worker
+/// waiting for them runs them (see [`cue`]).
 pub(crate) fn run(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
     let graph_state = g(env, graph);
     let previous = graph_state.state;
@@ -1318,6 +1399,11 @@ pub(crate) fn run(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
             Vec::new()
         };
         return then(env, results);
+    }
+    if graph_state.cueing.is_some() {
+        graph_state.pending_run = graph_state.cueing;
+        graph_state.state = RUNNING;
+        return then(env, vec![S_FALSE]);
     }
     let request = Transition::begin(env, graph);
     if previous == PAUSED {
@@ -1341,33 +1427,7 @@ pub(crate) fn run(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
                 if hr & 0x8000_0000 != 0 {
                     return then(env, vec![hr]);
                 }
-                state::cue(
-                    env,
-                    graph,
-                    Box::new(move |env, cued| {
-                        if !request.current(env) {
-                            return then(env, vec![S_FALSE]);
-                        }
-                        if !cued {
-                            return ran(env, request, None, then);
-                        }
-                        let graph_state = g(env, graph);
-                        graph_state.state = RUNNING;
-                        graph_state.pending_run = Some(request.generation);
-                        stream::spawn_async_run(
-                            env,
-                            graph,
-                            request.generation,
-                            move |env, result| {
-                                if result != S_OK {
-                                    fail_async_run(env, graph, request.generation, result);
-                                }
-                                let result = if result == S_OK { hr } else { result };
-                                flush_posts(env, Box::new(move |env, _| then(env, vec![result])))
-                            },
-                        )
-                    }),
-                )
+                cue(env, request, RUNNING, hr, then)
             }),
         )
     }
@@ -1388,11 +1448,14 @@ fn run_at(env: &mut Env<'_>, graph: u32, start: u64, then: Then) -> Outcome {
     )
 }
 
-/// The asynchronous half of IMediaControl::Run, on its own thread: wait until
-/// every member has paused, then run them unless the graph changed state.
-pub(crate) fn async_run(env: &mut Env<'_>, graph: u32, generation: u64) -> Outcome {
+/// The asynchronous half of IMediaControl::Pause and Run, on its own thread:
+/// wait until every member has paused, queue EC_PAUSED, then run the members if
+/// the graph reports Running by now. Another transition ends the wait.
+pub(crate) fn finish_cue(env: &mut Env<'_>, graph: u32, generation: u64) -> Outcome {
     let request = Transition { graph, generation };
-    if !request.current(env) || g(env, graph).pending_run != Some(generation) {
+    let waiting =
+        move |env: &mut Env<'_>| request.current(env) && g(env, graph).cueing == Some(generation);
+    if !waiting(env) {
         return Outcome::Return(0);
     }
     state::settle(
@@ -1400,30 +1463,36 @@ pub(crate) fn async_run(env: &mut Env<'_>, graph: u32, generation: u64) -> Outco
         graph,
         generation,
         Box::new(move |env, hr| {
-            if !request.current(env) || g(env, graph).pending_run != Some(generation) {
+            if !waiting(env) {
                 return Outcome::Return(0);
             }
-            if hr == S_OK {
-                ran(
-                    env,
-                    request,
-                    None,
-                    Box::new(move |env, results| {
-                        if let Some(hr) = results.into_iter().find(|hr| hr & 0x8000_0000 != 0) {
-                            fail_async_run(env, graph, generation, hr);
-                        }
-                        flush_posts(env, Box::new(|_, _| Outcome::Return(0)))
-                    }),
-                )
-            } else {
-                fail_async_run(env, graph, generation, hr);
-                flush_posts(env, Box::new(|_, _| Outcome::Return(0)))
+            let graph_state = g(env, graph);
+            graph_state.cueing = None;
+            if graph_state.pending_run.is_none() {
+                notify(env, graph, EC_PAUSED, S_OK, 0);
+                return with_posts(env, 0);
             }
+            if hr != S_OK {
+                fail_cue(env, graph, generation, hr);
+                return with_posts(env, 0);
+            }
+            notify(env, graph, EC_PAUSED, S_OK, 0);
+            ran(
+                env,
+                request,
+                None,
+                Box::new(move |env, results| {
+                    if let Some(hr) = results.into_iter().find(|hr| hr & 0x8000_0000 != 0) {
+                        fail_cue(env, graph, generation, hr);
+                    }
+                    with_posts(env, 0)
+                }),
+            )
         }),
     )
 }
 
-fn fail_async_run(env: &mut Env<'_>, graph: u32, generation: u64, hr: u32) {
+fn fail_cue(env: &mut Env<'_>, graph: u32, generation: u64, hr: u32) {
     let request = Transition { graph, generation };
     if !request.current(env) {
         return;
@@ -1431,6 +1500,7 @@ fn fail_async_run(env: &mut Env<'_>, graph: u32, generation: u64, hr: u32) {
     let now = clock_sample(env);
     let graph_state = g(env, graph);
     graph_state.freeze(now);
+    graph_state.cueing = None;
     graph_state.pending_run = None;
     graph_state.state = PAUSED;
     let finished = graph_state.finished;
@@ -2318,8 +2388,9 @@ mod tests {
         });
         let request = Transition::begin(&mut e, graph);
         g(&mut e, graph).state = RUNNING;
+        g(&mut e, graph).cueing = Some(request.generation);
         g(&mut e, graph).pending_run = Some(request.generation);
-        let Outcome::Call { target, then, .. } = async_run(&mut e, graph, request.generation)
+        let Outcome::Call { target, then, .. } = finish_cue(&mut e, graph, request.generation)
         else {
             panic!("expected guest GetState");
         };
@@ -2413,10 +2484,145 @@ mod tests {
         let next = Transition::begin(&mut e, graph);
         g(&mut e, graph).pending_run = Some(next.generation);
         assert!(matches!(
-            async_run(&mut e, graph, request.generation),
+            finish_cue(&mut e, graph, request.generation),
             Outcome::Return(0)
         ));
         assert_eq!(g(&mut e, graph).pending_run, Some(next.generation));
+    }
+
+    /// Drive a graph call to its end, answering its only member. `calls` gets
+    /// p, r and s for the member's Pause, Run and Stop, after an e for each
+    /// EC_PAUSED already queued.
+    fn answer(
+        e: &mut Env<'_>,
+        graph: u32,
+        mut out: Outcome,
+        (pause, state): (u32, u32),
+        calls: &mut String,
+    ) -> u32 {
+        for _ in 0..200 {
+            match out {
+                Outcome::Return(hr) => return hr,
+                Outcome::Call { target, then, .. } => {
+                    take_paused(e, graph, calls);
+                    let hr = match target.wrapping_sub(0x7100_0000) {
+                        4 => {
+                            calls.push('s');
+                            S_OK
+                        }
+                        5 => {
+                            calls.push('p');
+                            pause
+                        }
+                        6 => {
+                            calls.push('r');
+                            S_OK
+                        }
+                        7 => state,
+                        _ => E_NOINTERFACE,
+                    };
+                    out = then(e, Resume::Returned(hr));
+                }
+                _ => panic!("the graph must not block"),
+            }
+        }
+        panic!("the graph call never ends")
+    }
+
+    fn take_paused(e: &mut Env<'_>, graph: u32, calls: &mut String) {
+        for (code, hr, _) in std::mem::take(&mut g(e, graph).events) {
+            if code == EC_PAUSED {
+                assert_eq!(hr, S_OK);
+                calls.push('e');
+            }
+        }
+    }
+
+    // spec: MEDIA-GRAPH-20, MEDIA-GRAPH-29
+    #[test]
+    fn a_completed_pause_is_reported_as_quartz_does() {
+        const PAUSING: (u32, u32) = (S_FALSE, S_OK);
+        const CANNOT_CUE: (u32, u32) = (S_FALSE, 0x0004_0268);
+        // P, R, S and W are IMediaControl's Pause, Run, Stop and StopWhenReady,
+        // F is IMediaFilter::Run, and + lets the waiting worker finish.
+        for (member, steps, results, expected) in [
+            (PAUSING, "P+", [1].as_slice(), "pe"),
+            (PAUSING, "R+", &[1], "per"),
+            (PAUSING, "PP+", &[1, 1], "pe"),
+            (PAUSING, "PR+", &[1, 1], "per"),
+            (PAUSING, "RP+", &[1, 1], "pe"),
+            (PAUSING, "PRP+", &[1, 1, 1], "pe"),
+            (PAUSING, "PS+", &[1, 0], "ps"),
+            (PAUSING, "RS+", &[1, 0], "ps"),
+            (PAUSING, "PF+", &[1, 0], "pr"),
+            (PAUSING, "W+", &[1], "ps"),
+            (CANNOT_CUE, "P+", &[1], "pe"),
+            (CANNOT_CUE, "R+", &[1], "per"),
+            ((S_OK, S_OK), "P+", &[0], "pe"),
+            ((S_OK, S_OK), "PP+", &[0, 0], "pee"),
+            ((S_OK, S_OK), "PRP+", &[0, 0, 0], "perpe"),
+            ((S_OK, S_OK), "R+", &[0], "pr"),
+            ((S_OK, S_OK), "RP+", &[0, 0], "prpe"),
+            ((S_OK, S_OK), "W+", &[0], "ps"),
+            ((E_FAIL, S_OK), "P+", &[E_FAIL], "p"),
+            // A member that fails while it is waited for has still paused.
+            ((S_FALSE, E_FAIL), "P+", &[1], "pe"),
+        ] {
+            let mut m = machine();
+            let graph = activate(&mut m, CLSID_FILTERGRAPH, IID_IGRAPHBUILDER);
+            let member_object = DATA + 0x400;
+            let vtable = member_object + 4;
+            m.cpu.write_u32(member_object, vtable).unwrap();
+            for slot in 0..18 {
+                m.cpu
+                    .write_u32(vtable + slot * 4, 0x7100_0000 + slot)
+                    .unwrap();
+            }
+            let mut e = env(&mut m);
+            g(&mut e, graph).members.push(Member {
+                filter: member_object,
+                host: None,
+                name: Vec::new(),
+                seeking: 0,
+            });
+            let (mut calls, mut returned) = (String::new(), Vec::new());
+            for step in steps.chars() {
+                let out = match step {
+                    'P' => pause(&mut e, graph, state::reply()),
+                    'R' => run(&mut e, graph, state::reply()),
+                    'S' => stop(&mut e, graph, state::reply()),
+                    'F' => run_at(&mut e, graph, 0, state::reply()),
+                    'W' => pause_quietly(
+                        &mut e,
+                        graph,
+                        Box::new(move |env, paused| {
+                            stop(
+                                env,
+                                graph,
+                                Box::new(move |_, _| Outcome::Return(state::combined(&paused))),
+                            )
+                        }),
+                    ),
+                    _ => {
+                        while let Some((_, (graph, generation))) =
+                            super::super::state(&mut e).cues.pop_first()
+                        {
+                            let out = finish_cue(&mut e, graph, generation);
+                            answer(&mut e, graph, out, member, &mut calls);
+                        }
+                        continue;
+                    }
+                };
+                returned.push(answer(&mut e, graph, out, member, &mut calls));
+            }
+            take_paused(&mut e, graph, &mut calls);
+            assert_eq!(
+                (calls.as_str(), returned.as_slice()),
+                (expected, results),
+                "{steps} with {member:x?}"
+            );
+            assert!(g(&mut e, graph).cueing.is_none(), "{steps}");
+        }
     }
 
     /// Drive `ran` until the member's Run, answering GetTime with `stamp` and `clock_hr`.

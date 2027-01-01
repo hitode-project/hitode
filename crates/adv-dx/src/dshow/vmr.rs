@@ -1847,7 +1847,27 @@ mod tests {
     use adv_device::surface::VideoLayer;
 
     use super::*;
-    use crate::dshow::tests::{DATA, STACK, activate, exporting, machine, method};
+    use crate::dshow::tests::{DATA, STACK, activate, env, exporting, machine, method};
+
+    const EC_PAUSED: u32 = 14;
+
+    /// Run the worker waiting for the renderer to pause and take its EC_PAUSED.
+    fn finish_pause(m: &mut adv_machine::Machine<adv_cpu::JitCpu>, events: u32) {
+        let (_, (graph, generation)) = m.ext.get_mut::<State>().cues.pop_first().unwrap();
+        assert!(matches!(
+            graph::finish_cue(&mut env(m), graph, generation),
+            Outcome::Return(0)
+        ));
+        assert_eq!(
+            method(
+                m,
+                "IMediaEventEx::GetEvent",
+                &[events, DATA, DATA + 4, DATA + 8, 0]
+            ),
+            S_OK
+        );
+        assert_eq!(m.cpu.read_u32(DATA).unwrap(), EC_PAUSED);
+    }
 
     fn query(m: &mut adv_machine::Machine<adv_cpu::JitCpu>, iface: u32, iid: Iid) -> u32 {
         m.cpu.write(DATA, &iid).unwrap();
@@ -2733,6 +2753,10 @@ mod tests {
         let dib_ptr = m.cpu.read_u32(DATA + 96).unwrap();
         assert_ne!(dib_ptr, 0);
 
+        // The presented sample completes the pause.
+        let events = query(&mut m, graph, IID_IMEDIAEVENTEX);
+        finish_pause(&mut m, events);
+
         // Flush cancels delivery while Run + EndOfStream completes the graph.
         assert_eq!(method(&mut m, "IPin::BeginFlush", &[input_pin]), S_OK);
         assert!(matches!(
@@ -2760,7 +2784,6 @@ mod tests {
         );
         assert_ne!(m.cpu.read_u32(DATA + 100).unwrap(), 0);
         assert_eq!(method(&mut m, "IPin::EndOfStream", &[input_pin]), S_OK);
-        let events = query(&mut m, graph, IID_IMEDIAEVENTEX);
         assert_eq!(
             method(
                 &mut m,
@@ -2782,7 +2805,7 @@ mod tests {
         assert_ne!(m.cpu.read_u32(DATA + 104).unwrap(), 0);
     }
 
-    // spec: MEDIA-FAIL-3
+    // spec: MEDIA-FAIL-3, MEDIA-GRAPH-29
     #[test]
     fn paused_eos_defers_ec_complete_until_run_once() {
         const E_ABORT: u32 = 0x8000_4004;
@@ -2798,6 +2821,8 @@ mod tests {
             ),
             E_ABORT
         );
+        // The end of the stream completes the pause.
+        finish_pause(&mut m, events);
 
         // Emitting EC_COMPLETE happens once when entering RUNNING.
         assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
@@ -2814,14 +2839,18 @@ mod tests {
         // Pausing and running again without flushing or a new EOS does not repeat EC_COMPLETE.
         assert_eq!(method(&mut m, "IMediaControl::Pause", &[control]), S_OK);
         assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMediaEventEx::GetEvent",
-                &[events, DATA, DATA + 4, DATA + 8, 0]
-            ),
-            E_ABORT
-        );
+        for expected in [S_OK, E_ABORT] {
+            assert_eq!(
+                method(
+                    &mut m,
+                    "IMediaEventEx::GetEvent",
+                    &[events, DATA, DATA + 4, DATA + 8, 0]
+                ),
+                expected
+            );
+            let code = if expected == S_OK { EC_PAUSED } else { 0 };
+            assert_eq!(m.cpu.read_u32(DATA).unwrap(), code);
+        }
     }
 
     // spec: MEDIA-VIDEO-10

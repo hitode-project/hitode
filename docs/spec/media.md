@@ -147,10 +147,12 @@ Withdrawn: MEDIA-GRAPH-19
 
 ### MEDIA-GRAPH-20 Asynchronous run
 
-**Rule**: When the pause of IMediaControl::Run from Stopped returns S_FALSE, Run MUST return S_FALSE and report Running unless a member's GetState(0) gives VFW_S_CANT_CUE. A worker MUST then run the members once all have paused unless Pause or Stop comes first, and streams MUST stay paused until then. Otherwise, and for IMediaFilter::Run from any state, the graph MUST run every member at once.
+**Rule**: When the pause of IMediaControl::Run from Stopped returns S_FALSE, Run MUST return S_FALSE and report Running. A worker MUST then run the members once all have paused unless Pause or Stop comes first, and streams MUST stay paused until then. When a member's GetState(0) gives VFW_S_CANT_CUE, and for IMediaFilter::Run from any state, the graph MUST run every member at once.
 **Verification**: Test
 
 Pause and Stop cancel earlier Run requests even during a guest callback. A canceled request MUST neither call further members nor publish a new running state. Failed asynchronous startup MUST abort the completion wait and leave Run retryable.
+
+While a worker waits for members to pause, IMediaControl::Run and Pause MUST return S_FALSE, call no member and only decide whether the members run afterwards.
 
 ### MEDIA-GRAPH-21 Event notification
 
@@ -190,6 +192,11 @@ Pause and Stop cancel earlier Run requests even during a guest callback. A cance
 ### MEDIA-GRAPH-28 Memory the application frees
 
 **Rule**: Task memory and strings that the application frees MUST come from the guest's own allocator. Blocks that guest objects return to the host MUST go back to that allocator.
+**Verification**: Test
+
+### MEDIA-GRAPH-29 Pause notification
+
+**Rule**: A successful Pause, even of a paused graph, MUST queue one EC_PAUSED with S_OK once every member has paused or one cannot cue. Run from Stopped MUST queue it before it runs the members, but only when their pause returned S_FALSE. Stop, IMediaFilter::Run, IMediaControl::StopWhenReady and seeks MUST NOT queue it, and the first two MUST cancel one still due.
 **Verification**: Test
 
 ### MEDIA-STREAM-1 Pull delivery

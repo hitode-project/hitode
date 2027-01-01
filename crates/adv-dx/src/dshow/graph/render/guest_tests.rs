@@ -667,7 +667,7 @@ fn unclocked_video_presents_every_picture_at_once_and_completes_at_the_stop() {
     let Outcome::Block { mut then, .. } = stream::thread_entry(&mut env(&mut m)) else {
         panic!("stream must wait after its preroll picture");
     };
-    let worker = *m.ext.get::<State>().async_runs.keys().next().unwrap();
+    let worker = *m.ext.get::<State>().cues.keys().next().unwrap();
     m.cpu.write_u32(STACK + 4, worker).unwrap();
     let outcome = stream::thread_entry(&mut env(&mut m));
     assert_eq!(finish(&mut m, outcome), 0);
@@ -938,7 +938,7 @@ fn guest_movie_render_configures_system_window_streams_video_and_pcm_and_release
     };
     let frame = video::latest(&env(&mut m), graph).unwrap();
     // Every member has paused now; the run's worker starts the graph.
-    let worker = *m.ext.get::<State>().async_runs.keys().next().unwrap();
+    let worker = *m.ext.get::<State>().cues.keys().next().unwrap();
     m.cpu.write_u32(STACK + 4, worker).unwrap();
     let outcome = stream::thread_entry(&mut env(&mut m));
     assert_eq!(finish(&mut m, outcome), 0);

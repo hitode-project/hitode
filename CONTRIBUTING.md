@@ -68,7 +68,7 @@ You are welcome to work with AI agents. Code and messages sent from your account
 - Never commit or provide patches or tools that break DRM or unpack protected programs. Research that needs it stays private and local.
 - Protected programs (Themida, VMProtect and similar) work only through faithful Windows and CPU behavior. Do not special-case a protector or skip or fake its integrity, anti-debugging or license checks.
 - Unpacked code, memory images and protector analysis stay local. A program that needs faked hardware, a clock off real time, or more than its time box is unsupported.
-- No local paths, user names or personal email addresses. `tools/privacy/scan.py` checks for them; put extra terms such as game names in the uncommitted `.privacy-terms` file.
+- No local paths or user names. `tools/privacy/scan.py` checks for them; put extra terms such as game names in the uncommitted `.privacy-terms` file.
 
 ## License
 

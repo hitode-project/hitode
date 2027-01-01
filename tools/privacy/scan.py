@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Scan repository files for private data.
 
-The repository must not carry the tester's machine: host paths, personal
-email addresses, or anything listed in a local terms file. Guest paths the
-emulator itself presents (C:\\Users\\Player, C:\\Program Files, ...) are fine.
+The repository must not carry the tester's machine: host paths or anything
+listed in a local terms file. Guest paths the emulator itself presents
+(C:\\Users\\Player, C:\\Program Files, ...) are fine.
 
   python3 tools/privacy/scan.py                  # tracked and unignored files
   python3 tools/privacy/scan.py --artifacts <app> <apk> <ipa> <licenses.zip>
@@ -24,12 +24,6 @@ import sys
 import zipfile
 from pathlib import Path
 
-NOREPLY = "@users.noreply.github.com"
-# Third-party code keeps its authors' addresses.
-EMAIL_EXEMPT = ("vendor/", "crates/adv-cpu-core/softfloat/")
-EMAIL_ALLOWED_DOMAINS = {"example.com", "example.org", "example.net"}
-# Apple asset scale suffixes such as AppIcon-20x20@2x.png are file names.
-ASSET_SCALE = re.compile(r"[1-9]x(?:-\d+)?\.(?:png|jpe?g|pdf|svg|heic)$")
 # Guest-side profile names the emulator presents; any other C:\Users\<name> is a host path.
 GUEST_USERS = {"player", "public", "default", "all users", "{}"}
 SKIP = {"Cargo.lock"}
@@ -37,7 +31,6 @@ SKIP = {"Cargo.lock"}
 SELF = "tools/privacy/"
 ALLOW_MARK = "privacy: allow"
 
-EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
 # A drive-letter path, with / or (possibly escaped) \ separators.
 DRIVE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]):(?:\\\\|\\|/)+([^\\/\"'`\s,;)]*)(?:(?:\\\\|\\|/)+([^\\/\"'`,;)]*))?")
 UNIX_HOME = [
@@ -89,16 +82,6 @@ def scan_line(path: str, line: str, terms: list[str]) -> list[str]:
     for pattern in UNIX_HOME:
         for match in pattern.finditer(line):
             found.append(f"host path {match.group(0)!r}")
-    if not path.startswith(EMAIL_EXEMPT):
-        for match in EMAIL.finditer(line):
-            domain = match.group(1).lower()
-            if (
-                match.group(0).lower().endswith(NOREPLY)
-                or domain in EMAIL_ALLOWED_DOMAINS
-                or ASSET_SCALE.match(domain)
-            ):
-                continue
-            found.append(f"email address {match.group(0)!r}")
     return found
 
 

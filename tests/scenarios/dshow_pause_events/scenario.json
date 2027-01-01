@@ -1,0 +1,5 @@
+{
+  "spec": ["MEDIA-GRAPH-20", "MEDIA-GRAPH-29"],
+  "exe": "dshow_pause_events.exe",
+  "seconds": 60
+}
