@@ -594,7 +594,9 @@ impl Store {
 
     #[cfg(test)]
     pub fn finish_compilation(&mut self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // The workers run at a low priority, so a busy host can hold them
+        // back for seconds. The limit only ends a test that hangs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while self.compiler.as_ref().is_some_and(|c| c.outstanding != 0) {
             self.drain();
             assert!(std::time::Instant::now() < deadline);
