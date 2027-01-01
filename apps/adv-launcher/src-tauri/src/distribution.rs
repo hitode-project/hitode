@@ -170,13 +170,21 @@ impl State {
 struct Cache {
     root: PathBuf,
     image: Arc<Image>,
-    _guard: File,
+    guard: File,
     deferred: HashMap<(u64, u64), usize>,
     ready: Vec<bool>,
     modules: HashMap<String, usize>,
     history: History,
     active: Option<u64>,
     seen: HashSet<usize>,
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // A concurrent process launch can hold a duplicate until exec.
+        // End ownership here, even if this is not the last descriptor.
+        let _ = self.guard.unlock();
+    }
 }
 
 impl Cache {
@@ -201,7 +209,7 @@ impl Cache {
         let mut cache = Self {
             root: root.to_owned(),
             image: image.clone(),
-            _guard: guard,
+            guard,
             deferred: HashMap::new(),
             ready: vec![false; files.len()],
             modules: (0..files.len())
@@ -827,9 +835,11 @@ mod tests {
         assert_eq!(saved[0], (game_key("other"), vec![id]));
         assert_eq!(saved[1], (game_key("test"), vec![id]));
         assert_eq!(saved[2], (game_key("test"), vec![id]));
+        let inherited = cache.guard.try_clone().unwrap();
         drop(cache);
         let start = std::time::Instant::now();
         let mut cache = Cache::start(root, image.clone(), Some(game_key("test")), &[]).unwrap();
+        drop(inherited);
         eprintln!("Wine cached preparation {:?}", start.elapsed());
         assert!(cache.ready[id]);
         cache.prepare(&cold.iter().copied().collect()).unwrap();

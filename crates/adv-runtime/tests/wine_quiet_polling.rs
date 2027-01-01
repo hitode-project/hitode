@@ -111,22 +111,37 @@ fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
     assert!(wake.frontend_pending());
     wake.clear_frontend();
 
-    let before = session.machine.cpu.read_u32(fields[4]).unwrap();
-    wake.take_interrupt();
-    // Bounded so a polling loop that never idles fails instead of hanging.
-    let result = session.machine.run_slice(Duration::from_secs(10));
-    assert!(
-        matches!(result, SliceResult::Complete(RunResult::Idle { .. })),
-        "{result:?}"
-    );
-    let after = session.machine.cpu.read_u32(fields[4]).unwrap();
-    assert!(
-        // Windows empty peeks hand off about once per 100 calls, even
-        // with PM_NOYIELD; the completed-body path preserves that cadence.
-        after - before <= 100,
-        "quiet round took {} peeks",
-        after - before
-    );
+    // Measure complete turns between idle boundaries. The session deadline
+    // can interrupt a turn, and a timeless poll proof can run several turns
+    // before the machine returns to the host. Only the peeking thread is ready.
+    let mut idle = || {
+        wake.take_interrupt();
+        let result = session.machine.run_slice(Duration::from_secs(10));
+        assert!(
+            matches!(result, SliceResult::Complete(RunResult::Idle { .. })),
+            "{result:?}"
+        );
+        (
+            session.machine.cpu.read_u32(fields[4]).unwrap(),
+            session.machine.sys.scheduling.contexts[0].runs,
+        )
+    };
+    // Cover a full 16-round proof retry interval (PROC-CLOCK-6).
+    let mut previous = idle();
+    let mut single_turn = false;
+    for _ in 0..20 {
+        let next = idle();
+        let turns = next.1 - previous.1;
+        assert!(turns > 0);
+        assert_eq!(
+            u64::from(next.0 - previous.0),
+            100 * turns,
+            "quiet peek handoff cadence"
+        );
+        single_turn |= turns == 1;
+        previous = next;
+    }
+    assert!(single_turn, "quiet polling never idled after one handoff");
     for source in 1..=6 {
         match source {
             1 => session.input(0x100, 0x41, 0x001e0001).unwrap(),
