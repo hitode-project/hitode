@@ -40,6 +40,8 @@ fn main() {
             *source = "c/queue.c".into();
         } else if source.file_name().is_some_and(|name| name == "fd.c") {
             *source = "c/fd.c".into();
+        } else if source.file_name().is_some_and(|name| name == "async.c") {
+            *source = "c/async.c".into();
         } else if source
             .file_name()
             .is_some_and(|name| name == "inproc_sync.c")
