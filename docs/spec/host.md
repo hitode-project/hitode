@@ -430,9 +430,11 @@ A disconnected volume and a network game downloaded in full stay external. Andro
 The backup of an upgraded win32 prefix (WINE-SES-3) counts as temporary: it goes only when the player cleans temporary files.
 
 ### HOST-LIB-17 Downloadable components
-**Rule**: The launcher MUST NOT bundle Wine Mono or the Win64 half of Wine, but install them on request by download or from a picked file. The launcher MUST show progress and offer cancellation for each HTTPS download, use only the component's hosts and verify the pinned SHA-256 of downloaded archives. Unpacking MUST bound sizes and counts, reject links and outside paths, and replace the component only once complete.
+**Rule**: The launcher MUST NOT bundle Wine Mono. Only local builds with a unified `ADV_WINE_DIST` may bundle the Win64 half of Wine. The launcher MUST install either component on request by download or from a picked file.
 **Applies to**: Launcher, macOS, iOS and Android
 **Verification**: Test
+
+The launcher MUST show progress and offer cancellation for each HTTPS download, use only the component's hosts and verify the pinned SHA-256 of downloaded archives. Unpacking MUST bound sizes and counts, reject links and outside paths, and replace the component only once complete.
 
 | Component | Publisher | Folder in the app data directory |
 | --- | --- | --- |
@@ -449,9 +451,9 @@ The Win64 component carries the optional LunaHook64 reader and its corresponding
 **Applies to**: Launcher, macOS, iOS and Android
 **Verification**: Test
 
-Adding a 64-bit program to the library without the Win64 component MUST offer the download first, and MUST still allow adding the program alone. This includes a game whose 32-bit launcher starts a 64-bit program (PROC-CREATE-6), and a disc's 64-bit setup. The combined Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of both.
+When neither source provides Win64, import MUST offer the download first and still allow adding a 64-bit program alone. This includes a game whose 32-bit launcher starts a 64-bit program (PROC-CREATE-6), and a disc's 64-bit setup. The combined Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of both.
 
-Adding a 64-bit program to the library without the Win64 half MUST offer the download first, and MUST still allow adding the program alone.
+Import and launch MUST recognize a bundled Win64 half before the first run and after removal of a separate layer. Neither operation may prompt for a Win64 download while either source is available.
 
 ### HOST-RUN-1 Presentation controls
 **Rule**: Host volume MUST scale device output without modifying source samples. Fit, integer, stretch and custom modes MUST use the same physical-pixel rectangle for presentation and pointer mapping. Integer mode and the command-line window MUST show each game pixel as the most whole device pixels that fit, else shrink proportionally.

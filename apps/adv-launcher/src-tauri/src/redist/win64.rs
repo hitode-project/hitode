@@ -30,6 +30,13 @@ pub fn distribution(data: &Path) -> Option<PathBuf> {
     Package::WineX64.version(data).map(|_| view(data))
 }
 
+/// Import and launch use the same Wine. A separately installed layer can
+/// be updated or removed independently of a unified player build.
+pub fn for_launch(data: &Path) -> Option<PathBuf> {
+    distribution(data)
+        .or_else(|| crate::distribution::bundled_win64().then(|| crate::distribution::path(data)))
+}
+
 /// A link from `name` in the view to `target`, seen from the folder `up`
 /// levels above the view.
 fn link(view: &Path, name: &str, up: usize, target: &str) -> io::Result<()> {
@@ -108,6 +115,7 @@ mod tests {
         }
         install_x64(&data);
         let view = distribution(&data).unwrap();
+        assert_eq!(for_launch(&data).as_ref(), Some(&view));
         for id in ["old", "new", "new"] {
             assemble(&data, id).unwrap();
             assert_eq!(distribution(&data).unwrap(), view);

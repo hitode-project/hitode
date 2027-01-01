@@ -1,4 +1,4 @@
-//! On-demand installation of what the launcher does not bundle: Windows
+//! On-demand installation of components for Windows programs: Windows
 //! redistributable DLLs that Wine does not ship (such as Microsoft's MFC
 //! runtime), Wine Mono for .NET programs and the Win64 half of Wine.
 //!
@@ -762,7 +762,10 @@ pub async fn runtime_component_installed(
         return Err(format!("unknown runtime component: {id}"));
     };
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    Ok(package.version(&data).is_some())
+    Ok(match package {
+        Package::WineX64 => win64::for_launch(&data).is_some(),
+        Package::Mono => package.version(&data).is_some(),
+    })
 }
 
 /// Stops the download of a component; its installation then fails with

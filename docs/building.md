@@ -317,8 +317,10 @@ ADV_WINE_DIST=DIST ADV_WINE_BUNDLED_DIST=I386_DIST \
   cargo test -p adv-runtime --features gpu,media --test win64
 ```
 
-The player bundles only the i386 distribution and offers the Win64 layer as a
-download. Install the [x64 text reader](#text-reader-dll) into the unified
+The default player bundles i386 and offers the Win64 layer as a download.
+With a unified `ADV_WINE_DIST`, the player can run both architectures out of
+the box. A separately installed Win64 layer takes precedence until removed.
+To build that layer, install the [x64 text reader](#text-reader-dll) into the unified
 distribution first, then refresh its manifest and pack the layer:
 
 ```sh

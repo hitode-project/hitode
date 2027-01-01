@@ -67,6 +67,15 @@ pub(super) fn has_bundled() -> bool {
     !bundled::PARTS.1.is_empty()
 }
 
+/// The build already requires the i386 loader. The other loader identifies
+/// a unified distribution even before the first session unpacks it.
+pub(crate) fn bundled_win64() -> bool {
+    bundled::PARTS
+        .1
+        .iter()
+        .any(|file| file.name == "lib/wine/x86_64-windows/ntdll.dll")
+}
+
 enum Source {
     Bundled,
     /// Tar members, from this offset on.

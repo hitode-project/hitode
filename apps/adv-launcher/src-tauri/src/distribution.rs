@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use crate::redist::{archive, components};
 use sha2::{Digest, Sha256};
 
-pub(crate) use image::Image;
 use image::{BUNDLED_ID as ID, Entry, Packed};
+pub(crate) use image::{Image, bundled_win64};
 
 const MIB: u64 = 1 << 20;
 const DEFERRED: u32 = 0o200;
@@ -624,7 +624,7 @@ pub(crate) fn prune_stale(runtime_root: &Path, keep_id: &str) -> std::io::Result
 mod tests {
     use super::*;
 
-    // spec: HOST-SES-12, HOST-SES-15, HOST-SES-16, NAT-ID-1, NAT-ID-2, NT-FILE-5
+    // spec: HOST-LIB-18, HOST-SES-12, HOST-SES-15, HOST-SES-16, NAT-ID-1, NAT-ID-2, NT-FILE-5
     #[test]
     fn embedded_runtime_is_available_without_a_host_installation() {
         if !image::has_bundled() {
@@ -635,9 +635,16 @@ mod tests {
         let stale = base.join("runtime/old-revision");
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("ntdll.dll"), b"stale").unwrap();
+        let before_launch = crate::redist::win64::for_launch(&base);
         let start = std::time::Instant::now();
         let root = prepare_in(&base).unwrap();
         eprintln!("Wine initial preparation {:?}", start.elapsed());
+        assert_eq!(
+            before_launch.as_ref(),
+            root.join("lib/wine/x86_64-windows/ntdll.dll")
+                .is_file()
+                .then_some(&root)
+        );
         assert!(!stale.exists());
         assert!(
             std::fs::read(root.join("lib/wine/i386-windows/ntdll.dll"))

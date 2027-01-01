@@ -40,7 +40,7 @@ pub(crate) fn drive(app: &AppHandle) -> tauri::Result<PathBuf> {
 /// the Win64 layer only 32-bit programs can run (HOST-LIB-18).
 pub(crate) fn apply(app: &AppHandle, options: &mut adv_shell::Options) -> Result<(), String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    options.wine = win64::distribution(&data);
+    options.wine = win64::for_launch(&data);
     // Also a disc's setup, which no host path names.
     if options.wine.is_none()
         && adv_shell::launch_arch(options) == Some(adv_shell::GuestArch::Amd64)
