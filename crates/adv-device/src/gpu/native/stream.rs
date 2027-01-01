@@ -78,6 +78,36 @@ pub(crate) enum UploadSource {
 /// the multi-target case does not size every command.
 pub(crate) type Colors = smallvec::SmallVec<[Image; 1]>;
 
+struct WakeOnDrop(Option<adv_sync::WakeEvent>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        if let Some(wake) = &self.0 {
+            wake.signal();
+        }
+    }
+}
+
+pub(crate) struct Completion {
+    // Drop fields in order. A discarded command or callback must disconnect
+    // its receiver before the host wakes to check it.
+    send: std::sync::mpsc::Sender<()>,
+    _wake: WakeOnDrop,
+}
+
+impl Completion {
+    pub fn new(send: std::sync::mpsc::Sender<()>, wake: Option<adv_sync::WakeEvent>) -> Self {
+        Self {
+            send,
+            _wake: WakeOnDrop(wake),
+        }
+    }
+
+    pub fn finish(self) {
+        let _ = self.send.send(());
+    }
+}
+
 pub(crate) enum Command {
     /// Following clears and draws render to these attachments.
     Target {
@@ -116,7 +146,7 @@ pub(crate) enum Command {
         extent: adv_gpu::Extent,
     },
     ModernTransfer(Box<super::modern::ModernTransfer>),
-    Complete(std::sync::mpsc::Sender<()>, Option<adv_sync::WakeEvent>),
+    Complete(Completion),
     Timestamp(super::modern::QuerySlot),
     ReadQuery {
         slot: super::modern::QuerySlot,
@@ -529,9 +559,11 @@ impl Producer {
         let mut state = self.shared.state.lock().unwrap();
         let next = state.free.pop().unwrap_or_default();
         let full = std::mem::replace(&mut self.chunk, next);
-        state.full.push_back(full);
-        if state.idle {
-            self.shared.work.notify_one();
+        if !state.consumer_closed {
+            state.full.push_back(full);
+            if state.idle {
+                self.shared.work.notify_one();
+            }
         }
         drop(state);
         self.small = None;
@@ -615,7 +647,13 @@ impl Consumer {
 
 impl Drop for Consumer {
     fn drop(&mut self) {
-        self.shared.state.lock().unwrap().consumer_closed = true;
+        let mut state = self.shared.state.lock().unwrap();
+        state.consumer_closed = true;
+        // Disconnect queued completions outside the lock, even while the
+        // producer still owns the stream and waits for a readback.
+        let pending = std::mem::take(&mut state.full);
+        drop(state);
+        drop(pending);
         self.shared.retired.notify_all();
     }
 }
@@ -727,6 +765,22 @@ impl Consumer {
 #[cfg(test)]
 mod wake_tests {
     use super::*;
+    // spec: GFX-REC-7 PROC-MACH-2
+    #[test]
+    fn canceled_completion_wakes_the_host_with_a_disconnected_fence() {
+        let wake = adv_sync::WakeEvent::new().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let completion = Completion::new(send, Some(wake.clone()));
+        let callback: Box<dyn FnOnce() + Send> = Box::new(move || completion.finish());
+        let cancel = std::thread::spawn(move || drop(callback));
+        assert!(wake.wait(Some(std::time::Duration::from_secs(10))).unwrap());
+        assert_eq!(
+            receive.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        cancel.join().unwrap();
+    }
+
     #[test]
     fn pokes_coalesce_and_wake_an_idle_consumer_without_a_chunk() {
         let shared = Arc::new(Shared::default());
@@ -764,8 +818,9 @@ mod wake_tests {
         assert_eq!(wake.captures().len(), 1);
     }
 
+    // spec: GFX-REC-7 PROC-MACH-2
     #[test]
-    fn consumer_drop_unblocks_full_ring_reserve_with_device_lost() {
+    fn consumer_drop_cancels_completions_and_unblocks_full_ring_reserve() {
         let (device, _queue) = match adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
             software: !cfg!(any(target_vendor = "apple", target_os = "android")),
             ..Default::default()
@@ -776,8 +831,20 @@ mod wake_tests {
         let (mut producer, consumer) = channel(device.ring(64 << 10).unwrap());
         let gate = producer.gate();
         assert!(!gate.consumer_closed());
+        let mut fence = || {
+            let (send, receive) = std::sync::mpsc::channel();
+            producer.push(Command::Complete(Completion::new(send, None)));
+            receive
+        };
+        let queued = fence();
         drop(consumer);
         assert!(gate.consumer_closed());
+        for completion in [queued, fence()] {
+            assert_eq!(
+                completion.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+        }
         // Larger than ring capacity triggers Error::Busy -> consumer_closed -> DeviceLost.
         let result = producer.bytes(128 << 10, 4, |_| {});
         assert!(matches!(result, Err(adv_gpu::Error::DeviceLost(_))));

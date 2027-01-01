@@ -649,17 +649,10 @@ impl State {
             }
 
             Command::ModernTransfer(transfer) => self.transfer(*transfer),
-            Command::Complete(send, wake) => {
+            Command::Complete(completion) => {
                 let token = self.submit(None)?;
-                self.queue.on_complete(
-                    token,
-                    Box::new(move || {
-                        let _ = send.send(());
-                        if let Some(wake) = wake {
-                            wake.signal();
-                        }
-                    }),
-                );
+                self.queue
+                    .on_complete(token, Box::new(move || completion.finish()));
             }
             Command::Timestamp(slot) => self.timestamp(slot)?,
             Command::ReadQuery {

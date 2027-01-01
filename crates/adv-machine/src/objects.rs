@@ -253,7 +253,11 @@ impl Objects {
     pub(crate) fn mark_changed(&self, handle: Handle, priority: crate::WakePriority) {
         if let Some(id) = self.object_id(handle) {
             self.generation.set(self.generation.get().wrapping_add(1));
-            let _ = self.changed.send((id, priority));
+            // Standalone schedulers acquire directly. Only registered Sys
+            // waiters need a queued change, and registration polls immediately.
+            if !self.entries[&id].waiters.is_empty() {
+                let _ = self.changed.send((id, priority));
+            }
         }
     }
 
@@ -326,15 +330,44 @@ impl Objects {
         }
     }
 
-    pub(crate) fn context_finished(&mut self, context: crate::CtxId) {
+    fn sync_context_objects(&mut self) {
         while let Some(id) = self.dirty_context_index.pop() {
             self.sync_context_index(id);
         }
+    }
+
+    pub(crate) fn context_finished(&mut self, context: crate::CtxId) {
+        self.sync_context_objects();
         if let Some(ids) = self.context_objects.get(&context) {
             for &id in ids {
                 let _ = self.changed.send((id, crate::WakePriority::Normal));
             }
         }
+    }
+
+    /// Standalone schedulers reuse context slots and have no retired
+    /// contexts for the next mutex acquisition to consult. Return whether
+    /// releasing the locks can make a pending call ready.
+    pub fn abandon_mutexes(&mut self, context: crate::CtxId) -> bool {
+        self.sync_context_objects();
+        let mut released = false;
+        if let Some(ids) = self.context_objects.get_mut(&context) {
+            ids.retain(|id| {
+                let entry = self.entries.get_mut(id).unwrap();
+                let Object::Mutex { owner, recursion } = &mut entry.value else {
+                    return true;
+                };
+                *owner = None;
+                *recursion = 0;
+                entry.indexed_context = None;
+                released = true;
+                false
+            });
+            if ids.is_empty() {
+                self.context_objects.remove(&context);
+            }
+        }
+        released
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -1113,6 +1146,21 @@ mod tests {
         assert!(objects.release(wrong).is_none());
         assert!(!objects.bind_alias(Namespace::DEFAULT, 0x104, wrong));
         assert_eq!(objects.strong_count(id), Some(1));
+    }
+
+    // spec: PROC-MACH-10 PROC-CLOCK-7
+    #[test]
+    fn standalone_signals_change_generation_without_queueing_notifications() {
+        let mut services = crate::Services::new(crate::Clock::virtual_time());
+        let event = services.objects.insert(Object::Event {
+            manual_reset: true,
+            signaled: false,
+        });
+        let before = services.poll_generation();
+        assert!(services.set_event(event));
+        assert_ne!(services.poll_generation(), before);
+        assert!(services.try_acquire(0, event));
+        assert!(services.objects.changes.try_recv().is_err());
     }
 
     #[test]

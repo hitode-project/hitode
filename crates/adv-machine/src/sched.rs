@@ -525,7 +525,9 @@ pub(crate) fn poll_object(
             s
         }
         Some(Object::Mutex { owner, recursion }) => {
-            let s = owner.is_none_or(|o| o == waiter || contexts[o as usize].is_done());
+            let s = owner.is_none_or(|o| {
+                o == waiter || contexts.get(o as usize).is_some_and(Context::is_done)
+            });
             if s && consume {
                 if *owner != Some(waiter) {
                     *recursion = 0;
@@ -573,7 +575,7 @@ pub(crate) fn poll_objects(
 ) -> Option<WakeReason> {
     let abandoned = |objects: &Objects, handle| {
         matches!(objects.get(handle), Some(Object::Mutex { owner: Some(owner), .. })
-            if *owner != waiter && contexts[*owner as usize].is_done())
+            if *owner != waiter && contexts.get(*owner as usize).is_some_and(Context::is_done))
     };
     if all {
         let mut identities = std::collections::HashSet::new();

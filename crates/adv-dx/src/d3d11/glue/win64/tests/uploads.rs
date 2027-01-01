@@ -166,6 +166,176 @@ fn staging(desc: D3D11_TEXTURE2D_DESC) -> D3D11_TEXTURE2D_DESC {
     }
 }
 
+// Gate a real copy's notification independently of GPU speed. Only the
+// submission callback has the wake, so worker admission cannot satisfy it.
+fn parked_map(
+    f: &mut Fixture,
+    source: u64,
+    dest: u64,
+) -> (
+    u32,
+    adv_machine::ServiceContinuation,
+    std::sync::mpsc::Sender<()>,
+) {
+    use adv_machine::Wait;
+    let wake = adv_sync::WakeEvent::new().unwrap();
+    let state = f.guest.ext.get_mut::<State>();
+    let table = state.table;
+    state.execution.as_mut().unwrap().wake = Some(wake.clone());
+    assert_eq!(f.on(f.context, "CopyResource", args![dest, source]), 0);
+    let object = table
+        .get_mut(&mut f.guest.services.objects, dest as u32)
+        .unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let fence = object
+        .pending()
+        .get_mut(&0)
+        .unwrap()
+        .ready
+        .replace(receive)
+        .unwrap();
+    f.guest.put(OUT, [JUNK; 2]);
+    let args = args![f.context, dest, 0u32, 1u32, 0u32, OUT];
+    let outcome = f
+        .guest
+        .outcome("d3d11.dll", "ID3D11DeviceContext2::Map", args);
+    let Some(ServiceOutcome::Block {
+        wait: Wait::Object {
+            handle,
+            deadline: None,
+        },
+        then,
+        allow_time_skip: false,
+    }) = outcome
+    else {
+        panic!("pending Map must park its caller");
+    };
+    assert!(wake.wait(Some(std::time::Duration::from_secs(10))).unwrap());
+    fence.try_recv().unwrap();
+    assert!(!pump_map(&mut f.guest));
+    assert!(!f.guest.services.try_acquire(0, handle));
+    assert_eq!(f.guest.get::<[u64; 2]>(OUT), [JUNK; 2]);
+    (handle, then, send)
+}
+
+fn pump_map(guest: &mut Guest) -> bool {
+    crate::d3d11::pump64(&mut guest.vm, &mut guest.services, &mut guest.ext, 1).unwrap()
+}
+
+fn resume_map(guest: &mut Guest, handle: u32, then: adv_machine::ServiceContinuation) -> u32 {
+    use adv_machine::{Resume, WakeReason};
+    assert!(pump_map(guest));
+    assert!(!pump_map(guest));
+    assert!(guest.services.try_acquire(0, handle));
+    let result = then(&mut guest.env(), Resume::Woke(WakeReason::Signaled));
+    assert!(crate::win64::settle(guest, result).is_none());
+    assert!(guest.services.objects.get(handle).is_none());
+    guest.state.regs[adv_abi::guest::ms_x64::Gpr::Rax as usize] as u32
+}
+
+// spec: GFX-REC-7 GFX-REC-8
+#[test]
+fn staging_map_resumes_on_its_fence_and_publishes_once() {
+    let mut f = fixture();
+    let source = f.create("CreateTexture2D", image(2));
+    let dest = f.create("CreateTexture2D", staging(image(2)));
+    let lock = device::state(&f.guest.env(), f.device as u32)
+        .ok()
+        .unwrap()
+        .thread_lock;
+    #[cfg(feature = "d3d9-counters")]
+    let before = gpu::traffic(&f.guest.ext).unwrap();
+    f.guest.put(WORDS, [1u32, 2, 3, 4]);
+    let update = args![source, 0u32, 0u64, WORDS, 8u32, 0u32];
+    assert_eq!(f.on(f.context, "UpdateSubresource", update), 0);
+    let (event, then, send) = parked_map(&mut f, source, dest);
+    assert!(f.guest.ext.get::<State>().current_context.is_none());
+    let context = f.context;
+    f.guest.within(|guest| {
+        let name = "ID3D11DeviceContext2::Map";
+        let probe = args![context, dest, 0u32, 1u32, 0x100000u32, OUT];
+        assert_eq!(guest.call("d3d11.dll", name, probe), 0x887a000a);
+        let invalid = args![context, dest, 0u32, 2u32, 0u32, OUT];
+        assert_eq!(guest.call("d3d11.dll", name, invalid), INVALID);
+    });
+    assert!(f.guest.services.try_acquire(1, lock));
+    send.send(()).unwrap();
+    assert!(!pump_map(&mut f.guest));
+    assert!(!f.guest.services.try_acquire(0, lock));
+    assert!(f.guest.services.objects.abandon_mutexes(1));
+    assert!(f.guest.services.try_acquire(1, lock));
+    assert!(!pump_map(&mut f.guest));
+    f.guest.services.release_mutex(lock);
+    assert_eq!(resume_map(&mut f.guest, event, then), 0);
+    let mapped = f.guest.get::<Mapped>(OUT);
+    assert_eq!(f.guest.words(mapped.data, 2), [1, 2]);
+    assert_eq!(
+        f.guest.words(mapped.data + u64::from(mapped.row_pitch), 2),
+        [3, 4]
+    );
+    #[cfg(feature = "d3d9-counters")]
+    {
+        let after = gpu::traffic(&f.guest.ext).unwrap();
+        assert_eq!(after.submissions - before.submissions, 1);
+        assert_eq!(after.readback_bytes - before.readback_bytes, 16);
+        assert_eq!(gpu::frame_counters(&f.guest.ext).unwrap().maps, 1);
+    }
+}
+
+// spec: GFX-REC-7
+#[test]
+fn staging_map_rechecks_a_copy_replaced_after_wakeup() {
+    use adv_machine::{Resume, WakeReason};
+    let mut f = fixture();
+    let source = f.create("CreateTexture2D", image(2));
+    let dest = f.create("CreateTexture2D", staging(image(2)));
+    let (event, then, send) = parked_map(&mut f, source, dest);
+    send.send(()).unwrap();
+    assert!(pump_map(&mut f.guest));
+    assert!(f.guest.services.try_acquire(0, event));
+    let waiter = f.guest.state.clone();
+    f.guest.put(WORDS, [9u32, 8, 7, 6]);
+    let update = args![source, 0u32, 0u64, WORDS, 8u32, 0u32];
+    assert_eq!(f.on(f.context, "UpdateSubresource", update), 0);
+    let (_, other, send) = parked_map(&mut f, source, dest);
+    drop(other);
+    f.guest.state = waiter;
+    let resumed = then(&mut f.guest.env(), Resume::Woke(WakeReason::Signaled));
+    let ServiceOutcome::Block { then, .. } = resumed else {
+        panic!("the later copy is pending");
+    };
+    assert!(!f.guest.services.try_acquire(0, event));
+    send.send(()).unwrap();
+    assert_eq!(resume_map(&mut f.guest, event, then), 0);
+    assert_eq!(f.guest.words(f.guest.get::<Mapped>(OUT).data, 2), [9, 8]);
+}
+
+// spec: GFX-REC-7 GFX-RES-1
+#[test]
+fn staging_map_rechecks_lifetime_and_access_and_reaps_abandoned_waits() {
+    let mut f = fixture();
+    let source = f.create("CreateTexture2D", image(2));
+    let dest = f.create("CreateTexture2D", staging(image(2)));
+    let (event, then, send) = parked_map(&mut f, source, dest);
+    drop(then);
+    assert!(!pump_map(&mut f.guest));
+    assert!(f.guest.services.objects.get(event).is_none());
+    send.send(()).unwrap();
+    let (event, then, send) = parked_map(&mut f, source, dest);
+    drop(send);
+    assert_eq!(resume_map(&mut f.guest, event, then), 0x887a0005);
+    let (event, then, send) = parked_map(&mut f, source, dest);
+    f.guest
+        .within(|guest| assert_eq!(guest.method(dest, 2, &[]), 0));
+    assert!(send.send(()).is_err());
+    assert_eq!(resume_map(&mut f.guest, event, then), INVALID);
+    let dest = f.create("CreateTexture2D", staging(image(2)));
+    let (event, then, send) = parked_map(&mut f, source, dest);
+    f.guest.vm.memory.unmap(DATA, 4096).unwrap();
+    send.send(()).unwrap();
+    assert_eq!(resume_map(&mut f.guest, event, then), INVALID);
+}
+
 // spec: GFX-RES-1
 #[test]
 fn updates_read_only_the_rows_they_name() {

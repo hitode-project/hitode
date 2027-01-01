@@ -1095,6 +1095,77 @@ fn guest_staging_write_uploads_before_the_recorded_copy() {
     }
 }
 
+// spec: GFX-REC-7 PROC-MACH-5
+#[test]
+fn staging_map_lets_another_guest_run_before_completion() {
+    let mut machine = machine();
+    let mut execution = gpu::Execution::new(Gpu::request(SOFTWARE_ADAPTER).unwrap());
+    execution.wake = Some(adv_sync::WakeEvent::new().unwrap());
+    machine.ext.get_mut::<State>().execution = Some(execution);
+    let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
+    let source = texture(&mut machine, device, 0, Bind::SHADER, 0, 0, 2);
+    let staging = texture(&mut machine, device, 3, 0, 0x20000, 0, 2);
+    assert_eq!(method(&mut machine, context, 47, &[staging, source]), 0);
+    let table = machine.ext.get::<State>().table;
+    let object = table.get_mut(&mut machine.sys.objects, staging).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let fence = object
+        .pending()
+        .get_mut(&0)
+        .unwrap()
+        .ready
+        .replace(receive)
+        .unwrap();
+
+    let exit = machine.resolve_import("fixture", "exit").unwrap();
+    let map = machine
+        .resolve_import(DLL, "ID3D11DeviceContext2::Map")
+        .unwrap();
+    let mut caller = Asm::new(CODE);
+    for arg in [INIT, 0, 1, 0, staging, context] {
+        caller.push_imm(arg);
+    }
+    caller.call(map).mov_mem_eax(RESULT).call(exit).hlt();
+    machine.cpu.write(CODE, &caller.bytes).unwrap();
+    write_value(&mut machine, RESULT, u32::MAX);
+    machine.spawn("Map", CODE, &[], 65536).unwrap();
+    assert!(matches!(
+        machine.run(),
+        RunResult::Idle {
+            next_deadline: None
+        }
+    ));
+    let enter = machine
+        .resolve_import(DLL, "ID3D11Multithread::Enter")
+        .unwrap();
+    let pause = machine.resolve_import("fixture", "pause").unwrap();
+    let mut peer = Asm::new(CODE + 256);
+    peer.push_imm(device)
+        .call(enter)
+        .call(pause)
+        .call(exit)
+        .hlt();
+    machine.cpu.write(CODE + 256, &peer.bytes).unwrap();
+    let owner = machine.spawn("peer", CODE + 256, &[], 65536).unwrap();
+    assert!(matches!(machine.run(), RunResult::HostRequest));
+    assert_eq!(machine.cpu.read_u32(RESULT).unwrap(), u32::MAX);
+    fence.recv().unwrap();
+    send.send(()).unwrap();
+    assert!(!pump(&mut machine).unwrap());
+    assert!(matches!(
+        machine.run(),
+        RunResult::Idle {
+            next_deadline: None
+        }
+    ));
+    assert!(machine.sys.context(owner).is_done());
+    assert_eq!(machine.cpu.read_u32(RESULT).unwrap(), u32::MAX);
+    assert!(pump(&mut machine).unwrap());
+    assert!(matches!(machine.run(), RunResult::Exited(_)));
+    assert_eq!(machine.cpu.read_u32(RESULT).unwrap(), 0);
+    assert_ne!(machine.cpu.read_u32(INIT).unwrap(), 0);
+}
+
 // spec: GFX-REC-7
 #[test]
 fn staging_snapshot_preserves_padding_and_feeds_gpu_copies_before_and_after_map() {

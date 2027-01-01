@@ -1,22 +1,12 @@
 //! Microsoft x64 entries for `ID3D11DeviceContext2`.
 use super::super::win64::{
-    Interfaces, Output, add_ref, array, check_write, get_private, interfaces, optional,
-    output_array, query, read, reference_array, related, release, retire64, set_private,
-    set_private_interface, write,
+    Interfaces, Output, add_ref, array, get_private, interfaces, optional, output_array, query,
+    read, reference_array, related, release, retire64, set_private, set_private_interface, write,
 };
 use super::{bindings, *};
 use crate::win64::{Call, Entry, Interface, entries};
 use adv_abi::guest::GuestPtr64;
 use adv_abi::types::D3D11_BOX;
-
-/// `D3D11_MAPPED_SUBRESOURCE` in 64-bit layout.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MappedSubresource64 {
-    data: u64,
-    row_pitch: u32,
-    depth_pitch: u32,
-}
 
 pub(in crate::d3d11::glue) fn lookup(name: &str) -> Option<Entry> {
     match name {
@@ -983,60 +973,10 @@ fn map_resource(
         GuestPtr64<MappedSubresource64>,
     ),
 ) -> ServiceOutcome {
-    super::call((|| {
-        if bindings::owned(&call.env(), context.0, resource.0).is_none() {
-            return Err(Error::InvalidArgument);
-        }
-        check_write(call, out)?;
-        let mapped = {
-            let env = &mut call.env();
-            if is_recording(env, context.0) {
-                #[cfg(feature = "gpu")]
-                {
-                    deferred::map_resource(env, context.0, resource.0, subresource, mode, flags)
-                        .inspect(|_| {
-                            #[cfg(feature = "d3d9-counters")]
-                            gpu::count_map(env.ext, false);
-                        })
-                }
-                #[cfg(not(feature = "gpu"))]
-                Err(Error::InvalidArgument)
-            } else {
-                #[cfg(feature = "gpu")]
-                {
-                    with_context(env, context.0, |env| {
-                        map_subresource(env, resource.0, subresource, mode, flags)
-                    })
-                }
-                #[cfg(not(feature = "gpu"))]
-                map_subresource(env, resource.0, subresource, mode, flags)
-            }
-        };
-        match mapped {
-            Ok(mapped) => write(
-                call,
-                out,
-                MappedSubresource64 {
-                    data: mapped.data,
-                    row_pitch: mapped.row_pitch,
-                    depth_pitch: mapped.depth_pitch,
-                },
-            ),
-            Err(Error::Object(ObjectError::Exhausted)) => {
-                let _ = write(
-                    call,
-                    out,
-                    MappedSubresource64 {
-                        data: 0,
-                        row_pitch: 0,
-                        depth_pitch: 0,
-                    },
-                );
-                Err(Error::Object(ObjectError::Exhausted))
-            }
-            Err(error) => Err(error),
-        }
-    })())
+    let env = &mut call.env();
+    with_context(env, context.0, |env| {
+        map_context(env, resource.0, subresource, mode, flags, out.addr())
+    })
 }
 
 fn unmap_resource(

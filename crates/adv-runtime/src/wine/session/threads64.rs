@@ -240,6 +240,10 @@ impl Session64 {
         slot.signal_wait = false;
         // A DirectX call that waits ends here with all it holds.
         slot.state = State64::Exited;
+        if self.host.services.objects.abandon_mutexes(id as u32) {
+            // A kill signal can arrive after this turn's DirectX pump.
+            self.wake.notify();
+        }
         slot.suspended = None;
         slot.unix.clear();
         slot.callbacks.clear();

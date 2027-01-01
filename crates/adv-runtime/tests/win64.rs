@@ -1873,6 +1873,13 @@ mod launch {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn wine_loader_runs_native_threads_messages_and_directx() {
+        isolated("launch::wine_loader_child");
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn wine_loader_child() {
         use adv_runtime::wine::session::SessionOptions;
         use std::path::Path;
         let Some((dist, rva)) = native_wine() else {

@@ -1044,7 +1044,9 @@ impl Gpu {
         self.execution.worker.push_boundary(
             super::record::WorkerItem::TransferImage {
                 facade: self.facade_id,
-                command: Box::new(super::stream::Command::Complete(send, wake)),
+                command: Box::new(super::stream::Command::Complete(
+                    super::stream::Completion::new(send, wake),
+                )),
             },
             0,
         );

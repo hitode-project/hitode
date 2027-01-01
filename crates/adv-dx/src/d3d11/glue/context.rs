@@ -957,32 +957,84 @@ fn so_get_targets(env: &mut Env<'_>) -> Outcome {
     })
 }
 
+/// `D3D11_MAPPED_SUBRESOURCE` in 64-bit layout.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MappedSubresource64 {
+    data: u64,
+    row_pitch: u32,
+    depth_pitch: u32,
+}
+
 fn map_resource(env: &mut Env<'_>) -> Outcome {
     let [pointer, subresource, mode, flags, out] =
         std::array::from_fn(|index| env.arg(index as u32 + 1));
-    on_context(env, |env, _context| {
-        call((|| {
-            if owned(env, pointer).is_none() {
-                return Err(Error::InvalidArgument);
-            }
-            writable::<D3D11_MAPPED_SUBRESOURCE>(env, out)?;
-            let mapped = if is_deferred(env) {
-                #[cfg(feature = "gpu")]
-                {
-                    let mapped =
-                        deferred::map_resource(env, _context, pointer, subresource, mode, flags)?;
+    on_context(env, |env, _| {
+        map_context(env, pointer, subresource, mode, flags, u64::from(out))
+    })
+}
+
+fn map_context(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    subresource: u32,
+    mode: u32,
+    flags: u32,
+    out: u64,
+) -> ServiceOutcome {
+    let wide = env.is_64();
+    let size = if wide {
+        size_of::<MappedSubresource64>()
+    } else {
+        size_of::<D3D11_MAPPED_SUBRESOURCE>()
+    };
+    if owned(env, pointer).is_none() || out == 0 || !env.mem().accessible(out, size, Prot::WRITE) {
+        return call(Err(Error::InvalidArgument));
+    }
+    let mapped = if is_deferred(env) {
+        #[cfg(feature = "gpu")]
+        {
+            deferred::map_resource(env, current_id(env), pointer, subresource, mode, flags).inspect(
+                |_| {
                     #[cfg(feature = "d3d9-counters")]
                     gpu::count_map(env.ext, false);
-                    mapped
-                }
-                #[cfg(not(feature = "gpu"))]
-                return Err(Error::InvalidArgument);
-            } else {
-                map_subresource(env, pointer, subresource, mode, flags)?
+                },
+            )
+        }
+        #[cfg(not(feature = "gpu"))]
+        Err(Error::InvalidArgument)
+    } else {
+        map_subresource_inner(env, pointer, subresource, mode, flags, true)
+    };
+    match mapped {
+        Ok(mapped) if wide => {
+            let mapped = MappedSubresource64 {
+                data: mapped.data,
+                row_pitch: mapped.row_pitch,
+                depth_pitch: mapped.depth_pitch,
             };
-            write(env, out, mapped.to_win32())
-        })())
-    })
+            call(
+                env.mem_mut()
+                    .write(out, bytemuck::bytes_of(&mapped))
+                    .map_err(|_| Error::InvalidArgument),
+            )
+        }
+        Ok(mapped) => call(write(env, out as u32, mapped.to_win32())),
+        #[cfg(feature = "gpu")]
+        Err(Error::Map(map::Error::StillDrawing)) if flags == 0 => {
+            gpu::wait_for_map(env, pointer, subresource, move |env| {
+                map_context(env, pointer, subresource, mode, flags, out)
+            })
+        }
+        Err(error) => {
+            if wide && matches!(error, Error::Object(ObjectError::Exhausted)) {
+                let _ = env
+                    .mem_mut()
+                    .write(out, &[0; size_of::<MappedSubresource64>()]);
+            }
+            call(Err(error))
+        }
+    }
 }
 
 pub(super) fn map_subresource(
@@ -992,6 +1044,17 @@ pub(super) fn map_subresource(
     mode: u32,
     flags: u32,
 ) -> Result<map::MappedSubresource, Error> {
+    map_subresource_inner(env, pointer, subresource, mode, flags, false)
+}
+
+fn map_subresource_inner(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    subresource: u32,
+    mode: u32,
+    flags: u32,
+    suspend: bool,
+) -> Result<map::MappedSubresource, Error> {
     let table = table(env);
     let resource = ops::object(env, table, pointer)?
         .resource()
@@ -999,14 +1062,14 @@ pub(super) fn map_subresource(
     let request = map::Map::admit(resource, subresource, mode, flags)?;
     #[cfg(feature = "gpu")]
     if let map::Map::Staging { access, wait } = request
-        && let Some(mapped) = gpu::map_staging(env, pointer, subresource, access, wait)?
+        && let Some(mapped) = gpu::map_staging(env, pointer, subresource, access, wait, suspend)?
     {
         #[cfg(feature = "d3d9-counters")]
         gpu::count_map(env.ext, false);
         return Ok(mapped);
     }
     #[cfg(not(feature = "gpu"))]
-    let _ = request;
+    let _ = (request, suspend);
     #[cfg(feature = "gpu")]
     let text = gpu::shadow_text(env, pointer, subresource);
     let object = table.get_mut(&mut env.services.objects, pointer).unwrap();

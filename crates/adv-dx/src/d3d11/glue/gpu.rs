@@ -36,6 +36,7 @@ pub(super) use queries::{
 };
 use std::{
     collections::btree_map::Entry,
+    rc::Rc,
     sync::{Arc, mpsc::TryRecvError},
 };
 
@@ -44,6 +45,7 @@ pub(super) struct Execution {
     pub(super) wake: Option<adv_sync::WakeEvent>,
     events: Vec<(u32, std::sync::mpsc::Receiver<()>)>,
     present_waits: Vec<PresentWait>,
+    map_waits: Vec<Rc<MapWait>>,
     pub(super) recording: Recording,
     active_queries: BTreeMap<(u64, u64), u32>,
     zero_constants: Option<UniformWindow>,
@@ -80,6 +82,7 @@ impl Execution {
             wake: None,
             events: Vec::new(),
             present_waits: Vec::new(),
+            map_waits: Vec::new(),
             recording: Recording::default(),
             active_queries: BTreeMap::new(),
             zero_constants: None,
@@ -173,6 +176,37 @@ impl Execution {
         if buffer.desc().size <= MAX_CACHED_READBACK && self.readback_pool.len() < 4 {
             self.readback_pool.push(buffer);
         }
+    }
+
+    pub(super) fn ready_maps(
+        &mut self,
+        table: Table,
+        objects: &mut adv_machine::Objects,
+        contexts: &[adv_machine::sched::Context],
+    ) -> smallvec::SmallVec<[u32; 1]> {
+        let mut ready = smallvec::SmallVec::new();
+        if self.map_waits.is_empty() {
+            return ready;
+        }
+        self.map_waits.retain(|wait| {
+            // An exited thread drops its continuation without resuming.
+            if Rc::strong_count(wait) == 1 {
+                objects.close(wait.event);
+                return false;
+            }
+            if matches!(
+                objects.get(wait.event),
+                Some(WaitObject::Event {
+                    signaled: false,
+                    ..
+                })
+            ) && !matches!(wait.ready(table, objects, contexts), Ok(false))
+            {
+                ready.push(wait.event);
+            }
+            true
+        });
+        ready
     }
 
     pub(super) fn wake_presents(&mut self, sys: &mut adv_machine::Sys) -> bool {
@@ -558,6 +592,140 @@ pub(super) fn unmap_buffer(
     Ok(())
 }
 
+// The copy and its fence stay with the resource. A Map has no effects until
+// it can publish in one turn, so overlapping calls can run before it.
+struct MapWait {
+    event: u32,
+    thread: adv_machine::CtxId,
+    abandoned: std::cell::Cell<Option<adv_machine::CtxId>>,
+    context: u32,
+    pointer: u32,
+    subresource: u32,
+    context_key: (u64, u64),
+    resource_key: (u64, u64),
+}
+
+impl MapWait {
+    fn ready(
+        &self,
+        table: Table,
+        objects: &mut adv_machine::Objects,
+        contexts: &[adv_machine::sched::Context],
+    ) -> Result<bool, Error> {
+        if table.key(objects, self.context) != Some(self.context_key)
+            || table.key(objects, self.pointer) != Some(self.resource_key)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let state = table
+            .get(objects, self.context)
+            .and_then(Object::device)
+            .and_then(|device| table.get(objects, device))
+            .and_then(Object::device_state)
+            .ok_or(Error::InvalidArgument)?;
+        if state.multithreaded
+            && let Some(WaitObject::Mutex {
+                owner: Some(owner), ..
+            }) = objects.get(state.thread_lock)
+            && *owner != self.thread
+            && self.abandoned.get() != Some(*owner)
+        {
+            // Win32 keeps retired contexts and their mutex owner IDs. Remember
+            // that specific ID for the continuation, which has no context list.
+            if !contexts.get(*owner as usize).is_some_and(|c| c.is_done()) {
+                return Ok(false);
+            }
+            self.abandoned.set(Some(*owner));
+        }
+        let object = table.get_mut(objects, self.pointer).unwrap();
+        if let Some(pending) = object.pending().get_mut(&self.subresource)
+            && pending.readback.is_some()
+        {
+            match pending.wait(false) {
+                Err(Error::Map(map::Error::StillDrawing)) => return Ok(false),
+                result => result?,
+            }
+        }
+        Ok(true)
+    }
+
+    fn block(
+        self: Rc<Self>,
+        then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+    ) -> ServiceOutcome {
+        ServiceOutcome::block(
+            Wait::Object {
+                handle: self.event,
+                deadline: None,
+            },
+            move |env, _| {
+                let table = table(env);
+                // The lock or the pending copy may have changed after the grant.
+                let ready = self.ready(table, &mut env.services.objects, &[]);
+                if matches!(ready, Ok(false)) {
+                    env.services.reset_event(self.event);
+                    return self.block(then);
+                }
+                env.services.objects.close(self.event);
+                let Ok(execution) = execution(env.ext) else {
+                    return call(Err(Error::Device));
+                };
+                execution.map_waits.retain(|w| w.event != self.event);
+                if let Err(error) = ready.and_then(|_| execution.gpu.check().map_err(Error::from)) {
+                    return call(Err(error));
+                }
+                with_context(env, self.context, then)
+            },
+        )
+    }
+}
+
+pub(super) fn wait_for_map(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    subresource: u32,
+    then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    let table = table(env);
+    let context = context::current_id(env);
+    let Ok(device) = device_state(env) else {
+        return call(Err(Error::InvalidArgument));
+    };
+    // Enter spans guest calls. Do not introduce a scheduling point inside
+    // the caller's explicit critical section.
+    let entered = matches!(env.services.objects.get(device.thread_lock),
+        Some(WaitObject::Mutex { owner: Some(owner), .. }) if *owner == env.context);
+    let objects = &mut env.services.objects;
+    let event = if entered {
+        0
+    } else {
+        objects.insert(WaitObject::Event {
+            manual_reset: true,
+            signaled: false,
+        })
+    };
+    if event == 0 {
+        let object = table.get_mut(objects, pointer).unwrap();
+        if let Err(error) = object.pending().get_mut(&subresource).unwrap().wait(true) {
+            return call(Err(error));
+        }
+        return then(env);
+    }
+    let wait = Rc::new(MapWait {
+        event,
+        thread: env.context,
+        abandoned: Default::default(),
+        context,
+        pointer,
+        subresource,
+        context_key: table.key(objects, context).unwrap(),
+        resource_key: table.key(objects, pointer).unwrap(),
+    });
+    let execution = env.ext.get_mut::<State>().execution.as_mut().unwrap();
+    execution.map_waits.push(wait.clone());
+    wait.block(then)
+}
+
 impl PendingStaging {
     pub(super) fn wait(&mut self, wait: bool) -> Result<(), Error> {
         let Some(completion) = &self.ready else {
@@ -612,6 +780,7 @@ pub(super) fn map_staging(
     subresource: u32,
     access: map::Access,
     wait: bool,
+    suspend: bool,
 ) -> Result<Option<map::MappedSubresource>, Error> {
     let table = table(env);
     let object = table.get_mut(&mut env.services.objects, pointer).unwrap();
@@ -626,7 +795,8 @@ pub(super) fn map_staging(
     if entry.readback.is_none() && wait {
         return Ok(None);
     }
-    entry.wait(wait)?;
+    let block_host = wait && (!suspend || execution(env.ext)?.wake.is_none());
+    entry.wait(block_host)?;
     let Some(rb) = &entry.readback else {
         pending.remove();
         return Ok(None);
@@ -1354,7 +1524,9 @@ impl Location {
         env: &mut ServiceEnv<'_>,
         readback: Option<PreReadback>,
     ) -> Result<(), Error> {
-        let completion = execution(env.ext)?.gpu.completion()?;
+        let execution = execution(env.ext)?;
+        let wake = readback.as_ref().and_then(|_| execution.wake.clone());
+        let completion = execution.gpu.completion_with_wake(wake)?;
         table(env)
             .get_mut(&mut env.services.objects, self.pointer)
             .unwrap()

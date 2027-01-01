@@ -1093,6 +1093,13 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<bool, String> {
     execution.poll().map_err(|error| error.to_string())?;
     let ready = execution.completed_events();
     let mut progress = execution.wake_presents(&mut machine.sys);
+    for event in execution.ready_maps(
+        state.table,
+        &mut machine.sys.services.objects,
+        &machine.sys.contexts,
+    ) {
+        progress |= machine.sys.set_event(event);
+    }
     let signal = state.signal_event;
     let mut env = Env {
         context: machine.sys.current,
@@ -1123,6 +1130,9 @@ pub fn pump64(
     execution.poll().map_err(|error| error.to_string())?;
     let ready = execution.completed_events();
     let mut progress = execution.wake_presents_services(services);
+    for event in execution.ready_maps(state.table, &mut services.objects, &[]) {
+        progress |= services.set_event(event);
+    }
     let signal = state.signal_event;
     let mut env = ServiceEnv {
         context,

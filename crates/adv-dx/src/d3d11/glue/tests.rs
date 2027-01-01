@@ -29,6 +29,9 @@ pub(super) fn machine_with_limits(limits: adv_machine::ObjectLimits) -> Machine<
     #[cfg(feature = "gpu")]
     {
         crate::ddraw::register(&mut registry);
+        registry.add("fixture", "pause", Conv::Stdcall { argc: 0 }, |_| {
+            Outcome::host_request(|_| Outcome::Return(0))
+        });
         registry.add("fixture", "alt_enter", Conv::Stdcall { argc: 1 }, |env| {
             Outcome::Return(u32::from(crate::dxgi::alt_enter(env, env.arg(0))))
         });

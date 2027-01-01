@@ -154,6 +154,13 @@ A whole, single-slice copy to a CPU-readable staging texture with matching
 native layout can snapshot the source directly into a readback buffer.
 Map MUST wait for that copy or return DXGI_ERROR_WAS_STILL_DRAWING
 for DO_NOT_WAIT while it is pending. It MUST preserve guest row padding.
+When a GPU wake and a wait event are available, a blocking immediate-context
+Map parks only the calling guest thread. A caller holding the explicit
+multithread lock keeps its turn. Completion and cancellation of the GPU
+callback MUST both wake the host after publishing the result. On resume,
+Map rechecks object identities, output access and the latest copy before
+publishing. A protected context waits for a live lock owner to leave or
+exit. Cancelling a guest wait leaves the copy with the resource.
 A GPU read or partial write before Map uses that snapshot in queue order.
 After Map, the guest shadow supplies any image that missed the copy.
 
