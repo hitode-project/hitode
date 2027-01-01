@@ -91,7 +91,7 @@ python3 tools/dev.py down
 |---|---|
 | Mac | Use a smoke configuration name or `use mac --exe PATH`. Override Wine with `--wine PATH`. Omit `--headless` for a window. |
 | Android launcher | Run `doctor android` and `devices`. Select `use android --serial SERIAL --exe PATH` with an app-readable device path. Unlock the device and run `up`. With `--app` in place of `--exe`, start the game manually and `wait ready`. |
-| Android runner | Close the launcher. Select `use android --exe PATH --wine DIR` with app-readable paths, then `up --runner`. The runner keeps separate saves and prefix. Guest dialogs are logged only. |
+| Android runner | Close the launcher. Select `use android --exe PATH --wine DIR` with app-readable paths, then `up --runner`. The runner keeps separate saves and prefix. Guest dialogs appear as Android dialogs with text and buttons; text fields and lists need the launcher. |
 | Android headless | Use the same selection with absolute shell-readable paths and `up --headless`. Keep the same temporary directory across commands. Temporary prefix and data are removed on exit. |
 
 `up --binary PATH` reuses a matching runner or APK. On Android, uninstalling

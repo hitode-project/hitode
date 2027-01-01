@@ -16,6 +16,8 @@ adv-pe = { path = "../adv-pe" }
 adv-sync = { path = "../adv-sync" }
 adv-nt = { path = "../adv-nt" }
 adv-unix = { path = "../adv-unix" }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+memchr = "2"
 
 [dev-dependencies]
 adv-device = { path = "../adv-device", features = ["test-support"] }

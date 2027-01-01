@@ -1,17 +1,21 @@
-//! Whole-packet execution for the reviewed static Theora decoder ABI.
+//! Whole-packet execution for statically linked Theora decoders.
 use super::{
     Entry, Mode,
     ogg::{self, Packet, Source},
+    recognition::{Body, Image, unchanged},
     run_ahead::{self, RunAhead, Staging},
+    sandbox::Place,
+    theora_proof::{self, Build, Control as ControlFields, Creator, Fields, Function},
 };
 use adv_abi::{code_signature::ExecutableRange, library_signature::Family};
 use adv_cpu::backend::{Guest, GuestExt, Reg};
-use adv_device::theora::{Decoder, Frame, Output, RUN_AHEAD_DEPTH, Setup, State};
+use adv_device::theora::{Decoder, Frame, Legacy, Output, RUN_AHEAD_DEPTH, Setup, State};
 use adv_machine::{Conv, Env, Ext, HostFn, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Instant;
 
+/// A build reviewed before recognition compared behavior.
 const FAMILY: &str = include_str!("../../../../data/codec/theora-msvc-x86.txt");
 const MODULE: &str = "adv-theora";
 #[derive(Clone, Debug, Default)]
@@ -27,81 +31,118 @@ pub struct Stats {
     pub run_ahead: run_ahead::Stats,
     pub reason: Option<String>,
 }
-#[derive(Clone, Copy)]
-struct Layout {
-    info_bytes: u32,
-    init_bytes: u32,
-    info: u32,
-    ref_planes: u32,
-    ref_indices: u32,
-    plane_allocation: u32,
-    keyframe: u32,
-    current: u32,
-    granpos: u32,
-    frame_type: u32,
-    bias: u32,
-    pp_level: u32,
-    output: u32,
-    stripe: u32,
+/// How a library version stores its Huffman trees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Trees {
+    /// 16-bit words, since 1.2.
+    Packed,
+    /// Linked nodes, since 1.1.
+    Nodes,
+    /// Linked nodes with the bitstream's own tokens, in 1.0.
+    RawNodes,
 }
-impl Layout {
-    fn from_fields(fields: &BTreeMap<String, u32>) -> Result<Self, String> {
-        let get = |name: &str| {
-            fields
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("missing Theora layout field {name}"))
-        };
-        let layout = Self {
-            info_bytes: get("info_bytes")?,
-            init_bytes: get("init_bytes")?,
-            info: get("info")?,
-            ref_planes: get("ref_planes")?,
-            ref_indices: get("ref_indices")?,
-            plane_allocation: get("plane_allocation")?,
-            keyframe: get("keyframe")?,
-            current: get("current")?,
-            granpos: get("granpos")?,
-            frame_type: get("frame_type")?,
-            bias: get("bias")?,
-            pp_level: get("pp_level")?,
-            output: get("output")?,
-            stripe: get("stripe")?,
-        };
-        for (offset, size) in [
-            (layout.info, layout.info_bytes),
-            (layout.ref_planes, 48),
-            (layout.ref_indices, 24),
-            (layout.plane_allocation, 4),
-            (layout.keyframe, 8),
-            (layout.current, 8),
-            (layout.granpos, 8),
-            (layout.frame_type, 1),
-            (layout.bias, 1),
-            (layout.pp_level, 4),
-            (layout.output, 48),
-            (layout.stripe, 8),
-        ] {
-            if offset
-                .checked_add(size)
-                .is_none_or(|end| end > layout.init_bytes)
-            {
-                return Err("Theora layout field outside decoder header".into());
+
+/// The first internal token of each token in the bitstream, and how many of
+/// its extra bits select among the tokens that follow.
+const TOKENS: [(u8, u8); 32] = [
+    (15, 0),
+    (16, 0),
+    (17, 0),
+    (88, 2),
+    (80, 3),
+    (1, 0),
+    (0, 0),
+    (48, 3),
+    (14, 0),
+    (56, 0),
+    (57, 0),
+    (58, 0),
+    (59, 0),
+    (60, 1),
+    (62, 1),
+    (64, 1),
+    (66, 1),
+    (68, 2),
+    (72, 3),
+    (2, 1),
+    (4, 1),
+    (6, 1),
+    (8, 2),
+    (18, 1),
+    (20, 1),
+    (22, 1),
+    (24, 1),
+    (26, 1),
+    (32, 3),
+    (12, 1),
+    (28, 2),
+    (40, 3),
+];
+
+/// Bitstream tokens and their code lengths, in code order, as internal ones.
+pub(super) fn internal(codes: &[(u8, u8)]) -> Vec<(u8, u8)> {
+    codes
+        .iter()
+        .flat_map(|&(token, len)| {
+            let (first, extra) = TOKENS[usize::from(token)];
+            (0..1 << extra).map(move |n| (first + n, len + extra))
+        })
+        .collect()
+}
+
+/// `tokens`, whose codes share their first `depth` bits, by the next `bits`.
+/// A token with a shorter code would fill several; there must be none.
+pub(super) fn subtrees(
+    tokens: &[(u8, u8)],
+    depth: u8,
+    bits: u8,
+) -> impl Iterator<Item = &[(u8, u8)]> {
+    let level = depth + bits;
+    tokens.chunk_by({
+        // How much of the current subtree its tokens have filled, of 2^32.
+        let mut filled = 0u64;
+        move |&(_, len), _| {
+            filled += 1 << (32 - (len - level));
+            if filled == 1 << 32 {
+                filled = 0;
             }
+            filled != 0
         }
-        Ok(layout)
+    })
+}
+
+/// Tokens and their code lengths, in code order, as a packed tree.
+pub(super) fn pack(tokens: &[(u8, u8)]) -> Vec<i16> {
+    fn node(tokens: &[(u8, u8)], depth: u8, out: &mut Vec<i16>) -> i16 {
+        let at = out.len();
+        let bits = tokens.iter().map(|&(_, len)| len).min().unwrap() - depth;
+        out.push(i16::from(bits));
+        out.resize(at + 1 + (1 << bits), 0);
+        for (slot, children) in subtrees(tokens, depth, bits).enumerate() {
+            out[at + 1 + slot] = match *children {
+                [(token, _)] => -(i16::from(bits) << 8 | i16::from(token)),
+                _ => node(children, depth + bits, out),
+            };
+        }
+        at as i16
     }
+    let mut out = Vec::new();
+    if let [(token, 0)] = *tokens {
+        // Every code is this token, and takes no bits.
+        return vec![1, -i16::from(token), -i16::from(token)];
+    }
+    node(tokens, 0, &mut out);
+    out
 }
 
 struct Binding {
-    layout: Layout,
+    build: Build,
     live: bool,
-    allocator: u32,
-    init: Entry,
+    create: Entry,
     packet: Entry,
-    clear: Entry,
-    ctl: Option<Entry>,
-    snapshots: Vec<(u32, Vec<u8>)>,
+    free: Option<Entry>,
+    /// The code whose change ends native decoding.
+    snapshots: Vec<Body>,
 }
 struct Instance {
     binding: usize,
@@ -111,6 +152,13 @@ struct Instance {
     next_packetno: Option<i64>,
     uploads: [Vec<u8>; 3],
     published: bool,
+    /// Whether the native decoder has taken a packet.
+    started: bool,
+    /// The guest's decoder after its creation, if an unknown control function
+    /// may change it.
+    shared: Option<Vec<u8>>,
+    /// Why the guest's decoder takes over at the next key frame.
+    leaving: Option<&'static str>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -159,6 +207,9 @@ impl Instance {
             next_packetno: None,
             uploads: std::array::from_fn(|_| Vec::new()),
             published: false,
+            started: false,
+            shared: None,
+            leaving: None,
         }
     }
 }
@@ -198,11 +249,11 @@ pub(super) fn host_fn(module: &str, name: &str) -> Option<HostFn> {
         return None;
     }
     let (name, index) = name.split_once('_')?;
+    // The handlers read their arguments where the build passes them.
     let (handler, argc) = match name {
-        "init" => (init as adv_machine::Handler, 1),
-        "packet" => (packet as adv_machine::Handler, 1),
-        "clear" => (clear as adv_machine::Handler, 0),
-        "ctl" => (ctl as adv_machine::Handler, 4),
+        "create" => (create as adv_machine::Handler, 0),
+        "packet" => (packet as adv_machine::Handler, 0),
+        "free" => (free as adv_machine::Handler, 0),
         _ => return None,
     };
     Some(HostFn {
@@ -215,69 +266,145 @@ pub(super) fn host_fn(module: &str, name: &str) -> Option<HostFn> {
     })
 }
 
-pub(super) fn bind(e: &mut Env<'_>, ranges: &[ExecutableRange]) -> Result<(), String> {
-    bind_family(e, ranges, &Family::parse(FAMILY)?)
+/// A decoder library the native one can replace, and its code.
+pub(super) struct Recognized {
+    build: Build,
+    snapshots: Vec<Body>,
 }
 
-fn bind_family(e: &mut Env<'_>, ranges: &[ExecutableRange], family: &Family) -> Result<(), String> {
-    let Some(library) = family.scan(ranges, &mut |a, n| read(e.cpu, a, n).ok()) else {
-        return Ok(());
+/// `creator` learns of each function that creates a decoder before its proof.
+// spec: CODEC-MAP-1, CODEC-PROOF-1
+pub(super) fn recognize(
+    image: &Image,
+    creator: &mut dyn FnMut(Body),
+) -> Result<Option<Recognized>, String> {
+    let body = |function: &Function| (function.entry, function.bytes.clone());
+    let found = theora_proof::recognize(image, &mut |found| creator(body(found.function())));
+    if let Some(build) = found {
+        let functions = [
+            Some(build.create.function()),
+            Some(&build.packet),
+            build.free.as_ref(),
+        ];
+        let snapshots = functions.into_iter().flatten().map(body).collect();
+        return Ok(Some(Recognized { build, snapshots }));
+    }
+    let ranges: Vec<_> = image
+        .code
+        .iter()
+        .map(|range| ExecutableRange {
+            start: range.start,
+            len: range.end - range.start,
+        })
+        .collect();
+    recognize_family(&ranges, &Family::parse(FAMILY)?, &mut |address, len| {
+        let mut bytes = vec![0; len];
+        image.read(address, &mut bytes).then_some(bytes)
+    })
+}
+
+fn recognize_family(
+    ranges: &[ExecutableRange],
+    family: &Family,
+    read: &mut dyn FnMut(u32, usize) -> Option<Vec<u8>>,
+) -> Result<Option<Recognized>, String> {
+    let Some(library) = family.scan(ranges, &mut |address, len| read(address, len)) else {
+        return Ok(None);
     };
-    let layout = Layout::from_fields(&library.layout)?;
-    let index = e.ext.get::<Provider>().bindings.len();
-    let mut hooks = Vec::new();
-    for name in ["init", "packet", "clear"]
-        .into_iter()
-        .chain(library.hooks.contains_key("ctl").then_some("ctl"))
-    {
-        let &(address, prefix) = &library.hooks[name];
-        let bytes = &library
+    let field = |name: &str| {
+        let missing = || format!("missing Theora layout field {name}");
+        library.layout.get(name).copied().ok_or_else(missing)
+    };
+    let function = |name: &str, places: &[Place]| {
+        let entry = library.hooks[name].0;
+        let (_, bytes) = library
             .snapshots
             .iter()
-            .find(|(a, _)| *a == address)
-            .expect("verified hook body")
-            .1;
-        hooks.push(super::entry(
-            e.cpu,
-            e.sys,
-            MODULE,
-            &format!("{name}_{index}"),
-            address,
-            prefix,
-            bytes,
-        )?);
+            .find(|(address, _)| *address == entry)
+            .expect("verified hook body");
+        Function {
+            entry,
+            bytes: bytes.clone(),
+            places: places.to_vec(),
+        }
+    };
+    let build = Build {
+        create: Creator::Init(function("init", &[Place::Ecx, Place::Edx, Place::Stack(0)])),
+        packet: function("packet", &[Place::Ecx, Place::Edx, Place::Stack(0)]),
+        free: Some(function("clear", &[Place::Ecx])),
+        control: Some(ControlFields {
+            pp_level: field("pp_level")?,
+            stripe: field("stripe")?,
+        }),
+        trees: Trees::Packed,
+        counts_from_one: true,
+        starts_gray: true,
+        legacy: Legacy::default(),
+        filters: true,
+        fields: Fields {
+            planes: field("ref_planes")?,
+            output: field("output")?,
+            counters: field("keyframe")?,
+        },
+        size: field("init_bytes")?,
+    };
+    Ok(Some(Recognized {
+        build,
+        snapshots: library.snapshots,
+    }))
+}
+
+pub(super) fn bind(e: &mut Env<'_>, found: Recognized) -> Result<(), String> {
+    let Recognized { build, snapshots } = found;
+    if !snapshots.iter().all(|body| unchanged(e, body)) {
+        return Err("Theora changed before its recognition ended".into());
+    }
+    let index = e.ext.get::<Provider>().bindings.len();
+    let functions = [
+        ("create", Some(build.create.function())),
+        ("packet", Some(&build.packet)),
+        ("free", build.free.as_ref()),
+    ];
+    let mut hooks = Vec::new();
+    for (name, function) in functions {
+        let Some(function) = function else { continue };
+        let name = format!("{name}_{index}");
+        let (entry, bytes) = (function.entry, &function.bytes);
+        let prefix = movable_prefix(bytes).ok_or("Theora function starts with a branch")?;
+        let hook = super::entry(e.cpu, e.sys, MODULE, &name, entry, prefix, bytes)?;
+        hooks.push((hook, bytes));
     }
     // Publish the redirects together, after every trampoline exists.
-    for hook in &hooks {
-        let bytes = &library
-            .snapshots
-            .iter()
-            .find(|(a, _)| *a == hook.entry)
-            .expect("verified hook body")
-            .1;
+    for (hook, bytes) in &hooks {
         super::redirect(e.sys, hook, bytes);
+        super::retranslate(e.cpu, hook.entry)?;
     }
-    let mut hooks = hooks.into_iter();
+    let mut hooks = hooks.into_iter().map(|(hook, _)| hook);
+    let (create, packet, free) = (hooks.next().unwrap(), hooks.next().unwrap(), hooks.next());
     let provider = e.ext.get_mut::<Provider>();
     provider.bindings.push(Binding {
-        layout,
+        build,
         live: true,
-        allocator: library.symbols["malloc"],
-        init: hooks.next().unwrap(),
-        packet: hooks.next().unwrap(),
-        clear: hooks.next().unwrap(),
-        ctl: hooks.next(),
-        snapshots: library.snapshots,
+        create,
+        packet,
+        free,
+        snapshots,
     });
     provider.stats.installed += 1;
     Ok(())
 }
 
+/// The length of the first instruction, if it runs the same anywhere.
+fn movable_prefix(code: &[u8]) -> Option<usize> {
+    let first = iced_x86::Decoder::new(32, code, iced_x86::DecoderOptions::NONE).decode();
+    (first.flow_control() == iced_x86::FlowControl::Next).then(|| first.len())
+}
+
 pub(super) fn forget(ext: &mut Ext, base: u32, size: u32) {
     let provider = ext.get_mut::<Provider>();
     for binding in &mut provider.bindings {
-        if binding.init.entry >= base
-            && u64::from(binding.init.entry) < u64::from(base) + u64::from(size)
+        if binding.create.entry >= base
+            && u64::from(binding.create.entry) < u64::from(base) + u64::from(size)
         {
             binding.live = false;
         }
@@ -313,15 +440,50 @@ fn original(e: &mut Env<'_>, target: u32) -> Outcome {
 fn index(e: &Env<'_>) -> usize {
     e.sys.thunks.get(e.thunk).f.data as usize
 }
-fn clear(e: &mut Env<'_>) -> Outcome {
+/// The values of `function`'s arguments at its entry.
+fn arguments<const N: usize>(e: &Env<'_>, function: &Function) -> Result<[u32; N], String> {
+    let mut values = [0; N];
+    for (value, &place) in values.iter_mut().zip(&function.places) {
+        *value = match place {
+            Place::Stack(n) => e.cpu.arg(n.into()).map_err(|e| e.to_string())?,
+            Place::Eax => e.cpu.reg(Reg::Eax),
+            Place::Ecx => e.cpu.reg(Reg::Ecx),
+            Place::Edx => e.cpu.reg(Reg::Edx),
+        };
+    }
+    Ok(values)
+}
+
+/// The stack arguments of a call that keeps the caller's registers.
+fn stack_words(function: &Function, arguments: &[u32]) -> Vec<u32> {
+    let mut words: Vec<_> = function
+        .places
+        .iter()
+        .zip(arguments)
+        .filter_map(|(place, &value)| match place {
+            Place::Stack(n) => Some((*n, value)),
+            Place::Eax | Place::Ecx | Place::Edx => None,
+        })
+        .collect();
+    words.sort_unstable();
+    words.into_iter().map(|(_, value)| value).collect()
+}
+
+fn free(e: &mut Env<'_>) -> Outcome {
     let index = index(e);
-    if !e.ext.get::<Provider>().bindings[index].live {
+    let binding = &e.ext.get::<Provider>().bindings[index];
+    if !binding.live {
         return Outcome::Fail("Theora binding image was retired".into());
     }
-    let address = e.cpu.reg(Reg::Ecx);
-    let provider = e.ext.get_mut::<Provider>();
-    remove_decoder(provider, address);
-    original(e, e.ext.get::<Provider>().bindings[index].clear.original)
+    let (Some(function), Some(hook)) = (&binding.build.free, &binding.free) else {
+        return Outcome::Fail("no Theora release function".into());
+    };
+    let target = hook.original;
+    let Ok([address]) = arguments(e, function) else {
+        return Outcome::Fail("unreadable Theora release".into());
+    };
+    remove_decoder(e.ext.get_mut::<Provider>(), address);
+    original(e, target)
 }
 
 fn remove_decoder(provider: &mut Provider, address: u32) {
@@ -330,20 +492,6 @@ fn remove_decoder(provider: &mut Provider, address: u32) {
     }
 }
 
-fn ctl(e: &mut Env<'_>) -> Outcome {
-    let index = index(e);
-    let address = e.arg(0);
-    let provider = e.ext.get_mut::<Provider>();
-    let binding = &provider.bindings[index];
-    if !binding.live {
-        return Outcome::Fail("Theora binding image was retired".into());
-    }
-    let target = binding.ctl.as_ref().unwrap().original;
-    if let Some(instance) = provider.decoders.get_mut(&address) {
-        instance.decoder.invalidate(&mut provider.stats.run_ahead);
-    }
-    original(e, target)
-}
 fn read(cpu: &dyn Guest, address: u32, len: usize) -> Result<Vec<u8>, String> {
     let mut bytes = vec![0; len];
     cpu.read(address, &mut bytes).map_err(|e| e.to_string())?;
@@ -352,11 +500,80 @@ fn read(cpu: &dyn Guest, address: u32, len: usize) -> Result<Vec<u8>, String> {
 fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
-fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Setup, String> {
+/// The most DCT tokens, internal ones, that a tree can hold.
+const INTERNAL_TOKENS: u8 = 92;
+
+/// A tree of linked nodes as a packed one.
+fn linked_tree(cpu: &dyn Guest, root: u32, trees: Trees) -> Result<Vec<i16>, String> {
+    fn walk(
+        cpu: &dyn Guest,
+        node: u32,
+        depth: u8,
+        limit: u8,
+        out: &mut Vec<(u8, u8)>,
+    ) -> Result<(), String> {
+        let header = read(cpu, node, 4)?;
+        let (bits, token) = (header[0], header[1]);
+        if bits == 0 {
+            if token >= limit {
+                return Err("invalid Huffman token".into());
+            }
+            out.push((token, depth));
+            return Ok(());
+        }
+        // A complete code for the tokens has no longer word, nor more leaves.
+        if bits > 7 || depth + bits > 32 {
+            return Err("invalid Huffman tree width".into());
+        }
+        let children = read(cpu, node + 4, 4 << bits)?;
+        let mut slot = 0;
+        while slot < 1usize << bits {
+            let child = word(&children, slot * 4);
+            let [inner, _, used, _] = read(cpu, child, 4)?[..] else {
+                unreachable!("four bytes")
+            };
+            // A short code fills every slot that starts with it.
+            if used == 0 || used > bits || inner != 0 && used != bits {
+                return Err("invalid Huffman tree".into());
+            }
+            let span = 1 << (bits - used);
+            let filled =
+                (slot..slot + span).all(|n| n < 1 << bits && word(&children, n * 4) == child);
+            if !slot.is_multiple_of(span) || !filled || out.len() >= usize::from(limit) {
+                return Err("invalid Huffman tree".into());
+            }
+            walk(cpu, child, depth + used, limit, out)?;
+            slot += span;
+        }
+        Ok(())
+    }
+    let mut tokens = Vec::new();
+    if trees == Trees::RawNodes {
+        walk(cpu, root, 0, TOKENS.len() as u8, &mut tokens)?;
+        tokens = internal(&tokens);
+        if tokens.iter().any(|&(_, len)| len > 32) {
+            return Err("Huffman code too long".into());
+        }
+    } else {
+        walk(cpu, root, 0, INTERNAL_TOKENS, &mut tokens)?;
+    }
+    Ok(pack(&tokens))
+}
+
+fn setup(
+    cpu: &dyn Guest,
+    info: u32,
+    address: u32,
+    trees: Trees,
+    legacy: Legacy,
+) -> Result<Setup, String> {
     let raw = read(cpu, address, 712)?;
     let huffman = (0..80)
         .map(|i| {
             let address = word(&raw, i * 4);
+            if trees != Trees::Packed {
+                return linked_tree(cpu, address, trees);
+            }
             let mut pending = vec![0usize];
             let mut visited = BTreeSet::new();
             let mut length = 0;
@@ -421,7 +638,7 @@ fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Se
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Setup {
-        info: read(cpu, info, info_bytes as usize)?
+        info: read(cpu, info, 64)?
             .try_into()
             .map_err(|_| "unsupported Theora info size")?,
         huffman: huffman.try_into().ok().unwrap(),
@@ -433,153 +650,115 @@ fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Se
         }),
         loop_filter_limits: raw[576..640].try_into().unwrap(),
         ranges: ranges.try_into().ok().unwrap(),
+        legacy,
     })
 }
-fn init(e: &mut Env<'_>) -> Outcome {
+// spec: CODEC-CALL-2
+fn create(e: &mut Env<'_>) -> Outcome {
     let index = index(e);
-    if !e.ext.get::<Provider>().bindings[index].live {
+    let provider = e.ext.get::<Provider>();
+    let binding = &provider.bindings[index];
+    if !binding.live {
         return Outcome::Fail("Theora binding image was retired".into());
     }
-    let address = e.cpu.reg(Reg::Ecx);
-    let info = e.cpu.reg(Reg::Edx);
-    let Ok(tables) = e.cpu.arg(0) else {
+    let mode = provider.mode;
+    let target = binding.create.original;
+    let build = &binding.build;
+    let (trees, legacy, counts_from_one) = (build.trees, build.legacy, build.counts_from_one);
+    let read = match &build.create {
+        Creator::Alloc(function) => arguments(e, function).map(|[info, tables]| {
+            let words = stack_words(function, &[info, tables]);
+            (None, info, tables, words)
+        }),
+        Creator::Init(function) => arguments(e, function).map(|[decoder, info, tables]| {
+            let words = stack_words(function, &[decoder, info, tables]);
+            (Some(decoder), info, tables, words)
+        }),
+    };
+    let Ok((given, info, tables, words)) = read else {
         return Outcome::Fail("unreadable Theora initialization".into());
     };
-    let provider = e.ext.get_mut::<Provider>();
-    remove_decoder(provider, address);
-    let target = provider.bindings[index].init.original;
-    let mode = provider.mode;
-    let native = setup(
-        e.cpu,
-        info,
-        tables,
-        provider.bindings[index].layout.info_bytes,
-    )
-    .and_then(|setup| {
+    let native = setup(e.cpu, info, tables, trees, legacy).and_then(|mut setup| {
+        if !counts_from_one {
+            // Only the revision decides how the native decoder counts.
+            setup.info[2] = 0;
+        }
         let decoder = Decoder::with_run_ahead(&setup)?;
         let verify = (mode == Mode::Verify)
             .then(|| Decoder::new(&setup))
             .transpose()?;
         Ok((decoder, verify))
     });
-    if mode == Mode::Native {
-        return match native {
-            Ok((native, _)) => native_init(e, index, address, native),
-            Err(reason) => {
-                e.ext.get_mut::<Provider>().stats.reason = Some(reason);
-                original(e, target)
-            }
+    // The guest's decoder keeps what other public functions read, its output
+    // storage included; its tables and references stay unused.
+    Outcome::call(target, words, move |e, result| {
+        let result = result.value();
+        let address = given.unwrap_or(result);
+        let created = if given.is_some() {
+            result == 0
+        } else {
+            result != 0
         };
-    }
-    Outcome::call(target, vec![tables], move |e, result| {
-        if result.value() == 0 {
-            let provider = e.ext.get_mut::<Provider>();
-            match native {
-                Ok((native, verify)) => {
-                    provider
-                        .decoders
-                        .insert(address, Instance::new(index, native, verify));
-                    provider.stats.initialized += 1;
-                }
-                Err(reason) => provider.stats.reason = Some(reason),
-            }
-        }
-        Outcome::Return(result.value())
-    })
-}
-/// Only public output storage remains guest-owned. The native decoder owns
-/// its fragment maps, Huffman copies, references and reconstruction scratch.
-fn native_init(e: &mut Env<'_>, index: usize, address: u32, native: Decoder) -> Outcome {
-    let (info, bias) = native.initialized_info();
-    let width = word(&info, 4);
-    let height = word(&info, 8);
-    let format = word(&info, 48);
-    let hdec = u32::from(format & 1 == 0);
-    let vdec = u32::from(format & 2 == 0);
-    let ystride = width + 32;
-    let cstride = ystride >> hdec;
-    let ysize = u64::from(ystride) * u64::from(height + 32);
-    let csize = u64::from(cstride) * u64::from((height + 32) >> vdec);
-    let Ok(size) = u32::try_from(ysize + 2 * csize) else {
-        return Outcome::Return((-23i32) as u32);
-    };
-    let binding = &e.ext.get::<Provider>().bindings[index];
-    let layout = binding.layout;
-    let slot = binding.allocator;
-    let allocator = match read(e.cpu, slot, 4) {
-        Ok(value) => word(&value, 0),
-        Err(error) => return Outcome::Fail(error),
-    };
-    Outcome::call(allocator, vec![size], move |e, result| {
-        let allocation = result.value();
-        if allocation == 0 {
-            return Outcome::Return((-1i32) as u32);
-        }
-        let mut header = vec![0u8; layout.init_bytes as usize];
-        header[layout.ref_indices as usize..layout.ref_indices as usize + 24].fill(255);
-        let mut write = |offset: u32, value: &[u8]| {
-            let start = offset as usize;
-            header[start..start + value.len()].copy_from_slice(value);
-        };
-        write(layout.info, &info);
-        write(layout.current, &(-1i64).to_le_bytes());
-        write(layout.frame_type, &[255]);
-        write(layout.bias, &[bias]);
-        // The reviewed clear routine frees this allocation once; all other
-        // guest-private allocations and Huffman pointers are null.
-        write(layout.plane_allocation, &allocation.to_le_bytes());
-        let mut base = allocation;
-        for plane in 0..3 {
-            let (w, h, stride, pad_x, pad_y, bytes) = if plane == 0 {
-                (width, height, ystride, 16, 16, ysize as u32)
-            } else {
-                (
-                    width >> hdec,
-                    height >> vdec,
-                    cstride,
-                    16 >> hdec,
-                    16 >> vdec,
-                    csize as u32,
-                )
-            };
-            let top = base + pad_x + pad_y * stride;
-            let data = top + (h - 1) * stride;
-            let at = layout.ref_planes + plane * 16;
-            for (offset, value) in [(0, w), (4, h), (8, (-(stride as i32)) as u32), (12, data)] {
-                write(at + offset, &value.to_le_bytes());
-            }
-            base += bytes;
-        }
-        if let Err(error) = e.cpu.write(address, &header) {
-            return Outcome::Fail(error.to_string());
-        }
         let provider = e.ext.get_mut::<Provider>();
-        provider
-            .decoders
-            .insert(address, Instance::new(index, native, None));
-        provider.stats.initialized += 1;
-        Outcome::Return(0)
+        remove_decoder(provider, address);
+        if !created {
+            return Outcome::Return(result);
+        }
+        match native {
+            Ok((native, verify)) => {
+                let build = &provider.bindings[index].build;
+                let mut instance = Instance::new(index, native, verify);
+                if build.control.is_none() {
+                    match shared_state(e.cpu, address, build) {
+                        Ok(bytes) => instance.shared = Some(bytes),
+                        Err(error) => return Outcome::Fail(error),
+                    }
+                }
+                provider.decoders.insert(address, instance);
+                provider.stats.initialized += 1;
+            }
+            Err(reason) => provider.stats.reason = Some(reason),
+        }
+        Outcome::Return(result)
     })
 }
 
-fn state(cpu: &dyn Guest, address: u32, layout: Layout) -> Result<State, String> {
-    let mut counter = [0; 8];
-    let mut read_counter = |offset| {
-        cpu.read(address + offset, &mut counter)
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>(i64::from_le_bytes(counter))
+/// The decoder without what its creation may set late or a packet sets.
+fn shared_state(cpu: &dyn Guest, address: u32, build: &Build) -> Result<Vec<u8>, String> {
+    let mut bytes = read(cpu, address, build.size as usize)?;
+    let counters = build.fields.counters as usize;
+    bytes[counters..counters + 24].fill(0);
+    let output = build.fields.output as usize;
+    bytes[output..output + 48].fill(0);
+    Ok(bytes)
+}
+
+/// What the guest may change between packets, and the last frame's type.
+fn control(
+    cpu: &dyn Guest,
+    address: u32,
+    build: &Build,
+    frame_type: u8,
+) -> Result<Control, String> {
+    let counters = read(cpu, address + build.fields.counters, 24)?;
+    let counter = |n: usize| i64::from_le_bytes(counters[n * 8..n * 8 + 8].try_into().unwrap());
+    let (pp_level, stripe) = match build.control {
+        Some(fields) => (
+            cpu.read_u32(address + fields.pp_level)
+                .map_err(|e| e.to_string())? as i32,
+            read(cpu, address + fields.stripe, 8)?.try_into().unwrap(),
+        ),
+        None => (0, [0; 8]),
     };
-    let mut frame_type = [0];
-    cpu.read(address + layout.frame_type, &mut frame_type)
-        .map_err(|e| e.to_string())?;
-    Ok(State {
-        keyframe_num: read_counter(layout.keyframe)?,
-        curframe_num: read_counter(layout.current)?,
-        granpos: read_counter(layout.granpos)?,
-        frame_type: frame_type[0],
-        pp_level: cpu
-            .read_u32(address + layout.pp_level)
-            .map_err(|e| e.to_string())? as i32,
+    Ok(Control {
+        state: State {
+            keyframe_num: counter(0),
+            curframe_num: counter(1),
+            granpos: counter(2),
+            frame_type,
+            pp_level,
+        },
+        stripe,
     })
 }
 fn packet(e: &mut Env<'_>) -> Outcome {
@@ -587,9 +766,11 @@ fn packet(e: &mut Env<'_>) -> Outcome {
     if !e.ext.get::<Provider>().bindings[index].live {
         return Outcome::Fail("Theora binding image was retired".into());
     }
-    let address = e.cpu.reg(Reg::Ecx);
-    let op = e.cpu.reg(Reg::Edx);
-    let target = e.ext.get::<Provider>().bindings[index].packet.original;
+    let binding = &e.ext.get::<Provider>().bindings[index];
+    let target = binding.packet.original;
+    let Ok([address, op, granpos_out]) = arguments(e, &binding.build.packet) else {
+        return Outcome::Fail("unreadable Theora packet call".into());
+    };
     if op == 0 {
         let provider = e.ext.get_mut::<Provider>();
         if let Some(instance) = provider.decoders.get_mut(&address) {
@@ -597,13 +778,62 @@ fn packet(e: &mut Env<'_>) -> Outcome {
         }
         return Outcome::Return((-1i32) as u32);
     }
-    if !e.ext.get::<Provider>().decoders.contains_key(&address) {
+    let provider = e.ext.get_mut::<Provider>();
+    let Some(instance) = provider.decoders.get_mut(&address) else {
+        return original(e, target);
+    };
+    let build = &provider.bindings[index].build;
+    if let Some(reason) = leaves(e.cpu, build, provider.mode, address, op, instance) {
+        remove_decoder(provider, address);
+        provider.stats.reason = Some(reason.into());
         return original(e, target);
     }
-    match decode(e, index, address, op, target, None) {
+    match decode(e, index, [address, op, granpos_out], target, None) {
         Ok(outcome) => outcome,
         Err(error) => Outcome::Fail(format!("Theora: {error}")),
     }
+}
+/// Why the guest's own decoder takes over from the packet `op` on. It has
+/// decoded nothing, so it can do so at the first packet or at a key frame,
+/// which depends on no other. Until that, what it cannot leave to the native
+/// decoder has no effect: filters turned on wait for a key frame as well.
+fn leaves(
+    cpu: &dyn Guest,
+    build: &Build,
+    mode: Mode,
+    address: u32,
+    op: u32,
+    instance: &mut Instance,
+) -> Option<&'static str> {
+    let first = !std::mem::replace(&mut instance.started, true);
+    // In verify mode the guest's decoder changes its own state.
+    if (first || mode == Mode::Native)
+        && let Some(before) = &instance.shared
+        && shared_state(cpu, address, build).as_ref() != Ok(before)
+    {
+        instance.leaving = Some("unknown Theora control");
+    }
+    let filtered = !build.filters
+        && build.control.is_some_and(|control| {
+            let level = cpu.read_u32(address + control.pp_level);
+            level.is_ok_and(|level| level != 0)
+        });
+    let reason = match instance.leaving {
+        None if filtered => Some("Theora filters of an old release"),
+        reason => reason,
+    };
+    if !first && reason.is_none() {
+        return None;
+    }
+    let key = starts_with_key(cpu, op);
+    if first && !key && !build.starts_gray {
+        return Some("Theora stream without a first key frame");
+    }
+    reason.filter(|_| first || key)
+}
+/// Whether the packet `op` describes is a key frame: its first two bits are clear.
+fn starts_with_key(cpu: &dyn Guest, op: u32) -> bool {
+    Packet::read(cpu, op).is_ok_and(|packet| packet.bytes.first().is_some_and(|&b| b & 0xc0 == 0))
 }
 fn decode_packet(decoder: &mut Decoder, packet: &Packet, striped: bool, state: &mut State) -> i32 {
     decoder.decode(
@@ -661,11 +891,9 @@ fn predict(e: &mut Env<'_>, address: u32, count_miss: bool) {
     if instance.decoder.has_predictions() {
         return;
     }
-    let layout = provider.bindings[instance.binding].layout;
-    let control = state(e.cpu, address, layout).and_then(|state| {
-        let stripe = read(e.cpu, address + layout.stripe, 8)?.try_into().unwrap();
-        Ok(Control { state, stripe })
-    });
+    let build = &provider.bindings[instance.binding].build;
+    let frame_type = instance.decoder.committed().state.frame_type;
+    let control = control(e.cpu, address, build, frame_type);
     let callback = control
         .as_ref()
         .is_ok_and(|control| word(&control.stripe, 4) != 0);
@@ -707,11 +935,11 @@ fn predict(e: &mut Env<'_>, address: u32, count_miss: bool) {
 fn decode(
     e: &mut Env<'_>,
     index: usize,
-    address: u32,
-    op: u32,
+    arguments: [u32; 3],
     target: u32,
-    saved: Option<(Packet, u32)>,
+    saved: Option<Packet>,
 ) -> Result<Outcome, String> {
+    let [address, op, granpos_out] = arguments;
     e.cpu.quiesce_memory();
     let binding = &e.ext.get::<Provider>().bindings[index];
     if !binding.snapshots.iter().all(|(a, b)| {
@@ -723,22 +951,23 @@ fn decode(
     }) {
         return Err("admitted library changed during decoding".into());
     }
-    let layout = binding.layout;
+    let fields = binding.build.fields;
     let observation = saved.is_none().then(|| ogg::take(e.ext, op)).flatten();
     if let Some((source, true)) = observation {
         ogg::locate_page(e.ext, source);
     }
-    let (packet, granpos_out) = if let Some(saved) = saved {
-        saved
-    } else {
-        (
-            Packet::read(e.cpu, op)?,
-            e.cpu.arg(0).map_err(|e| e.to_string())?,
-        )
+    let packet = match saved {
+        Some(packet) => packet,
+        None => Packet::read(e.cpu, op)?,
     };
-    let mut state = state(e.cpu, address, layout)?;
-    let stripe = read(e.cpu, address + layout.stripe, 8)?.try_into().unwrap();
-    let control = Control { state, stripe };
+    let provider = e.ext.get::<Provider>();
+    let frame_type = provider.decoders[&address]
+        .decoder
+        .committed()
+        .state
+        .frame_type;
+    let control = control(e.cpu, address, &provider.bindings[index].build, frame_type)?;
+    let Control { mut state, stripe } = control;
     let callback = word(&stripe, 4) != 0;
     let started = Instant::now();
     let provider = e.ext.get_mut::<Provider>();
@@ -811,68 +1040,61 @@ fn decode(
                 }
             }
         }
-        return Ok(Outcome::call(
-            target,
-            vec![granpos_out],
-            move |e, resume| {
-                let comparison = (|| -> Result<(), String> {
-                    let actual = state_read(e.cpu, address, layout)?;
-                    let actual_granpos = if result >= 0 && granpos_out != 0 {
-                        let mut bytes = [0; 8];
-                        e.cpu
-                            .read(granpos_out, &mut bytes)
-                            .map_err(|err| err.to_string())?;
-                        i64::from_le_bytes(bytes)
-                    } else {
-                        state.granpos
-                    };
-                    let provider = e.ext.get_mut::<Provider>();
-                    provider.stats.state_mismatches += u64::from(
-                        resume.value() != result as u32
-                            || actual_granpos != state.granpos
-                            || actual
-                                != (
-                                    state.keyframe_num,
-                                    state.curframe_num,
-                                    state.granpos,
-                                    state.frame_type,
-                                ),
-                    );
-                    if let Some(planes) = planes {
-                        let descriptors = read(e.cpu, address + layout.output, 48)?;
-                        for (i, (width, height, bytes)) in planes.into_iter().enumerate() {
-                            let stride = word(&descriptors, i * 16 + 8) as i32;
-                            let pointer = word(&descriptors, i * 16 + 12);
-                            if word(&descriptors, i * 16) as usize != width
-                                || word(&descriptors, i * 16 + 4) as usize != height
-                            {
-                                return Err("verification plane dimensions differ".into());
-                            }
-                            for y in 0..height {
-                                let actual = read(
-                                    e.cpu,
-                                    pointer.wrapping_add((y as i32 * stride) as u32),
-                                    width,
-                                )?;
-                                let s = &mut e.ext.get_mut::<Provider>().stats;
-                                compare_bytes(s, &actual, &bytes[y * width..(y + 1) * width]);
-                            }
+        let words = stack_words(&provider.bindings[index].build.packet, &arguments);
+        return Ok(Outcome::call(target, words, move |e, resume| {
+            let comparison = (|| -> Result<(), String> {
+                let build = &e.ext.get::<Provider>().bindings[index].build;
+                // Where the guest keeps the frame type is unknown.
+                let actual = self::control(e.cpu, address, build, state.frame_type)?.state;
+                let actual_granpos = if result >= 0 && granpos_out != 0 {
+                    let mut bytes = [0; 8];
+                    e.cpu
+                        .read(granpos_out, &mut bytes)
+                        .map_err(|err| err.to_string())?;
+                    i64::from_le_bytes(bytes)
+                } else {
+                    state.granpos
+                };
+                let provider = e.ext.get_mut::<Provider>();
+                provider.stats.state_mismatches += u64::from(
+                    resume.value() != result as u32
+                        || actual_granpos != state.granpos
+                        || actual != state,
+                );
+                if let Some(planes) = planes {
+                    let descriptors = read(e.cpu, address + fields.output, 48)?;
+                    for (i, (width, height, bytes)) in planes.into_iter().enumerate() {
+                        let stride = word(&descriptors, i * 16 + 8) as i32;
+                        let pointer = word(&descriptors, i * 16 + 12);
+                        if word(&descriptors, i * 16) as usize != width
+                            || word(&descriptors, i * 16 + 4) as usize != height
+                        {
+                            return Err("verification plane dimensions differ".into());
+                        }
+                        for y in 0..height {
+                            let actual = read(
+                                e.cpu,
+                                pointer.wrapping_add((y as i32 * stride) as u32),
+                                width,
+                            )?;
+                            let s = &mut e.ext.get_mut::<Provider>().stats;
+                            compare_bytes(s, &actual, &bytes[y * width..(y + 1) * width]);
                         }
                     }
-                    Ok(())
-                })();
-                if let Err(error) = comparison {
-                    let stats = &mut e.ext.get_mut::<Provider>().stats;
-                    stats.state_mismatches += 1;
-                    stats.reason = Some(error);
                 }
-                packet_finished(e, address, packet.packetno);
-                Outcome::Return(resume.value())
-            },
-        ));
+                Ok(())
+            })();
+            if let Err(error) = comparison {
+                let stats = &mut e.ext.get_mut::<Provider>().stats;
+                stats.state_mismatches += 1;
+                stats.reason = Some(error);
+            }
+            packet_finished(e, address, packet.packetno);
+            Outcome::Return(resume.value())
+        }));
     }
     if result >= 0 && (result != 1 || !instance.published) {
-        let descriptors = read(e.cpu, address + layout.ref_planes, 48)?;
+        let descriptors = read(e.cpu, address + fields.planes, 48)?;
         let output = if rows.is_some() {
             instance.decoder.decoder(&mut stats.run_ahead).output()
         } else {
@@ -925,21 +1147,15 @@ fn decode(
             }
         }
         e.cpu
-            .write(address + layout.output, &descriptors)
+            .write(address + fields.output, &descriptors)
             .map_err(|e| e.to_string())?;
         instance.published = true;
     }
-    for (offset, value) in [
-        (layout.keyframe, state.keyframe_num),
-        (layout.current, state.curframe_num),
-        (layout.granpos, state.granpos),
-    ] {
-        e.cpu
-            .write(address + offset, &value.to_le_bytes())
-            .map_err(|e| e.to_string())?;
-    }
+    let counters = [state.keyframe_num, state.curframe_num, state.granpos]
+        .map(i64::to_le_bytes)
+        .concat();
     e.cpu
-        .write(address + layout.frame_type, &[state.frame_type])
+        .write(address + fields.counters, &counters)
         .map_err(|e| e.to_string())?;
     if result >= 0 && granpos_out != 0 {
         e.cpu
@@ -947,7 +1163,7 @@ fn decode(
             .map_err(|e| e.to_string())?;
     }
     if let Some((first, end)) = rows {
-        let mut descriptors = read(e.cpu, address + layout.output, 48)?;
+        let mut descriptors = read(e.cpu, address + fields.output, 48)?;
         for i in 0..3 {
             let stride = word(&descriptors, i * 16 + 8) as i32;
             let height = word(&descriptors, i * 16 + 4) as i32;
@@ -968,7 +1184,7 @@ fn decode(
             word(&stripe, 4),
             vec![word(&stripe, 0), scratch, first as u32, end as u32],
             scratch,
-            move |e, _| match decode(e, index, address, op, target, Some((packet, granpos_out))) {
+            move |e, _| match decode(e, index, arguments, target, Some(packet)) {
                 Ok(outcome) => outcome,
                 Err(error) => Outcome::Fail(format!("Theora continuation: {error}")),
             },
@@ -995,15 +1211,6 @@ fn compare_bytes(stats: &mut Stats, actual: &[u8], expected: &[u8]) {
     stats.compared_bytes += expected.len() as u64;
     stats.different_bytes += actual.len().abs_diff(expected.len()) as u64
         + actual.iter().zip(expected).filter(|(a, b)| a != b).count() as u64;
-}
-
-fn state_read(
-    cpu: &dyn Guest,
-    address: u32,
-    layout: Layout,
-) -> Result<(i64, i64, i64, u8), String> {
-    let s = state(cpu, address, layout)?;
-    Ok((s.keyframe_num, s.curframe_num, s.granpos, s.frame_type))
 }
 
 #[cfg(test)]

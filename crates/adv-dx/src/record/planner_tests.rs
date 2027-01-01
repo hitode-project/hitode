@@ -182,3 +182,17 @@ fn shared_reads_stop_at_writes_and_keep_earlier_readers_ordered() {
         assert!(plan.at(&recording, i).is_some());
     }
 }
+
+// spec: GFX-REC-13
+#[test]
+fn permute_places_every_item_by_its_source() {
+    // Every order of five items, counted in base five.
+    for code in 0..5usize.pow(5) {
+        let order: Vec<_> = (0..5).map(|n| code / 5usize.pow(n) % 5).collect();
+        if (0..5).all(|n| order.contains(&n)) {
+            let mut items = [0, 1, 2, 3, 4];
+            super::permute(&mut items, &order);
+            assert_eq!(items, *order);
+        }
+    }
+}

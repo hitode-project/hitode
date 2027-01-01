@@ -21,7 +21,7 @@ use crate::unixlib;
 /// Assembly-supplied binding for mapped images and their retirement.
 #[derive(Clone, Copy)]
 pub struct ImageBinding {
-    pub mapped: fn(&mut Env<'_>, u32, &Pe, Option<&std::path::Path>),
+    pub mapped: fn(&mut Env<'_>, u32, Pe, Option<&std::path::Path>),
     pub unmapped: fn(&mut Env<'_>, u32),
 }
 
@@ -935,7 +935,7 @@ fn map_image_inner(
     crate::directory::bind_find_query(env, base, &pe);
     crate::native::bind(env.cpu, env.sys, env.ext, base, &pe);
     if let Some(binding) = env.ext.try_get::<ImageBinding>().copied() {
-        (binding.mapped)(env, base, &pe, path.as_deref());
+        (binding.mapped)(env, base, pe, path.as_deref());
     }
     unixlib::note_image(env, base, path);
     Ok(View {

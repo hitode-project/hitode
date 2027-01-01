@@ -186,10 +186,10 @@ An explicit stop MUST discard that source's pending samples. A running source MU
 
 ### DEV-VIDEO-1 Native packet decoding
 
-**Rule**: Whole-packet Theora replacements MAY own opaque decoder state after complete library-family admission.
+**Rule**: Whole-packet Theora replacements MAY own opaque decoder state after admission under CODEC-MAP-1.
 They MUST preserve output pixels, return values, counters, seek controls, lifecycle and callback order.
 Guest stream I/O and presentation clocks MUST remain guest-controlled.
-Recognition MUST validate complete function/table fingerprints and relocation relationships, independent of game addresses.
+Recognition MUST be independent of game addresses: a complete function and table fingerprint with its relocation relationships, or a proof under CODEC-PROOF-1.
 Callback continuations MUST publish completed rows before returning control to guest code.
 Workers MAY stage packets, reconstruct disjoint fragment bands, and filter disjoint native planes.
 Workers MUST finish a frame before guest observation and MUST NOT access guest CPU state or memory.

@@ -14,9 +14,9 @@ impl Resolver for Platform {
             return None;
         }
         let (handler, argc) = match name {
-            "create" => (create as adv_machine::Handler, 0),
-            "malloc" => (allocate as adv_machine::Handler, 1),
-            "free" => (free as adv_machine::Handler, 1),
+            "fixture" => (create_fixture as adv_machine::Handler, 0),
+            "guest-alloc" => (guest_alloc as adv_machine::Handler, 2),
+            "guest-init" => (guest_init as adv_machine::Handler, 1),
             "done" => (done as adv_machine::Handler, 0),
             "stripe" => (stripe as adv_machine::Handler, 4),
             "predict" => (predict_fixture as adv_machine::Handler, 0),
@@ -32,16 +32,34 @@ impl Resolver for Platform {
         })
     }
 }
-fn allocate(e: &mut Env<'_>) -> Outcome {
-    assert_eq!(e.cpu.arg(0).unwrap(), 48 * 48 + 2 * 24 * 24);
-    let allocator = e.ext.get_mut::<Allocator>();
-    allocator.allocations += 1;
-    Outcome::Return(if allocator.fail { 0 } else { STORAGE })
+/// The guest's own `th_decode_alloc`, for an authored structure.
+fn guest_alloc(e: &mut Env<'_>) -> Outcome {
+    Outcome::Return(if guest_decoder(e) { CONTEXT } else { 0 })
 }
-fn free(e: &mut Env<'_>) -> Outcome {
-    assert_eq!(e.cpu.arg(0).unwrap(), STORAGE);
-    e.ext.get_mut::<Allocator>().frees += 1;
-    Outcome::Return(0)
+/// The guest's own `oc_dec_init`, which takes the decoder in ECX.
+fn guest_init(e: &mut Env<'_>) -> Outcome {
+    assert_eq!(e.cpu.reg(Reg::Ecx), CONTEXT);
+    Outcome::Return(if guest_decoder(e) { 0 } else { -1i32 as u32 })
+}
+/// Fills the authored structure, unless the fixture makes creation fail.
+fn guest_decoder(e: &mut Env<'_>) -> bool {
+    if e.ext.get::<Fixture>().fail {
+        return false;
+    }
+    let mut header = vec![0u8; SIZE as usize];
+    let mut base = STORAGE;
+    for (plane, (size, pad)) in [(16, 16), (8, 8), (8, 8)].into_iter().enumerate() {
+        let stride = size + 2 * pad;
+        let last = base + pad + (pad + size - 1) * stride;
+        let descriptor = [size, size, stride.wrapping_neg(), last];
+        for (at, value) in descriptor.into_iter().enumerate() {
+            let at = REF_PLANES as usize + plane * 16 + at * 4;
+            header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        base += stride * stride;
+    }
+    e.cpu.write(CONTEXT, &header).unwrap();
+    true
 }
 fn done(_: &mut Env<'_>) -> Outcome {
     Outcome::ExitProcess(0)
@@ -76,39 +94,54 @@ use adv_machine::{
 const REF_PLANES: u32 = 300;
 const CURRENT: u32 = 896;
 const GRANPOS: u32 = 904;
-const FRAME_TYPE: u32 = 912;
+const PP_LEVEL: u32 = 53572;
 const OUTPUT: u32 = 54104;
 const STRIPE: u32 = 54152;
-const FIXTURE_LAYOUT: Layout = Layout {
-    info_bytes: 64,
-    init_bytes: STRIPE + 8,
-    info: 0,
-    ref_planes: REF_PLANES,
-    ref_indices: 276,
-    plane_allocation: 588,
-    keyframe: 888,
-    current: CURRENT,
-    granpos: GRANPOS,
-    frame_type: FRAME_TYPE,
-    bias: FRAME_TYPE + 1,
-    pp_level: 53572,
-    output: OUTPUT,
-    stripe: STRIPE,
-};
+const SIZE: u32 = STRIPE + 8;
+fn function(places: &[Place]) -> Function {
+    Function {
+        entry: CODE + 0x300,
+        bytes: vec![0xc3],
+        places: places.to_vec(),
+    }
+}
+/// The authored structure, for a build with its arguments in registers.
+fn build() -> Build {
+    Build {
+        create: Creator::Init(function(&[Place::Ecx, Place::Edx, Place::Stack(0)])),
+        packet: function(&[Place::Ecx, Place::Edx, Place::Stack(0)]),
+        free: Some(function(&[Place::Ecx])),
+        control: Some(ControlFields {
+            pp_level: PP_LEVEL,
+            stripe: STRIPE,
+        }),
+        trees: Trees::Packed,
+        counts_from_one: true,
+        starts_gray: true,
+        legacy: Legacy::default(),
+        filters: true,
+        fields: Fields {
+            planes: REF_PLANES,
+            output: OUTPUT,
+            counters: CURRENT - 8,
+        },
+        size: SIZE,
+    }
+}
 
 const CODE: u32 = 0x0040_0000;
 const CONTEXT: u32 = 0x0041_0000;
 const PACKET: u32 = CONTEXT + 0xf000;
 const GRANULE: u32 = PACKET + 32;
-const SLOT: u32 = PACKET + 40;
 const RESULT: u32 = PACKET + 48;
 const STORAGE: u32 = CONTEXT + 0x10000;
-struct Allocator {
+const INFO: u32 = CONTEXT + 0x12000;
+const TABLES: u32 = INFO + 0x100;
+const TREE: u32 = INFO + 0x400;
+struct Fixture {
     fail: bool,
-    allocations: u32,
-    frees: u32,
 }
-fn create(e: &mut Env<'_>) -> Outcome {
+fn info() -> [u8; 64] {
     let mut info = [0u8; 64];
     info[..3].copy_from_slice(&[3, 2, 1]);
     for (at, value) in [
@@ -122,17 +155,26 @@ fn create(e: &mut Env<'_>) -> Outcome {
     ] {
         info[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
+    info
+}
+/// A decoder that exists already, like after its creation.
+fn create_fixture(e: &mut Env<'_>) -> Outcome {
     let setup = Setup {
-        info,
+        info: info(),
         huffman: std::array::from_fn(|_| vec![1, -271, -312]),
         dc_scale: [100; 64],
         ac_scale: [100; 64],
         loop_filter_limits: [16; 64],
         ranges: std::array::from_fn(|_| (vec![63], vec![16; 128])),
+        legacy: Legacy::default(),
     };
-    native_init(e, 0, CONTEXT, Decoder::with_run_ahead(&setup).unwrap())
+    assert!(guest_decoder(e));
+    let instance = Instance::new(0, Decoder::with_run_ahead(&setup).unwrap(), None);
+    let provider = e.ext.get_mut::<Provider>();
+    provider.decoders.insert(CONTEXT, instance);
+    Outcome::Return(0)
 }
-fn fixture(mode: Mode, fail: bool) -> Machine<JitCpu> {
+fn fixture(mode: Mode) -> Machine<JitCpu> {
     let mut machine = Machine::new(
         JitCpu::new(PARK_ADDR, false).unwrap(),
         Platform,
@@ -141,25 +183,8 @@ fn fixture(mode: Mode, fail: bool) -> Machine<JitCpu> {
     .unwrap();
     machine.cpu.map(CODE, PAGE, Prot::RX).unwrap();
     machine.cpu.map(CONTEXT, PAGE * 32, Prot::RW).unwrap();
-    let malloc = machine.resolve_import(MODULE, "malloc").unwrap();
-    let free = machine.resolve_import(MODULE, "free").unwrap();
-    machine.cpu.write_u32(SLOT, malloc).unwrap();
     ogg::install(&mut machine.ext);
-    let mut original_clear = Asm::new(CODE + 0x300);
-    original_clear
-        .mov_eax_mem(CONTEXT + 588)
-        .push_eax()
-        .call(free)
-        .add_esp(4)
-        .ret();
-    machine
-        .cpu
-        .write(CODE + 0x300, &original_clear.bytes)
-        .unwrap();
-    machine
-        .cpu
-        .write(CODE + 0x380, &[0x31, 0xc0, 0xc3])
-        .unwrap();
+    machine.cpu.write(CODE + 0x300, &[0xc3]).unwrap();
     let entry = || Entry {
         entry: CODE + 0x300,
         original: CODE + 0x300,
@@ -169,100 +194,366 @@ fn fixture(mode: Mode, fail: bool) -> Machine<JitCpu> {
     machine.ext.insert(Provider {
         mode,
         bindings: vec![Binding {
-            layout: FIXTURE_LAYOUT,
-            allocator: SLOT,
+            build: build(),
             live: true,
-            init: entry(),
+            create: entry(),
             packet: entry(),
-            clear: entry(),
-            ctl: Some(Entry {
-                entry: CODE + 0x380,
-                original: CODE + 0x380,
-                ..entry()
-            }),
+            free: Some(entry()),
             snapshots: Vec::new(),
         }],
         decoders: BTreeMap::new(),
         stats: Stats::default(),
         file_counts: Arc::default(),
     });
-    machine.ext.insert(Allocator {
-        fail,
-        allocations: 0,
-        frees: 0,
-    });
+    machine.ext.insert(Fixture { fail: false });
     machine
 }
-// spec: DEV-VIDEO-1, CODEC-CALL-2
+/// Guest tables whose every tree holds the end-of-block token 0 (internal 15)
+/// for a clear bit and token 9 (internal 56) for a set one.
+fn write_tables(m: &mut Machine<JitCpu>, trees: Trees) {
+    let mut write = |address: u32, bytes: &[u8]| m.cpu.write(address, bytes).unwrap();
+    let mut raw = vec![0; 712];
+    let mut put = |at: usize, value: u32| raw[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    for tree in 0..80 {
+        put(tree * 4, TREE);
+    }
+    for range in 0..6 {
+        for (at, value) in [(0, 1), (4, TREE + 0x40), (8, TREE + 0x50)] {
+            put(640 + range * 12 + at, value);
+        }
+    }
+    raw[320..576].fill(1);
+    raw[576..640].fill(16);
+    write(TABLES, &raw);
+    write(TREE + 0x40, &63u32.to_le_bytes());
+    write(TREE + 0x50, &[16; 128]);
+    if trees == Trees::Packed {
+        let words = [1i16, -(256 + 15), -(256 + 56)];
+        return write(TREE, &words.map(i16::to_le_bytes).concat());
+    }
+    let (none, one) = if trees == Trees::Nodes {
+        (15, 56)
+    } else {
+        (0, 9)
+    };
+    let nodes = [
+        [1, 0, 0, 0],
+        (TREE + 12).to_le_bytes(),
+        (TREE + 16).to_le_bytes(),
+        [0, none, 1, 0],
+        [0, one, 1, 0],
+    ];
+    write(TREE, &nodes.concat());
+}
+
+// spec: CODEC-CALL-2, DEV-VIDEO-1
 #[test]
-fn native_lifetime_uses_guest_allocator_and_preserves_first_duplicate_frame() {
-    for fail in [false, true] {
-        let mut machine = fixture(Mode::Native, fail);
-        let ctor = machine.resolve_import(MODULE, "create").unwrap();
-        let packet = machine.resolve_import(MODULE, "packet_0").unwrap();
-        let clear = machine.resolve_import(MODULE, "clear_0").unwrap();
-        let done = machine.resolve_import(MODULE, "done").unwrap();
+fn created_decoders_play_their_first_packets_in_every_library_version() {
+    use Place::{Ecx, Edx, Stack};
+    for (trees, counts_from_one, allocates, mode) in [
+        (Trees::Packed, true, true, Mode::Native),
+        (Trees::Packed, true, false, Mode::Native),
+        (Trees::Nodes, true, true, Mode::Native),
+        (Trees::RawNodes, false, false, Mode::Native),
+    ] {
+        let mut m = fixture(mode);
+        write_tables(&mut m, trees);
+        m.cpu.write(INFO, &info()).unwrap();
+        let guest = m
+            .resolve_import(
+                MODULE,
+                if allocates {
+                    "guest-alloc"
+                } else {
+                    "guest-init"
+                },
+            )
+            .unwrap();
+        let binding = &mut m.ext.get_mut::<Provider>().bindings[0];
+        binding.create.original = guest;
+        binding.build.trees = trees;
+        binding.build.counts_from_one = counts_from_one;
+        if allocates {
+            binding.build.create = Creator::Alloc(function(&[Stack(0), Stack(1)]));
+        }
+        assert_eq!(binding.build.packet.places, [Ecx, Edx, Stack(0)]);
+        let create = m.resolve_import(MODULE, "create_0").unwrap();
+        let packet = m.resolve_import(MODULE, "packet_0").unwrap();
+        let free = m.resolve_import(MODULE, "free_0").unwrap();
+        let done = m.resolve_import(MODULE, "done").unwrap();
+        m.cpu.write_u32(PACKET, PACKET + 0x100).unwrap();
         let mut caller = Asm::new(CODE);
-        caller
-            .call(ctor)
-            .mov_mem_eax(RESULT)
-            .cmp_mem_imm8(RESULT, 0)
-            .jnz(done);
-        caller
-            .mov_mem_imm(CONTEXT + CURRENT, 0)
-            .mov_mem_imm(CONTEXT + CURRENT + 4, 0)
-            .mov_ecx_imm(CONTEXT);
+        caller.push_imm(TABLES);
+        if allocates {
+            caller.push_imm(INFO).call(create).add_esp(8);
+        } else {
+            caller.mov_ecx_imm(CONTEXT);
+            caller.bytes.push(0xba);
+            caller.bytes.extend_from_slice(&INFO.to_le_bytes());
+            caller.call(create).add_esp(4);
+        }
+        caller.mov_mem_eax(RESULT).mov_ecx_imm(CONTEXT);
         caller.bytes.push(0xba);
         caller.bytes.extend_from_slice(&PACKET.to_le_bytes());
         caller
             .push_imm(GRANULE)
             .call(packet)
             .add_esp(4)
-            .mov_mem_eax(RESULT + 4);
-        caller.mov_ecx_imm(CONTEXT).call(clear).call(done);
-        machine.cpu.write(CODE, &caller.bytes).unwrap();
-        machine
-            .spawn("authored Theora ABI fixture", CODE, &[], 0x10000)
+            .mov_mem_eax(RESULT + 4)
+            .mov_ecx_imm(CONTEXT)
+            .call(free)
+            .call(done);
+        m.cpu.write(CODE, &caller.bytes).unwrap();
+        m.spawn("Theora creation fixture", CODE, &[], 0x10000)
             .unwrap();
-        assert!(matches!(
-            machine.run_virtual(1_000_000),
-            RunResult::Exited(0)
-        ));
-        assert_eq!(machine.ext.get::<Allocator>().allocations, 1);
-        assert_eq!(machine.ext.get::<Allocator>().frees, u32::from(!fail));
-        assert!(machine.ext.get::<Provider>().decoders.is_empty());
-        assert_eq!(
-            machine.cpu.read_u32(RESULT).unwrap(),
-            if fail { u32::MAX } else { 0 }
-        );
-        if fail {
-            continue;
+        let result = m.run_virtual(1_000_000);
+        assert!(matches!(result, RunResult::Exited(0)), "{result:?}");
+        let created = if allocates { CONTEXT } else { 0 };
+        assert_eq!(m.cpu.read_u32(RESULT).unwrap(), created);
+        assert_eq!(m.cpu.read_u32(RESULT + 4).unwrap(), 1);
+        let position = if counts_from_one { 64 } else { 0 };
+        assert_eq!(m.cpu.read_u32(GRANULE).unwrap(), position);
+        assert_eq!(m.cpu.read_u32(CONTEXT + GRANPOS).unwrap(), position);
+        assert_eq!(m.cpu.read_u32(CONTEXT + CURRENT).unwrap(), 1);
+        for plane in planes(&m) {
+            assert!(plane.iter().all(|&byte| byte == 128));
         }
-        assert_eq!(machine.cpu.read_u32(RESULT + 4).unwrap(), 1);
-        assert_eq!(
-            i64::from_le_bytes(read(&machine.cpu, GRANULE, 8).unwrap().try_into().unwrap()),
-            64
-        );
-        let descriptors = read(&machine.cpu, CONTEXT + OUTPUT, 48).unwrap();
-        for plane in 0..3 {
-            let width = word(&descriptors, plane * 16);
-            let height = word(&descriptors, plane * 16 + 4);
-            let stride = word(&descriptors, plane * 16 + 8) as i32;
-            let data = word(&descriptors, plane * 16 + 12);
-            for row in 0..height {
-                assert!(
-                    read(
-                        &machine.cpu,
-                        data.wrapping_add((row as i32 * stride) as u32),
-                        width as usize
-                    )
-                    .unwrap()
-                    .iter()
-                    .all(|&b| b == 128)
-                );
-            }
-        }
+        assert!(m.ext.get::<Provider>().decoders.is_empty());
+        let stats = stats(&m.ext);
+        assert_eq!((stats.initialized, stats.native_frames), (1, 1));
+        assert!(stats.reason.is_none(), "{:?}", stats.reason);
     }
+}
+
+fn planes(m: &Machine<JitCpu>) -> [Vec<u8>; 3] {
+    let descriptors = read(&m.cpu, CONTEXT + OUTPUT, 48).unwrap();
+    std::array::from_fn(|plane| {
+        let [width, height, stride, data] =
+            std::array::from_fn(|at| word(&descriptors, plane * 16 + at * 4));
+        (0..height)
+            .flat_map(|row| {
+                let at = data.wrapping_add(row.wrapping_mul(stride));
+                read(&m.cpu, at, width as usize).unwrap()
+            })
+            .collect()
+    })
+}
+
+// spec: CODEC-CALL-2
+#[test]
+fn failed_creation_and_unknown_options_leave_the_guest_decoder() {
+    #[derive(PartialEq)]
+    enum Case {
+        Plays,
+        CreationFails,
+        OptionSet,
+        NeedsKey,
+    }
+    for case in [
+        Case::Plays,
+        Case::CreationFails,
+        Case::OptionSet,
+        Case::NeedsKey,
+    ] {
+        let mut m = fixture(Mode::Native);
+        write_tables(&mut m, Trees::Packed);
+        m.cpu.write(INFO, &info()).unwrap();
+        m.ext.get_mut::<Fixture>().fail = case == Case::CreationFails;
+        let guest = m.resolve_import(MODULE, "guest-init").unwrap();
+        m.cpu
+            .write(CODE + 0x380, &[0xb8, 7, 0, 0, 0, 0xc3])
+            .unwrap();
+        let binding = &mut m.ext.get_mut::<Provider>().bindings[0];
+        binding.create.original = guest;
+        binding.packet.original = CODE + 0x380;
+        binding.build.control = None;
+        binding.build.starts_gray = case != Case::NeedsKey;
+        let create = m.resolve_import(MODULE, "create_0").unwrap();
+        let packet = m.resolve_import(MODULE, "packet_0").unwrap();
+        let done = m.resolve_import(MODULE, "done").unwrap();
+        let mut caller = Asm::new(CODE);
+        caller.push_imm(TABLES).mov_ecx_imm(CONTEXT);
+        caller.bytes.push(0xba);
+        caller.bytes.extend_from_slice(&INFO.to_le_bytes());
+        caller.call(create).add_esp(4).mov_mem_eax(RESULT);
+        // The caller may still set the first frame's number.
+        caller.mov_mem_imm(CONTEXT + CURRENT, 3);
+        if case == Case::OptionSet {
+            caller.mov_mem_imm(CONTEXT + PP_LEVEL, 2);
+        }
+        caller.mov_ecx_imm(CONTEXT);
+        caller.bytes.push(0xba);
+        caller.bytes.extend_from_slice(&PACKET.to_le_bytes());
+        caller
+            .push_imm(GRANULE)
+            .call(packet)
+            .add_esp(4)
+            .mov_mem_eax(RESULT + 4)
+            .call(done);
+        m.cpu.write(CODE, &caller.bytes).unwrap();
+        m.spawn("Theora guest fallback", CODE, &[], 0x10000)
+            .unwrap();
+        let result = m.run_virtual(1_000_000);
+        assert!(matches!(result, RunResult::Exited(0)), "{result:?}");
+        let native = case == Case::Plays;
+        let created = if case == Case::CreationFails {
+            u32::MAX
+        } else {
+            0
+        };
+        assert_eq!(m.cpu.read_u32(RESULT).unwrap(), created);
+        // The guest's decoder returns 7, the native one reports a repeat.
+        let answer = if native { 1 } else { 7 };
+        assert_eq!(m.cpu.read_u32(RESULT + 4).unwrap(), answer);
+        let provider = m.ext.get::<Provider>();
+        assert_eq!(provider.decoders.contains_key(&CONTEXT), native);
+        assert_eq!(stats(&m.ext).native_frames, u64::from(native));
+        let handed_back = matches!(case, Case::OptionSet | Case::NeedsKey);
+        assert_eq!(stats(&m.ext).reason.is_some(), handed_back);
+    }
+}
+
+#[test]
+fn linked_trees_convert_and_malformed_ones_are_refused() {
+    let convert = |nodes: &[[u8; 4]], trees| {
+        let mut cpu = JitCpu::new(PARK_ADDR, false).unwrap();
+        cpu.map(TREE & !(PAGE - 1), PAGE, Prot::RW).unwrap();
+        cpu.write(TREE, &nodes.concat()).unwrap();
+        linked_tree(&cpu, TREE, trees)
+    };
+    let at = |n: u32| (TREE + n * 4).to_le_bytes();
+    // Two bits at once: a one-bit code fills half of the slots.
+    let nodes = [
+        [2, 0, 0, 0],
+        at(5),
+        at(5),
+        at(6),
+        at(7),
+        [0, 1, 1, 0],
+        [0, 2, 2, 0],
+        [0, 9, 2, 0],
+    ];
+    assert_eq!(
+        convert(&nodes, Trees::Nodes),
+        Ok(vec![1, -257, 3, 1, -258, -265])
+    );
+    // Token 9 is the internal 56, 1 and 2 are 16 and 17.
+    assert_eq!(
+        convert(&nodes, Trees::RawNodes),
+        Ok(vec![1, -272, 3, 1, -273, -312])
+    );
+    // A token with an extra bit becomes two internal ones.
+    let extra = [[1, 0, 0, 0], at(3), at(4), [0, 13, 1, 0], [0, 9, 1, 0]];
+    assert_eq!(
+        convert(&extra, Trees::RawNodes),
+        Ok(vec![1, 3, -312, 1, -316, -317])
+    );
+    // A tree of one token needs no bits.
+    assert_eq!(
+        convert(&[[0, 9, 0, 0]], Trees::RawNodes),
+        Ok(vec![1, -56, -56])
+    );
+    for (slot, value) in [
+        // A loop, a slot of another code, and codes with no or too many bits.
+        (4, at(0)),
+        (1, at(6)),
+        (5, [0, 1, 0, 0]),
+        (5, [0, 1, 3, 0]),
+        // Not a token of the bitstream, and wide nodes.
+        (6, [0, 32, 2, 0]),
+        (0, [8, 0, 0, 0]),
+    ] {
+        let mut nodes = nodes;
+        nodes[slot] = value;
+        assert!(
+            convert(&nodes, Trees::RawNodes).is_err(),
+            "{slot} {value:?}"
+        );
+    }
+}
+
+// spec: CODEC-CALL-2
+#[test]
+fn codes_longer_than_the_native_decoder_reads_are_refused() {
+    // One leaf at each depth down to 31, the deepest with three extra bits.
+    const NODES: u32 = TREE & !(PAGE - 1);
+    let mut nodes = Vec::new();
+    for depth in 0..31u32 {
+        let at = |n: u32| (NODES + n * 4).to_le_bytes();
+        let node = depth * 5;
+        let next = if depth == 30 { node + 4 } else { node + 5 };
+        let used = u8::from(depth != 0);
+        nodes.extend([[1, 0, used, 0], at(next), at(node + 3), [0, 9, 1, 0]]);
+        nodes.push([0, 31, 1, 0]);
+    }
+    let mut cpu = JitCpu::new(PARK_ADDR, false).unwrap();
+    cpu.map(NODES, PAGE, Prot::RW).unwrap();
+    cpu.write(NODES, &nodes.concat()).unwrap();
+    let tree = linked_tree(&cpu, NODES, Trees::RawNodes);
+    assert_eq!(tree, Err("Huffman code too long".into()));
+}
+
+// spec: CODEC-CALL-2
+#[test]
+fn options_the_native_decoder_lacks_return_the_stream_at_a_key_frame() {
+    // An empty packet, an option, then packets that are and are not key frames.
+    for (known, offset) in [(true, PP_LEVEL), (false, STRIPE), (false, PP_LEVEL)] {
+        let mut m = fixture(Mode::Native);
+        write_tables(&mut m, Trees::Packed);
+        m.cpu.write(INFO, &info()).unwrap();
+        let guest = m.resolve_import(MODULE, "guest-init").unwrap();
+        m.cpu
+            .write(CODE + 0x380, &[0xb8, 7, 0, 0, 0, 0xc3])
+            .unwrap();
+        let binding = &mut m.ext.get_mut::<Provider>().bindings[0];
+        binding.create.original = guest;
+        binding.packet.original = CODE + 0x380;
+        binding.build.filters = false;
+        if !known {
+            binding.build.control = None;
+        }
+        let create = m.resolve_import(MODULE, "create_0").unwrap();
+        let packet = m.resolve_import(MODULE, "packet_0").unwrap();
+        let done = m.resolve_import(MODULE, "done").unwrap();
+        m.cpu.write_u32(PACKET, PACKET + 0x100).unwrap();
+        let mut caller = Asm::new(CODE);
+        caller.push_imm(TABLES).mov_ecx_imm(CONTEXT);
+        caller.bytes.push(0xba);
+        caller.bytes.extend_from_slice(&INFO.to_le_bytes());
+        caller.call(create).add_esp(4);
+        for (n, len) in [0, 0, 5, 0].into_iter().enumerate() {
+            if n == 1 {
+                caller.mov_mem_imm(CONTEXT + offset, 3);
+            }
+            caller.mov_mem_imm(PACKET + 4, len).mov_ecx_imm(CONTEXT);
+            caller.bytes.push(0xba);
+            caller.bytes.extend_from_slice(&PACKET.to_le_bytes());
+            caller.push_imm(GRANULE).call(packet).add_esp(4);
+            caller.mov_mem_eax(RESULT + 4 * n as u32);
+        }
+        caller.call(done);
+        m.cpu.write(CODE, &caller.bytes).unwrap();
+        m.spawn("Theora hand-over", CODE, &[], 0x10000).unwrap();
+        let result = m.run_virtual(1_000_000);
+        assert!(matches!(result, RunResult::Exited(0)), "{result:?}");
+        let answers = [0, 4, 8, 12].map(|at| m.cpu.read_u32(RESULT + at).unwrap());
+        // The guest's decoder returns 7, the native one reports repeats.
+        assert_eq!(answers, [1, 1, 7, 7]);
+        assert_eq!(m.cpu.read_u32(CONTEXT + CURRENT).unwrap(), 2);
+        assert!(m.ext.get::<Provider>().decoders.is_empty());
+        let stats = stats(&m.ext);
+        assert_eq!(stats.native_frames, 2);
+        assert!(stats.reason.is_some());
+    }
+}
+
+fn bind_family(e: &mut Env<'_>, family: &Family) -> Result<(), String> {
+    let ranges = [ExecutableRange {
+        start: CODE,
+        len: PAGE,
+    }];
+    let found = recognize_family(&ranges, family, &mut |a, n| read(e.cpu, a, n).ok())?;
+    found.map_or(Ok(()), |found| bind(e, found))
 }
 
 fn family_fixture() -> (Family, Vec<u8>) {
@@ -311,18 +602,9 @@ fn complete_family_admission_rejects_changed_code_and_tables() {
             bytes[offset] ^= 1;
         }
         m.cpu.write(CODE, &bytes).unwrap();
-        m.visit_context(None, |e| {
-            bind_family(
-                e,
-                &[ExecutableRange {
-                    start: CODE,
-                    len: PAGE,
-                }],
-                &family,
-            )
-        })
-        .unwrap()
-        .unwrap();
+        m.visit_context(None, |e| bind_family(e, &family))
+            .unwrap()
+            .unwrap();
         assert_eq!(stats(&m.ext).installed, u64::from(change.is_none()));
         assert_eq!(m.sys.redirects.len(), if change.is_none() { 3 } else { 0 });
         assert_eq!(read(&m.cpu, CODE, PAGE as usize).unwrap(), bytes);
@@ -343,20 +625,11 @@ fn unowned_decoder_declines_without_guest_memory_changes() {
     install(&mut m.ext, Mode::Native);
     let (family, bytes) = family_fixture();
     m.cpu.write(CODE, &bytes).unwrap();
-    m.visit_context(None, |e| {
-        bind_family(
-            e,
-            &[ExecutableRange {
-                start: CODE,
-                len: PAGE,
-            }],
-            &family,
-        )
-    })
-    .unwrap()
-    .unwrap();
+    m.visit_context(None, |e| bind_family(e, &family))
+        .unwrap()
+        .unwrap();
     let packet = m.resolve_import(MODULE, "packet_0").unwrap();
-    let init = m.resolve_import(MODULE, "init_0").unwrap();
+    let init = m.resolve_import(MODULE, "create_0").unwrap();
     let done = m.resolve_import(MODULE, "done").unwrap();
     let mut caller = Asm::new(CODE + PAGE);
     caller.mov_ecx_imm(CONTEXT);
@@ -385,7 +658,7 @@ fn unowned_decoder_declines_without_guest_memory_changes() {
     assert_eq!(stats(&m.ext).native_frames, 0);
 }
 
-fn packet_body(result: u32, frame_type: u8) -> Asm {
+fn packet_body(result: u32) -> Asm {
     // Authored guest oracle for gray all-EOB and first empty packets.
     // Both publish gray references and granule 64 in this ABI fixture.
     let mut code = Asm::new(CODE + 0x500);
@@ -414,10 +687,6 @@ fn packet_body(result: u32, frame_type: u8) -> Asm {
         .mov_mem_imm(CONTEXT + GRANPOS + 4, 0)
         .mov_mem_imm(GRANULE, 64)
         .mov_mem_imm(GRANULE + 4, 0);
-    code.bytes.extend_from_slice(&[0xc6, 0x05]);
-    code.bytes
-        .extend_from_slice(&(CONTEXT + FRAME_TYPE).to_le_bytes());
-    code.bytes.push(frame_type);
     code.bytes.extend_from_slice(&[0x5f, 0x5e, 0xb8]);
     code.bytes.extend_from_slice(&result.to_le_bytes());
     code.ret();
@@ -428,17 +697,17 @@ fn packet_body(result: u32, frame_type: u8) -> Asm {
 #[test]
 fn packet_pixels_state_and_result_match_guest() {
     // The device fixture's all-EOB keyframe and the ABI fixture's empty packet.
-    for (input, result, frame_type) in [(Vec::new(), 1, 1), (vec![0; 5], 0, 0)] {
+    for (input, result) in [(Vec::new(), 1), (vec![0; 5], 0)] {
         let mut observations = Vec::new();
         for mode in [Mode::Native, Mode::Verify] {
-            let mut m = fixture(mode, false);
-            let guest = packet_body(result, frame_type);
+            let mut m = fixture(mode);
+            let guest = packet_body(result);
             m.cpu.write(PACKET + 0x100, &input).unwrap();
             m.cpu.write_u32(PACKET, PACKET + 0x100).unwrap();
             m.cpu.write_u32(PACKET + 4, input.len() as u32).unwrap();
             m.cpu.write(CODE + 0x500, &guest.bytes).unwrap();
             m.ext.get_mut::<Provider>().bindings[0].packet.original = CODE + 0x500;
-            let ctor = m.resolve_import(MODULE, "create").unwrap();
+            let ctor = m.resolve_import(MODULE, "fixture").unwrap();
             let packet = m.resolve_import(MODULE, "packet_0").unwrap();
             let done = m.resolve_import(MODULE, "done").unwrap();
             let mut caller = Asm::new(CODE);
@@ -460,27 +729,9 @@ fn packet_pixels_state_and_result_match_guest() {
                 .unwrap();
             let result = m.run_virtual(1_000_000);
             assert!(matches!(result, RunResult::Exited(0)), "{result:?}");
-            let descriptors = read(&m.cpu, CONTEXT + OUTPUT, 48).unwrap();
-            let mut pixels = Vec::new();
-            for plane in 0..3 {
-                let width = word(&descriptors, plane * 16);
-                let height = word(&descriptors, plane * 16 + 4);
-                let stride = word(&descriptors, plane * 16 + 8) as i32;
-                let data = word(&descriptors, plane * 16 + 12);
-                for row in 0..height {
-                    pixels.extend(
-                        read(
-                            &m.cpu,
-                            data.wrapping_add((row as i32 * stride) as u32),
-                            width as usize,
-                        )
-                        .unwrap(),
-                    );
-                }
-            }
             observations.push((
-                pixels,
-                state_read(&m.cpu, CONTEXT, FIXTURE_LAYOUT).unwrap(),
+                planes(&m).concat(),
+                read(&m.cpu, CONTEXT + CURRENT - 8, 24).unwrap(),
                 read(&m.cpu, GRANULE, 8).unwrap(),
                 m.cpu.read_u32(RESULT).unwrap(),
             ));
@@ -526,8 +777,8 @@ fn stripe(e: &mut Env<'_>) -> Outcome {
 // spec: CODEC-CALL-2, DEV-VIDEO-1, WINE-THR-1
 #[test]
 fn stripe_callbacks_observe_published_rows_before_packet_return() {
-    let mut m = fixture(Mode::Native, false);
-    let ctor = m.resolve_import(MODULE, "create").unwrap();
+    let mut m = fixture(Mode::Native);
+    let ctor = m.resolve_import(MODULE, "fixture").unwrap();
     let packet = m.resolve_import(MODULE, "packet_0").unwrap();
     let callback = m.resolve_import(MODULE, "stripe").unwrap();
     let done = m.resolve_import(MODULE, "done").unwrap();
@@ -563,8 +814,8 @@ fn stripe_callbacks_observe_published_rows_before_packet_return() {
 // spec: CODEC-MAP-1, CODEC-CALL-2
 #[test]
 fn unmapping_retires_decoder_state_outside_the_image() {
-    let mut m = fixture(Mode::Native, false);
-    let ctor = m.resolve_import(MODULE, "create").unwrap();
+    let mut m = fixture(Mode::Native);
+    let ctor = m.resolve_import(MODULE, "fixture").unwrap();
     let done = m.resolve_import(MODULE, "done").unwrap();
     let mut caller = Asm::new(CODE);
     caller.call(ctor).call(done);
@@ -640,6 +891,7 @@ fn generated_stream() -> (Setup, Vec<Packet>) {
             ac_scale,
             loop_filter_limits,
             ranges,
+            legacy: Legacy::default(),
         },
         packets,
     )
@@ -778,27 +1030,15 @@ fn substituted_packet_and_changed_controls_restore_committed_references() {
 
 // spec: CODEC-CALL-3
 #[test]
-fn callable_control_and_clear_each_discard_pending_packets() {
-    let mut machine = fixture(Mode::Native, false);
-    let ctor = machine.resolve_import(MODULE, "create").unwrap();
+fn releasing_a_decoder_discards_pending_packets() {
+    let mut machine = fixture(Mode::Native);
+    let ctor = machine.resolve_import(MODULE, "fixture").unwrap();
     let predict = machine.resolve_import(MODULE, "predict").unwrap();
-    let ctl = machine.resolve_import(MODULE, "ctl_0").unwrap();
-    let clear = machine.resolve_import(MODULE, "clear_0").unwrap();
+    let clear = machine.resolve_import(MODULE, "free_0").unwrap();
     let done = machine.resolve_import(MODULE, "done").unwrap();
     let mut caller = Asm::new(CODE);
     caller.call(ctor).call(predict);
-    caller
-        .push_imm(0)
-        .push_imm(0)
-        .push_imm(1)
-        .push_imm(CONTEXT)
-        .call(ctl)
-        .add_esp(16);
-    caller
-        .call(predict)
-        .mov_ecx_imm(CONTEXT)
-        .call(clear)
-        .call(done);
+    caller.mov_ecx_imm(CONTEXT).call(clear).call(done);
     machine.cpu.write(CODE, &caller.bytes).unwrap();
     machine
         .spawn("Theora run-ahead lifetime fixture", CODE, &[], 0x10000)
@@ -809,7 +1049,7 @@ fn callable_control_and_clear_each_discard_pending_packets() {
     ));
     let provider = machine.ext.get::<Provider>();
     assert!(provider.decoders.is_empty());
-    let predicted = 2 * RUN_AHEAD_DEPTH as u64;
+    let predicted = RUN_AHEAD_DEPTH as u64;
     assert_eq!(provider.stats.run_ahead.predicted, predicted);
     assert_eq!(provider.stats.run_ahead.discarded, predicted);
     assert_eq!(provider.stats.run_ahead.committed, 0);

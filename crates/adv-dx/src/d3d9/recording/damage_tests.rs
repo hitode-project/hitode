@@ -2589,6 +2589,13 @@ unsafe impl std::alloc::GlobalAlloc for DrawAllocator {
 #[test]
 // spec: GFX-REC-3 GFX-REC-8 GFX-REC-11
 fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
+    // Zero draws untextured; a full mip chain makes each draw read every level.
+    for levels in [0, 1, 6] {
+        warmed_fixed_draws_allocate_nothing(levels);
+    }
+}
+
+fn warmed_fixed_draws_allocate_nothing(levels: u32) {
     let mut f = fixture();
     let d = f.device;
     let owner = id(&mut f);
@@ -2610,6 +2617,18 @@ fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
     f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
     f.okay("IDirect3DDevice9::SetRenderState", &[d, 7, 0]);
     f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 1]);
+    if levels != 0 {
+        f.m.ext
+            .get_mut::<State>()
+            .tables
+            .insert("IDirect3DTexture9", 0);
+        f.okay(
+            "IDirect3DDevice9::CreateTexture",
+            &[d, 32, 32, levels, 0, 21, 1, output, 0],
+        );
+        let texture = f.m.cpu.read_u32(output).unwrap();
+        f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
+    }
     let admit = |f: &mut Fixture, bound_stream| {
         let mut e = env(f);
         let result = if bound_stream {
@@ -2632,14 +2651,19 @@ fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
         clear(&mut f, 0xff000000);
         frame(&mut env(&mut f), owner).reuse.invalidate();
         let before = f.m.ext.get::<State>().frames.fast_path_draws;
-        if n >= 3 {
-            DRAW_ALLOCATIONS.set(Some(0));
-        }
-        for _ in 0..96 {
+        // Several reads form a set that a frame's first draw retains.
+        let first = usize::from(levels > 1);
+        for _ in 0..first {
             admit(&mut f, bound_stream);
         }
         if n >= 3 {
-            assert_eq!(DRAW_ALLOCATIONS.replace(None), Some(0));
+            DRAW_ALLOCATIONS.set(Some(0));
+        }
+        for _ in first..96 {
+            admit(&mut f, bound_stream);
+        }
+        if n >= 3 {
+            assert_eq!(DRAW_ALLOCATIONS.replace(None), Some(0), "{levels} levels");
             assert_eq!(f.m.ext.get::<State>().frames.fast_path_draws - before, 96);
         }
         f.okay("IDirect3DDevice9::EndScene", &[d]);
@@ -2893,4 +2917,73 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
         outputs.push(frames);
     }
     assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+// spec: GFX-REC-5 GFX-REC-13
+fn alternating_blends_coalesce_only_past_disjoint_draws() {
+    let (mut f, _) = composite_fixture(false);
+    let d = f.device;
+    let owner = id(&mut f);
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    for (state, value) in [(7, 0), (22, 1), (27, 1), (19, 5)] {
+        f.okay("IDirect3DDevice9::SetRenderState", &[d, state, value]);
+    }
+    let vertex = |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0, 1f32.to_bits(), color];
+    // Each sprite draws twice at one place: alpha blended, then additive.
+    // Apart, the twelve sprites form one run per blend. Stacked, each draw
+    // overlaps its predecessors and the order of every blend is visible.
+    for (stacked, expected) in [(false, 2), (true, 24)] {
+        let mut frames = Vec::new();
+        for separate_draws in [true, false] {
+            *frame(&mut env(&mut f), owner) = Recording {
+                separate_draws,
+                ..Default::default()
+            };
+            let start = f.m.ext.get::<State>().frames;
+            // Later frames change one sprite, so most draws are outside the
+            // damage and the others execute clipped.
+            for n in 0..5u32 {
+                let before = f.m.ext.get::<State>().frames;
+                f.okay("IDirect3DDevice9::BeginScene", &[d]);
+                clear(&mut f, 0xff101820);
+                for i in 0..12u32 {
+                    let (x, y) = if stacked {
+                        (4. + (i % 3) as f32, 4.)
+                    } else {
+                        // Bounds include a margin of one pixel on each side.
+                        ((i % 4) as f32 * 4. + 0.75, (i / 4) as f32 * 4. + 0.75)
+                    };
+                    let color = 0x80304050 + i * 0x00050307 + if i == 5 { n * 0x1100 } else { 0 };
+                    let quad = f.packet([
+                        vertex(x, y, color),
+                        vertex(x + 1.5, y, color),
+                        vertex(x, y + 1.5, color),
+                        vertex(x + 1.5, y + 1.5, color),
+                    ]);
+                    for destination in [6, 2] {
+                        f.okay("IDirect3DDevice9::SetRenderState", &[d, 20, destination]);
+                        f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 5, 2, quad, 20]);
+                    }
+                }
+                f.okay("IDirect3DDevice9::EndScene", &[d]);
+                present(&mut f);
+                let after = f.m.ext.get::<State>().frames;
+                if n == 0 {
+                    assert_eq!(
+                        after.uncoalesced_gpu_draws - before.uncoalesced_gpu_draws,
+                        24
+                    );
+                    let draws = after.gpu_draws - before.gpu_draws;
+                    assert_eq!(draws, if separate_draws { 24 } else { expected });
+                }
+                frames.push(latest(&mut f));
+            }
+            let end = f.m.ext.get::<State>().frames;
+            assert!(end.clipped_executions > start.clipped_executions);
+        }
+        let (separate, coalesced) = frames.split_at(5);
+        assert!(separate[0] != separate[4]);
+        assert!(separate == coalesced, "pixels, stacked {stacked}");
+    }
 }

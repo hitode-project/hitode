@@ -11,6 +11,7 @@ description = "Run an x86 Windows guest through the ADV runtime"
 adv-shell = { path = "../../crates/adv-shell" }
 
 [target.'cfg(target_os = "android")'.dev-dependencies]
+adv-runtime = { path = "../../crates/adv-runtime" }
 jni = "0.21.1"
 log = "0.4"
 ndk-context = "0.1.1"

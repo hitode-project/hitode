@@ -1,14 +1,13 @@
 //! Draw runs are built from the existing execution plan. Each command keeps its
 //! own damage and version effects. A run shares one attachment set and one
 //! scissor sequence; its vertices retain primitive order within each scissor.
+//! A draw joins an earlier run only past draws that cover other pixels.
 use super::*;
 use adv_device::gpu::{ProgrammableDraw, Topology};
 use adv_device::surface::Rect;
+use smallvec::SmallVec;
 
-fn draw_at(
-    f: &Recording,
-    n: usize,
-) -> Option<(&fixed::Draw, Option<smallvec::SmallVec<[Rect; 8]>>)> {
+fn draw_at(f: &Recording, n: usize) -> Option<(&fixed::Draw, Option<SmallVec<[Rect; 8]>>)> {
     let entry = f.plan.as_ref().unwrap().at(&f.core, n)?;
     match &*entry.payload.operation {
         Operation::Draw(draw) => Some((draw, entry.effective_scissors)),
@@ -175,8 +174,62 @@ fn combine<'a>(
     merged
 }
 
+/// Draws one run may move ahead of.
+const PASSED: usize = 32;
+
+/// Sprites that alternate between two blends never have an equal neighbor.
+/// Bring later draws of the run at the cursor next to it. They share its
+/// inputs, and every draw they pass has disjoint bounds.
+fn gather(f: &mut Recording) {
+    let start = f.core.cursor.ops;
+    let Some((first, scissors)) = draw_at(f, start) else {
+        return;
+    };
+    // Draws outside the damage retire one by one; scanning from each would
+    // be quadratic.
+    if scissors.as_ref().is_some_and(|clips| clips.is_empty()) {
+        return;
+    }
+    let queries = |n: usize| f.core.commands[n].as_ref().map(|c| c.prior_queries);
+    let mut run = SmallVec::<[usize; 64]>::from_slice(&[0]);
+    let mut passed = SmallVec::<[(usize, Rect); PASSED]>::new();
+    let mut moved = false;
+    // Unrelated states give up early, so their scans stay short.
+    while passed.len() < PASSED.min(run.len() + 4) {
+        let n = start + run.len() + passed.len();
+        let Some((next, next_scissors)) = draw_at(f, n) else {
+            break;
+        };
+        let Some(bounds) = f.core.draw_bounds(n) else {
+            break;
+        };
+        if !f.core.can_merge(start, n) || queries(n) != queries(start) {
+            break;
+        }
+        if passed.iter().all(|(_, r)| r.clipped(bounds).empty())
+            && next_scissors == scissors
+            && compatible(first, next)
+        {
+            moved |= !passed.is_empty();
+            run.push(n - start);
+        } else if bounds.w >= next.target.image.width() && bounds.h >= next.target.image.height() {
+            break;
+        } else {
+            passed.push((n - start, bounds));
+        }
+    }
+    if moved {
+        run.extend(passed.iter().map(|&(n, _)| n));
+        f.core.reorder(start, &run);
+    }
+}
+
 pub(super) fn run(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> {
     let f = frame(env, owner);
+    // A run with finished scissors keeps its members.
+    if f.core.cursor.scissors == 0 {
+        gather(f);
+    }
     let start = f.core.cursor.ops;
     let Some((first, scissors)) = draw_at(f, start) else {
         return Ok(false);

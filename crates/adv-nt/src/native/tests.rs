@@ -1260,6 +1260,40 @@ const WINDOW: u32 = 0x7000;
 /// a fixed distance table can be read.
 const DISTANCES: u32 = 0x5f80;
 
+/// zlib 1.2.4's assembly version.
+const MASM: zlib::InflateLayout = zlib::InflateLayout {
+    shift: 4,
+    end_of_block: 11,
+    bad_data: 26,
+    too_far: zlib::TooFar::Window,
+};
+
+// spec: NAT-BODY-11
+#[test]
+fn packed_inflate_layouts_keep_every_version() {
+    use zlib::{InflateLayout, TooFar};
+    for shift in [0, 4, 12] {
+        for (end_of_block, bad_data) in [(11, 26), (16191, 16209)] {
+            for too_far in [TooFar::Sane(7108 - shift), TooFar::Have, TooFar::Window] {
+                let layout = InflateLayout {
+                    shift,
+                    end_of_block,
+                    bad_data,
+                    too_far,
+                };
+                assert_eq!(InflateLayout::unpack(layout.pack()), layout);
+                assert_eq!(layout.literals(), 852);
+            }
+        }
+    }
+    // Chromium's root index is a bit longer.
+    let larger = InflateLayout {
+        too_far: TooFar::Sane(9028),
+        ..InflateLayout::WINE
+    };
+    assert_eq!(larger.literals(), 1332);
+}
+
 /// Runs one batch with the state layout of `body` and returns the output, the
 /// consumed input, the space left, the mode, the message, and hold and bits.
 fn deflate_batch(
@@ -1308,9 +1342,10 @@ fn deflate_batch(
         cpu.bytes[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
     }
     let mut scratch = adv_cpu::body::Scratch::default();
+    let [packed, sane] = MASM.pack();
     (body.full)(
         &mut adv_cpu::body::GuestMem::new(&mut cpu, &mut scratch),
-        [STREAM, avail[1], 0x1111, 0x2222, 0x3333, 0, 0],
+        [STREAM, avail[1], 0x1111, 0x2222, 0x3333, packed, sane],
     )?;
     let word =
         |at: u32| u32::from_le_bytes(cpu.bytes[at as usize..at as usize + 4].try_into().unwrap());

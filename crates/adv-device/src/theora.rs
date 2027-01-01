@@ -40,6 +40,7 @@ pub struct Plane {
 }
 
 /// Parsed initialization tables, independent of guest pointer width.
+#[derive(Clone)]
 pub struct Setup {
     pub info: [u8; 64],
     pub huffman: [Vec<i16>; 80],
@@ -47,6 +48,17 @@ pub struct Setup {
     pub ac_scale: [u16; 64],
     pub loop_filter_limits: [u8; 64],
     pub ranges: [(Vec<i32>, Vec<u8>); 6],
+    pub legacy: Legacy,
+}
+
+/// What releases before 1.2 do differently.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Legacy {
+    /// Deringing takes its sharpening strengths from the wrong tables.
+    pub sharpening: bool,
+    /// A packet that codes no block still decodes a whole frame, and does not
+    /// report a repeated one.
+    pub whole_empty: bool,
 }
 
 #[repr(C)]
@@ -66,7 +78,13 @@ struct RawSetup {
 }
 
 unsafe extern "C" {
-    fn adv_theora_create(info: *const u8, setup: *const RawSetup, refs: i32) -> *mut c_void;
+    fn adv_theora_create(
+        info: *const u8,
+        setup: *const RawSetup,
+        refs: i32,
+        old_sharpening: i32,
+        whole_empty: i32,
+    ) -> *mut c_void;
     fn adv_theora_info_size() -> usize;
     fn adv_theora_info(decoder: *mut c_void, info: *mut u8) -> u8;
     fn adv_theora_destroy(decoder: *mut c_void);
@@ -194,7 +212,15 @@ impl Decoder {
         // SAFETY: validated setup arrays remain borrowed until create returns;
         // libtheora copies all tables and retains no borrowed pointers.
         let refs = if run_ahead { REFERENCE_SLOTS as i32 } else { 3 };
-        let native = unsafe { adv_theora_create(setup.info.as_ptr(), &raw, refs) };
+        let native = unsafe {
+            adv_theora_create(
+                setup.info.as_ptr(),
+                &raw,
+                refs,
+                setup.legacy.sharpening.into(),
+                setup.legacy.whole_empty.into(),
+            )
+        };
         Ok(Self {
             native: Arc::new(Native(
                 NonNull::new(native).ok_or("Theora initialization failed")?,
@@ -527,6 +553,7 @@ mod tests {
             ac_scale: [100; 64],
             loop_filter_limits: [16; 64],
             ranges: std::array::from_fn(|_| (vec![63], vec![16; 128])),
+            legacy: Legacy::default(),
         }
     }
     // Authored Theora data packets: two one-bit Huffman symbols, EOB and +1.

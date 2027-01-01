@@ -117,7 +117,7 @@ mod png;
 mod profile;
 mod services;
 mod zlib;
-pub use zlib::STATIC_INFLATE_FAST;
+pub use zlib::{InflateLayout, STATIC_INFLATE_FAST, TooFar, static_inflate_fast};
 
 /// The module the bodies' thunks are registered under.
 pub const MODULE: &str = "hitode.native";
@@ -964,7 +964,7 @@ fn bind_one(
 }
 
 /// Binds the body `name` to a library function a game image links statically,
-/// after the caller verified its whole code and constants (CODEC-CALL-4).
+/// after the caller proved the function (CODEC-CALL-4). `inputs` are its.
 pub fn bind_static(
     cpu: &mut dyn Guest,
     sys: &mut Sys,
@@ -972,8 +972,21 @@ pub fn bind_static(
     name: &str,
     entry: u32,
     size: u32,
+    inputs: [Option<adv_cpu::body::Input>; 7],
 ) -> Result<(), String> {
-    bind_one(cpu, sys, ext, &format!("{name}@{entry:x}"), entry, size)
+    bind_one(cpu, sys, ext, &format!("{name}@{entry:x}"), entry, size)?;
+    let direct = sys
+        .direct_bodies
+        .get_mut(&entry)
+        .ok_or("no direct body to give inputs")?;
+    direct.inputs = inputs;
+    let direct = *direct;
+    for (at, body) in ext.get_or_default::<Entries>().0.iter_mut().flatten() {
+        if *at == entry {
+            *body = direct;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Default)]

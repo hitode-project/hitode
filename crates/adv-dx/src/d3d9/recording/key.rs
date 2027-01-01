@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 use std::hash::Hash;
 type Hasher = xxhash_rust::xxh3::Xxh3;
 
+use crate::record::damage::Inputs;
 pub(in crate::d3d9) use crate::record::key::hash;
 use crate::record::key::rect;
 fn color_shape(i: &Image) -> u8 {
@@ -138,7 +139,7 @@ pub(super) struct Bindings {
     signature: BindingSignature,
     pub(super) mask: u32,
     pub(super) output: [Option<Content>; 4],
-    pub(super) samples: SmallVec<[Content; 4]>,
+    pub(super) samples: Inputs<Content>,
 }
 
 pub(in crate::d3d9) fn outputs(env: &Env<'_>, d: &Device) -> [Option<Content>; 4] {
@@ -190,7 +191,7 @@ pub(super) fn bind(env: &mut Env<'_>, owner: Id) -> Result<(), u32> {
         return Ok(());
     }
     let hot = d.hot.borrow();
-    let mut samples = SmallVec::new();
+    let mut samples = SmallVec::<[Content; 4]>::new();
     let mask = programmable::sample_mask(env, &hot)?;
     for (_, id) in hot.sampled_textures(mask) {
         sample(env, id, &mut samples);
@@ -203,7 +204,7 @@ pub(super) fn bind(env: &mut Env<'_>, owner: Id) -> Result<(), u32> {
         signature,
         mask,
         output,
-        samples,
+        samples: samples.into_iter().collect(),
     });
     Ok(())
 }
@@ -213,7 +214,7 @@ pub(super) struct Prepared {
     pub lookups: u64,
     pub operation: Operation,
     pub key: u128,
-    pub reads: SmallVec<[Content; 4]>,
+    pub reads: Inputs<Content>,
     pub samples: SmallVec<[damage::sampling::Read; 2]>,
     pub writes: SmallVec<[(Content, bool); 4]>,
     pub bytes: usize,
@@ -349,7 +350,8 @@ fn prepare_checked(
     };
     validate(&operation)?;
     let mut h = xxhash_rust::xxh3::Xxh3::new();
-    let (mut reads, mut writes, mut bytes) = (SmallVec::new(), SmallVec::new(), 0);
+    let mut reads = SmallVec::<[Content; 4]>::new();
+    let (mut writes, mut bytes) = (SmallVec::new(), 0);
     let mut write = |c: Content, overwrite| {
         c.hash(&mut h);
         writes.push((c, overwrite));
@@ -556,6 +558,11 @@ fn prepare_checked(
         (damage::bounds(env, d, &operation), false)
     };
     let samples = damage::sampling::prepare(env, d, &operation, &reads);
+    // Draws that only read their textures share the binding's list.
+    let reads = match &d.frame.binding_cache {
+        Some(bindings) if *bindings.samples == *reads => bindings.samples.clone(),
+        _ => reads.into_iter().collect(),
+    };
     // Programmable streams already own these exact inputs; bounds have consumed
     // the neutral representation and backend execution only reads the streams.
     if let Operation::Draw(d) = &mut operation
