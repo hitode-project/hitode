@@ -237,6 +237,7 @@ int main(void) {
     /* It cannot cue, so nothing waits for it. */
     cannot_cue = TRUE;
     EXPECT("P", "1", "pe");
+    EXPECT("R", "1", "per");
     cannot_cue = FALSE;
 
     check_window();

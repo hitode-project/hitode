@@ -1343,7 +1343,8 @@ fn pause_members(env: &mut Env<'_>, request: Transition, previous: u32, then: Th
 /// The members accepted Pause, but `hr` (S_FALSE) says that some are still
 /// pausing. The graph reports `target` at once, and a worker queues EC_PAUSED
 /// and runs the members if the graph is to run, once every one has paused. As
-/// in quartz, a member that says it cannot cue is not waited for.
+/// in quartz, a member that says it cannot cue is not waited for, yet the
+/// caller still gets `hr`.
 fn cue(env: &mut Env<'_>, request: Transition, target: u32, hr: u32, then: Then) -> Outcome {
     let graph = request.graph;
     state::cue(
@@ -1356,7 +1357,15 @@ fn cue(env: &mut Env<'_>, request: Transition, target: u32, hr: u32, then: Then)
             if !cued {
                 notify(env, graph, EC_PAUSED, S_OK, 0);
                 if target == RUNNING {
-                    return ran(env, request, None, then);
+                    return ran(
+                        env,
+                        request,
+                        None,
+                        Box::new(move |env, mut results| {
+                            results.push(hr);
+                            then(env, results)
+                        }),
+                    );
                 }
                 return flush_posts(env, Box::new(move |env, _| then(env, vec![hr])));
             }
@@ -2548,7 +2557,7 @@ mod tests {
             (PAUSING, "PF+", &[1, 0], "pr"),
             (PAUSING, "W+", &[1], "ps"),
             (CANNOT_CUE, "P+", &[1], "pe"),
-            (CANNOT_CUE, "R+", &[0], "per"),
+            (CANNOT_CUE, "R+", &[1], "per"),
             ((S_OK, S_OK), "P+", &[0], "pe"),
             ((S_OK, S_OK), "PP+", &[0, 0], "pee"),
             ((S_OK, S_OK), "PRP+", &[0, 0, 0], "perpe"),

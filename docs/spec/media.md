@@ -147,7 +147,7 @@ Withdrawn: MEDIA-GRAPH-19
 
 ### MEDIA-GRAPH-20 Asynchronous run
 
-**Rule**: When the pause of IMediaControl::Run from Stopped returns S_FALSE, Run MUST return S_FALSE and report Running unless a member's GetState(0) gives VFW_S_CANT_CUE. A worker MUST then run the members once all have paused unless Pause or Stop comes first, and streams MUST stay paused until then. Otherwise, and for IMediaFilter::Run from any state, the graph MUST run every member at once.
+**Rule**: When the pause of IMediaControl::Run from Stopped returns S_FALSE, Run MUST return S_FALSE and report Running. A worker MUST then run the members once all have paused unless Pause or Stop comes first, and streams MUST stay paused until then. When a member's GetState(0) gives VFW_S_CANT_CUE, and for IMediaFilter::Run from any state, the graph MUST run every member at once.
 **Verification**: Test
 
 Pause and Stop cancel earlier Run requests even during a guest callback. A canceled request MUST neither call further members nor publish a new running state. Failed asynchronous startup MUST abort the completion wait and leave Run retryable.
