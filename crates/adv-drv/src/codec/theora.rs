@@ -2,6 +2,7 @@
 use super::{
     Entry, Mode,
     ogg::{self, Packet, Source},
+    recognition::{Body, Image, unchanged},
     run_ahead::{self, RunAhead, Staging},
     sandbox::Place,
     theora_proof::{self, Build, Control as ControlFields, Creator, Fields, Function},
@@ -11,7 +12,6 @@ use adv_cpu::backend::{Guest, GuestExt, Reg};
 use adv_device::theora::{Decoder, Frame, Legacy, Output, RUN_AHEAD_DEPTH, Setup, State};
 use adv_machine::{Conv, Env, Ext, HostFn, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Instant;
 
@@ -142,7 +142,7 @@ struct Binding {
     packet: Entry,
     free: Option<Entry>,
     /// The code whose change ends native decoding.
-    snapshots: Vec<(u32, Vec<u8>)>,
+    snapshots: Vec<Body>,
 }
 struct Instance {
     binding: usize,
@@ -266,46 +266,50 @@ pub(super) fn host_fn(module: &str, name: &str) -> Option<HostFn> {
     })
 }
 
-/// `code` and `exports` are those of the image at `image`.
+/// A decoder library the native one can replace, and its code.
+pub(super) struct Recognized {
+    build: Build,
+    snapshots: Vec<Body>,
+}
+
+/// `creator` learns of each function that creates a decoder before its proof.
 // spec: CODEC-MAP-1, CODEC-PROOF-1
-pub(super) fn bind(
-    e: &mut Env<'_>,
-    image: Range<u32>,
-    code: &[Range<u32>],
-    exports: &[u32],
-) -> Result<(), String> {
-    let found = {
-        let cpu = &*e.cpu;
-        theora_proof::recognize(image, code, exports, &mut |address, bytes| {
-            cpu.read(address, bytes).is_ok()
-        })
-    };
+pub(super) fn recognize(
+    image: &Image,
+    creator: &mut dyn FnMut(Body),
+) -> Result<Option<Recognized>, String> {
+    let body = |function: &Function| (function.entry, function.bytes.clone());
+    let found = theora_proof::recognize(image, &mut |found| creator(body(found.function())));
     if let Some(build) = found {
         let functions = [
             Some(build.create.function()),
             Some(&build.packet),
             build.free.as_ref(),
         ];
-        let snapshots = functions
-            .into_iter()
-            .flatten()
-            .map(|function| (function.entry, function.bytes.clone()))
-            .collect();
-        return bind_build(e, build, snapshots);
+        let snapshots = functions.into_iter().flatten().map(body).collect();
+        return Ok(Some(Recognized { build, snapshots }));
     }
-    let ranges: Vec<_> = code
+    let ranges: Vec<_> = image
+        .code
         .iter()
         .map(|range| ExecutableRange {
             start: range.start,
             len: range.end - range.start,
         })
         .collect();
-    bind_family(e, &ranges, &Family::parse(FAMILY)?)
+    recognize_family(&ranges, &Family::parse(FAMILY)?, &mut |address, len| {
+        let mut bytes = vec![0; len];
+        image.read(address, &mut bytes).then_some(bytes)
+    })
 }
 
-fn bind_family(e: &mut Env<'_>, ranges: &[ExecutableRange], family: &Family) -> Result<(), String> {
-    let Some(library) = family.scan(ranges, &mut |a, n| read(e.cpu, a, n).ok()) else {
-        return Ok(());
+fn recognize_family(
+    ranges: &[ExecutableRange],
+    family: &Family,
+    read: &mut dyn FnMut(u32, usize) -> Option<Vec<u8>>,
+) -> Result<Option<Recognized>, String> {
+    let Some(library) = family.scan(ranges, &mut |address, len| read(address, len)) else {
+        return Ok(None);
     };
     let field = |name: &str| {
         let missing = || format!("missing Theora layout field {name}");
@@ -344,10 +348,17 @@ fn bind_family(e: &mut Env<'_>, ranges: &[ExecutableRange], family: &Family) -> 
         },
         size: field("init_bytes")?,
     };
-    bind_build(e, build, library.snapshots)
+    Ok(Some(Recognized {
+        build,
+        snapshots: library.snapshots,
+    }))
 }
 
-fn bind_build(e: &mut Env<'_>, build: Build, snapshots: Vec<(u32, Vec<u8>)>) -> Result<(), String> {
+pub(super) fn bind(e: &mut Env<'_>, found: Recognized) -> Result<(), String> {
+    let Recognized { build, snapshots } = found;
+    if !snapshots.iter().all(|body| unchanged(e, body)) {
+        return Err("Theora changed before its recognition ended".into());
+    }
     let index = e.ext.get::<Provider>().bindings.len();
     let functions = [
         ("create", Some(build.create.function())),
@@ -366,6 +377,7 @@ fn bind_build(e: &mut Env<'_>, build: Build, snapshots: Vec<(u32, Vec<u8>)>) -> 
     // Publish the redirects together, after every trampoline exists.
     for (hook, bytes) in &hooks {
         super::redirect(e.sys, hook, bytes);
+        super::retranslate(e.cpu, hook.entry)?;
     }
     let mut hooks = hooks.into_iter().map(|(hook, _)| hook);
     let (create, packet, free) = (hooks.next().unwrap(), hooks.next().unwrap(), hooks.next());

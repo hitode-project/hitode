@@ -1,11 +1,14 @@
 //! Recognizes statically linked zlib by its messages and behavior (CODEC-CALL-4).
-use super::sandbox::{Code, Fuel, Place, Random, Read, Sandbox, find};
+use super::{
+    recognition::{Body, Image, unchanged},
+    retranslate,
+    sandbox::{Code, Fuel, Place, Random, Sandbox, find},
+};
 use adv_cpu::body::{Input, Mem, Stop};
 use adv_machine::Env;
 use adv_nt::native::{
     InflateLayout, STATIC_INFLATE_FAST, TooFar, bind_static, static_inflate_fast,
 };
-use std::ops::Range;
 
 /// What `inflate_fast` reports, in every version since 1.2.0.
 const MESSAGES: [&[u8]; 3] = [
@@ -29,60 +32,67 @@ struct Build {
     messages: [u32; 3],
 }
 
+/// An `inflate_fast` the native body can replace.
+pub(super) struct Recognized {
+    body: Body,
+    build: Build,
+}
+
 // spec: CODEC-CALL-4
-pub(super) fn bind(e: &mut Env<'_>, image: Range<u32>, code: &[Range<u32>]) -> Result<(), String> {
-    let found = {
-        let cpu = &*e.cpu;
-        recognize(image, code, &mut |address, bytes| {
-            cpu.read(address, bytes).is_ok()
-        })
-    };
+pub(super) fn bind(e: &mut Env<'_>, found: Vec<Recognized>) -> Result<(), String> {
     let mut result = Ok(());
-    for (entry, size, build) in found {
-        let [packed, sane] = build.layout.pack();
-        let [stream, start] = build.places.map(|place| {
-            Some(match place {
-                Place::Stack(n) => Input::Stack(n),
-                Place::Eax => Input::Eax,
-                Place::Ecx => Input::Ecx,
-                Place::Edx => Input::Edx,
-            })
-        });
-        let [a, b, c] = build.messages.map(|message| Some(Input::Const(message)));
-        let inputs = [
-            stream,
-            start,
-            a,
-            b,
-            c,
-            Some(Input::Const(packed)),
-            Some(Input::Const(sane)),
-        ];
+    for Recognized { body, build } in found {
         // One copy that cannot be bound does not keep the others from it.
-        result = result.and(bind_static(
-            e.cpu,
-            e.sys,
-            e.ext,
-            STATIC_INFLATE_FAST,
-            entry,
-            size,
-            inputs,
-        ));
+        result = result.and(bind_one(e, &body, &build));
     }
     result
 }
 
-/// Every proven `inflate_fast` in the image, with its size.
-fn recognize(
-    image: Range<u32>,
-    code: &[Range<u32>],
-    read: &mut Read<'_>,
-) -> Vec<(u32, u32, Build)> {
-    let messages = find(image.clone(), &MESSAGES, read);
+fn bind_one(e: &mut Env<'_>, body: &Body, build: &Build) -> Result<(), String> {
+    if !unchanged(e, body) {
+        return Err("zlib changed before its recognition ended".into());
+    }
+    let (entry, size) = (body.0, body.1.len() as u32);
+    let [packed, sane] = build.layout.pack();
+    let [stream, start] = build.places.map(|place| {
+        Some(match place {
+            Place::Stack(n) => Input::Stack(n),
+            Place::Eax => Input::Eax,
+            Place::Ecx => Input::Ecx,
+            Place::Edx => Input::Edx,
+        })
+    });
+    let [a, b, c] = build.messages.map(|message| Some(Input::Const(message)));
+    let inputs = [
+        stream,
+        start,
+        a,
+        b,
+        c,
+        Some(Input::Const(packed)),
+        Some(Input::Const(sane)),
+    ];
+    bind_static(
+        e.cpu,
+        e.sys,
+        e.ext,
+        STATIC_INFLATE_FAST,
+        entry,
+        size,
+        inputs,
+    )?;
+    retranslate(e.cpu, entry)
+}
+
+/// Every proven `inflate_fast` in the image.
+pub(super) fn recognize(image: &Image) -> Vec<Recognized> {
+    let mut read = |address, out: &mut [u8]| image.read(address, out);
+    let (range, code) = (image.range.clone(), &image.code);
+    let messages = find(range.clone(), &MESSAGES, &mut read);
     if messages.iter().any(Vec::is_empty) {
         return Vec::new();
     }
-    let code = Code::read(code.iter().cloned(), read);
+    let code = Code::read(code.iter().cloned(), &mut read);
     let places = code.references(&messages[2]);
     let fuel = Fuel::new(FUEL);
     let mut tried = std::collections::BTreeSet::new();
@@ -92,19 +102,23 @@ fn recognize(
         .zip(code.entries_before(&places, REACH, NEAREST))
     {
         let containing = entries.into_iter().filter_map(|entry| {
-            let size = code.body(entry, REACH)?.len() as u32;
-            (place - entry < size).then_some((entry, size))
+            let body = code.body(entry, REACH)?;
+            (((place - entry) as usize) < body.len()).then_some((entry, body))
         });
-        for (entry, size) in containing.take(4) {
+        for (entry, body) in containing.take(4) {
             if !tried.insert(entry) {
                 continue;
             }
-            let Ok(mut sandbox) = Sandbox::new(image.clone(), DATA as u32, 0, &[], &fuel, read)
+            let Ok(mut sandbox) =
+                Sandbox::new(range.clone(), DATA as u32, 0, &[], &fuel, &mut read)
             else {
                 return found;
             };
             if let Some(build) = prove(&mut sandbox, entry) {
-                found.push((entry, size, build));
+                found.push(Recognized {
+                    body: (entry, body.to_vec()),
+                    build,
+                });
                 break;
             }
         }

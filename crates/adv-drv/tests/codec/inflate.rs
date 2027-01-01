@@ -1,5 +1,4 @@
 use super::*;
-use adv_abi::code_signature::ExecutableRange;
 use adv_cpu::{
     JitCpu,
     backend::{Guest, Prot, asm::Asm},
@@ -13,30 +12,25 @@ use adv_machine::{
 /// zlib sources by clang for 32-bit Windows with size optimization.
 const LIBRARY: &[u8] = include_bytes!("../data/inflate-x86.bin");
 
-fn recognize_file(file: &[u8]) -> Vec<(u32, u32, Build)> {
-    let pe = adv_pe::Pe::parse(file).unwrap();
+fn image(pe: &adv_pe::Pe) -> Image {
     let base = pe.image_base;
-    let code: Vec<_> = pe
-        .sections
-        .iter()
-        .filter(|section| section.is_executable())
-        .map(|section| {
-            let start = base + section.virtual_address;
-            start..start + section.mem_size()
-        })
-        .collect();
-    recognize(
-        base..base + pe.size_of_image,
-        &code,
-        &mut |address, bytes| {
-            let at = address.wrapping_sub(base) as usize;
-            let Some(source) = pe.image.get(at..at.saturating_add(bytes.len())) else {
-                return false;
-            };
-            bytes.copy_from_slice(source);
-            true
-        },
-    )
+    let executable = pe.sections.iter().filter(|section| section.is_executable());
+    Image {
+        range: base..base + pe.size_of_image,
+        bytes: pe.image.clone(),
+        code: executable
+            .map(|section| {
+                let start = base + section.virtual_address;
+                start..start + section.mem_size()
+            })
+            .collect(),
+        exports: Vec::new(),
+    }
+}
+
+fn recognize_file(file: &[u8]) -> Vec<(u32, Build)> {
+    let found = recognize(&image(&adv_pe::Pe::parse(file).unwrap()));
+    found.iter().map(|one| (one.body.0, one.build)).collect()
 }
 
 fn patched(old: &[u8], new: &[u8]) -> Vec<u8> {
@@ -50,7 +44,7 @@ fn patched(old: &[u8], new: &[u8]) -> Vec<u8> {
 #[test]
 fn a_library_without_a_signature_is_recognized_by_what_it_does() {
     let found = recognize_file(LIBRARY);
-    let [(_, _, build)] = found[..] else {
+    let [(_, build)] = found[..] else {
         panic!("{found:?}");
     };
     assert_eq!(build.places, [Place::Stack(0), Place::Stack(1)]);
@@ -65,7 +59,7 @@ fn a_library_without_a_signature_is_recognized_by_what_it_does() {
     let other = patched(&16191u32.to_le_bytes(), &11u32.to_le_bytes());
     let found = recognize_file(&other);
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].2.layout.end_of_block, 11);
+    assert_eq!(found[0].1.layout.end_of_block, 11);
 }
 
 // spec: CODEC-PROOF-1
@@ -107,7 +101,7 @@ fn bound_batches_leave_what_the_guest_function_leaves() {
     const BASE: u32 = 0x0300_0000;
     let pe = adv_pe::Pe::parse(LIBRARY).unwrap();
     let base = pe.image_base;
-    let [(entry, _, build)] = recognize_file(LIBRARY)[..] else {
+    let [(entry, build)] = recognize_file(LIBRARY)[..] else {
         panic!("one function");
     };
     for index in 0..8 {
@@ -122,22 +116,14 @@ fn bound_batches_leave_what_the_guest_function_leaves() {
             super::super::install(&mut m.ext, mode);
             let size = pe.size_of_image.next_multiple_of(PAGE);
             m.cpu.map(base, size, Prot::RWX).unwrap();
-            let image = pe.image.get(..pe.size_of_image as usize).unwrap();
-            m.cpu.write(base, image).unwrap();
+            let bytes = pe.image.get(..pe.size_of_image as usize).unwrap();
+            m.cpu.write(base, bytes).unwrap();
             m.cpu.map(BASE, DATA as u32, Prot::RW).unwrap();
             m.cpu.write(BASE, &case.bytes).unwrap();
             m.cpu.map(CALLER, PAGE, Prot::RX).unwrap();
-            let ranges: Vec<_> = pe
-                .sections
-                .iter()
-                .filter(|section| section.is_executable())
-                .map(|section| ExecutableRange {
-                    start: base + section.virtual_address,
-                    len: section.mem_size(),
-                })
-                .collect();
             m.visit_context(None, |e| {
-                super::super::note_image(e, base, pe.size_of_image, &ranges, &[]);
+                super::super::note_image(e, &[], image(&pe));
+                super::super::recognition::settle(e);
             })
             .unwrap();
             let bound = m.sys.direct_bodies.contains_key(&entry);

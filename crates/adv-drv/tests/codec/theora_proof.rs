@@ -1,6 +1,5 @@
-use super::super::{Mode, mode as codec_mode, theora};
+use super::super::{Mode, mode as codec_mode, recognition, theora};
 use super::*;
-use adv_abi::code_signature::ExecutableRange;
 use adv_cpu::{
     JitCpu,
     backend::{Guest, GuestExt, Prot, asm::Asm},
@@ -46,21 +45,17 @@ impl Library {
         self.pe.image_base..self.pe.image_base + self.pe.size_of_image
     }
 
+    fn image(&self) -> Image {
+        Image {
+            range: self.range(),
+            bytes: self.pe.image.clone(),
+            code: self.code.clone(),
+            exports: self.exports.clone(),
+        }
+    }
+
     fn recognize(&self) -> Option<Build> {
-        let base = self.pe.image_base;
-        recognize(
-            self.range(),
-            &self.code,
-            &self.exports,
-            &mut |address, bytes| {
-                let at = address.wrapping_sub(base) as usize;
-                let source = self.pe.image.get(at..at.saturating_add(bytes.len()));
-                source.is_some_and(|source| {
-                    bytes.copy_from_slice(source);
-                    true
-                })
-            },
-        )
+        recognize(&self.image(), &mut |_| {})
     }
 
     /// The image with `new` for every `old`.
@@ -267,22 +262,14 @@ fn a_recognized_library_plays_the_same_in_every_mode() {
             output: build.fields.output,
             frames: Vec::new(),
         });
-        let ranges: Vec<_> = library
-            .code
-            .iter()
-            .map(|range| ExecutableRange {
-                start: range.start,
-                len: range.end - range.start,
-            })
-            .collect();
         m.visit_context(None, |e| {
-            super::super::note_image(
-                e,
-                image.start,
-                image.end - image.start,
-                &ranges,
-                &library.exports,
-            );
+            super::super::note_image(e, &[], library.image());
+            // The filtered streams start before the proof has ended.
+            if script.len() == FILTERED.len() && mode != Mode::Guest {
+                recognition::hold_creator(e, image.start);
+            } else {
+                recognition::settle(e);
+            }
         })
         .unwrap();
         for import in &library.pe.imports().unwrap()[0].imports {

@@ -3,6 +3,7 @@
 //! The functions are the public ones, whose arguments no version changed. What
 //! their private structure keeps where is measured: each field is the one that
 //! holds the native decoder's value after every packet of a test stream.
+use super::recognition::Image;
 use super::sandbox::{
     Code, FRESH, Fuel, Import, Place, Random, Read, Sandbox, Saved, find, imports,
 };
@@ -151,12 +152,11 @@ impl Function {
 }
 
 /// The decoder the image contains, if it behaves like the native one.
-pub(super) fn recognize(
-    image: Range<u32>,
-    code: &[Range<u32>],
-    exports: &[u32],
-    read: &mut Read<'_>,
-) -> Option<Build> {
+/// `candidate` learns of each function that creates a decoder before its proof.
+pub(super) fn recognize(image: &Image, candidate: &mut dyn FnMut(&Creator)) -> Option<Build> {
+    let read: &mut Read<'_> = &mut |address, out| image.read(address, out);
+    let (code, exports) = (&image.code, &image.exports);
+    let image = image.range.clone();
     let bytes = zigzag();
     let words: Vec<u8> = bytes
         .iter()
@@ -180,7 +180,7 @@ pub(super) fn recognize(
         fuel: Fuel::new(FUEL),
         read,
     };
-    proof.run(&code, &near.into_iter().collect::<Vec<_>>())
+    proof.run(&code, &near.into_iter().collect::<Vec<_>>(), candidate)
 }
 
 /// Where the C runtime keeps the heap it created. An image that has not run
@@ -226,11 +226,16 @@ impl Proof<'_, '_> {
         Some(sandbox)
     }
 
-    fn run(&mut self, code: &Code, near: &[u32]) -> Option<Build> {
+    fn run(
+        &mut self,
+        code: &Code,
+        near: &[u32],
+        candidate: &mut dyn FnMut(&Creator),
+    ) -> Option<Build> {
         let streams: Vec<_> = (0..3).map(|format| Stream::new(format, PLAIN)).collect();
         for create in self.creators(code, near, &streams[0]) {
             for trees in [Trees::Packed, Trees::Nodes, Trees::RawNodes] {
-                if let Some(build) = self.prove(code, near, &create, trees, &streams) {
+                if let Some(build) = self.prove(code, near, &create, trees, &streams, candidate) {
                     return Some(build);
                 }
             }
@@ -290,10 +295,12 @@ impl Proof<'_, '_> {
         create: &Creator,
         trees: Trees,
         streams: &[Stream],
+        candidate: &mut dyn FnMut(&Creator),
     ) -> Option<Build> {
         let mut sandbox = self.sandbox()?;
         let base = sandbox.data();
         let (decoder, size) = create.call(&mut sandbox, trees, &streams[0])?;
+        candidate(create);
         let saved = sandbox.save().ok()?;
         let control = control(&mut sandbox, &saved, code, near, decoder, size);
         // A packet of the wrong kind, whose first bit is set.

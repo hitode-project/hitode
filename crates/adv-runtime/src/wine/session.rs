@@ -880,6 +880,7 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
     let video = adv_dx::dshow::pump_video(machine)?;
     machine.ext.insert(VideoDeadline(video));
     let media = adv_drv::media::pump(machine)?;
+    adv_drv::codec::pump(machine)?;
     let woke = machine.sys.released_waits() != released;
     #[cfg(feature = "gpu")]
     {

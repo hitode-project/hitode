@@ -210,6 +210,8 @@ Verify mode MUST compare staged output and state with synchronous decoding.
 The data MUST reach every pixel format, filter level, block end, error and window state the native implementation handles. The function MUST stay guest code after an unknown import, an exhausted instruction budget, or a difference the native implementation has no option for.
 All proofs for one image MUST share one bounded amount of work.
 Calling conventions, structure offsets and mode numbers MUST come from what the function does, never from a game's name, address or hash.
+Proofs MUST run on workers, over the image as it was mapped. The owner MUST bind a result only between guest instructions and only to unchanged code. It MUST then drop what was translated from the entry.
+Once a worker has found a function that creates a decoder, a guest call of it MUST wait for the proof.
 **Verification**: Test
 
 Every build of a library keeps its constant tables and messages. They only select the functions worth a proof.

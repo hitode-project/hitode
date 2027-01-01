@@ -547,6 +547,15 @@ fn options_the_native_decoder_lacks_return_the_stream_at_a_key_frame() {
     }
 }
 
+fn bind_family(e: &mut Env<'_>, family: &Family) -> Result<(), String> {
+    let ranges = [ExecutableRange {
+        start: CODE,
+        len: PAGE,
+    }];
+    let found = recognize_family(&ranges, family, &mut |a, n| read(e.cpu, a, n).ok())?;
+    found.map_or(Ok(()), |found| bind(e, found))
+}
+
 fn family_fixture() -> (Family, Vec<u8>) {
     // The library-signature unit fixture, with all three reviewed hook roles.
     let mut bytes = vec![0; PAGE as usize];
@@ -593,18 +602,9 @@ fn complete_family_admission_rejects_changed_code_and_tables() {
             bytes[offset] ^= 1;
         }
         m.cpu.write(CODE, &bytes).unwrap();
-        m.visit_context(None, |e| {
-            bind_family(
-                e,
-                &[ExecutableRange {
-                    start: CODE,
-                    len: PAGE,
-                }],
-                &family,
-            )
-        })
-        .unwrap()
-        .unwrap();
+        m.visit_context(None, |e| bind_family(e, &family))
+            .unwrap()
+            .unwrap();
         assert_eq!(stats(&m.ext).installed, u64::from(change.is_none()));
         assert_eq!(m.sys.redirects.len(), if change.is_none() { 3 } else { 0 });
         assert_eq!(read(&m.cpu, CODE, PAGE as usize).unwrap(), bytes);
@@ -625,18 +625,9 @@ fn unowned_decoder_declines_without_guest_memory_changes() {
     install(&mut m.ext, Mode::Native);
     let (family, bytes) = family_fixture();
     m.cpu.write(CODE, &bytes).unwrap();
-    m.visit_context(None, |e| {
-        bind_family(
-            e,
-            &[ExecutableRange {
-                start: CODE,
-                len: PAGE,
-            }],
-            &family,
-        )
-    })
-    .unwrap()
-    .unwrap();
+    m.visit_context(None, |e| bind_family(e, &family))
+        .unwrap()
+        .unwrap();
     let packet = m.resolve_import(MODULE, "packet_0").unwrap();
     let init = m.resolve_import(MODULE, "create_0").unwrap();
     let done = m.resolve_import(MODULE, "done").unwrap();

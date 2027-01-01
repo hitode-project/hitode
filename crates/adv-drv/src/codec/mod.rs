@@ -13,6 +13,7 @@ mod inflate;
 mod mdct;
 mod ogg;
 mod readahead;
+mod recognition;
 mod rows;
 mod run_ahead;
 mod sandbox;
@@ -21,6 +22,7 @@ mod theora_proof;
 pub mod vorbisfile;
 
 pub use mdct::{BUNDLED_SIGNATURES, Stats};
+pub use recognition::pump;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -49,7 +51,7 @@ pub fn install(ext: &mut Ext, mode: Mode) {
     theora::install(ext, mode);
     ext.insert(adv_nt::section::ImageBinding {
         mapped: |env, base, pe, path| {
-            match vorbisfile::bind(env, base, pe, path) {
+            match vorbisfile::bind(env, base, &pe, path) {
                 Ok(true) => return,
                 Ok(false) => {}
                 Err(error) => {
@@ -72,7 +74,16 @@ pub fn install(ext: &mut Ext, mode: Mode) {
                     (len != 0).then_some(ExecutableRange { start, len })
                 })
                 .collect();
-            note_image(env, base, pe.size_of_image, &ranges, &exports(base, pe))
+            let image = recognition::Image {
+                range: base..base.saturating_add(pe.size_of_image),
+                code: ranges
+                    .iter()
+                    .map(|range| range.start..range.start.saturating_add(range.len))
+                    .collect(),
+                exports: exports(base, &pe),
+                bytes: pe.image,
+            };
+            note_image(env, &ranges, image)
         },
         unmapped: forget_image,
     });
@@ -93,6 +104,7 @@ pub fn host_fn(module: &str, name: &str) -> Option<HostFn> {
         .or_else(|| mdct::host_fn(module, name))
         .or_else(|| ogg::host_fn(module, name))
         .or_else(|| theora::host_fn(module, name))
+        .or_else(|| recognition::host_fn(module, name))
 }
 
 /// The functions an image offers to others. A table too damaged to read only
@@ -107,14 +119,11 @@ fn exports(base: u32, pe: &adv_pe::Pe) -> Vec<u32> {
         .collect()
 }
 
-fn note_image(
-    env: &mut Env<'_>,
-    base: u32,
-    size: u32,
-    ranges: &[ExecutableRange],
-    exports: &[u32],
-) {
-    if mode(env.ext) == Mode::Guest
+fn note_image(env: &mut Env<'_>, ranges: &[ExecutableRange], image: recognition::Image) {
+    let mode = mode(env.ext);
+    let base = image.range.start;
+    let size = image.range.end - base;
+    if mode == Mode::Guest
         || env
             .ext
             .try_get::<adv_nt::identity::Images>()
@@ -125,21 +134,9 @@ fn note_image(
         return;
     }
     env.ext.get_mut::<Images>().mapped.insert(base, size);
-    let image = base..base.saturating_add(size);
-    let code: Vec<_> = ranges
-        .iter()
-        .map(|range| range.start..range.start.saturating_add(range.len))
-        .collect();
     // No library depends on another one's admission.
-    let results = [
-        mdct::bind(env, base, size, ranges),
-        ogg::bind(env, ranges),
-        theora::bind(env, image.clone(), &code, exports),
-        match mode(env.ext) {
-            Mode::Native => inflate::bind(env, image, &code),
-            Mode::Guest | Mode::Verify => Ok(()),
-        },
-    ];
+    let results = [mdct::bind(env, base, size, ranges), ogg::bind(env, ranges)];
+    recognition::start(env.ext, mode, image);
     if let Some(error) = results.into_iter().find_map(Result::err) {
         mdct::rejected(env.ext, error);
     }
@@ -151,6 +148,7 @@ fn forget_image(env: &mut Env<'_>, base: u32) {
             |entry: u32| entry < base || u64::from(entry) >= u64::from(base) + u64::from(size);
         env.sys.redirects.retain(|&entry, _| outside(entry));
         env.sys.direct_bodies.retain(|&entry, _| outside(entry));
+        recognition::forget(env.ext, base);
         mdct::forget(env.ext, base);
         ogg::forget(env.ext, base, size);
         theora::forget(env.ext, base, size);
@@ -203,6 +201,16 @@ fn redirect(sys: &mut Sys, entry: &Entry, bytes: &[u8]) {
         entry.entry,
         (adv_machine::layout::thunk_addr(entry.thunk), bytes.into()),
     );
+}
+
+/// Drops translations that start at or run through `entry`, and links to it,
+/// after its redirect changed.
+fn retranslate(cpu: &mut dyn Guest, entry: u32) -> Result<(), String> {
+    let mut byte = [0];
+    // Writing watched code drops what was translated from it, even unchanged.
+    cpu.read(entry, &mut byte)
+        .and_then(|()| cpu.write(entry, &byte))
+        .map_err(|error| error.to_string())
 }
 
 fn original(env: &mut Env<'_>, target: u32) -> Outcome {
