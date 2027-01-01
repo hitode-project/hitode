@@ -49,22 +49,20 @@ pub(crate) struct Built {
 /// passes look for reads to hoist, so the first has the answer for the second.
 ///
 /// Where the ordinary form writes frame cells through and the sliced one lets
-/// them wait, the guard that keeps accesses off the frame still fails in the
-/// second if an address has no bound in the first:
-/// - Without x87 instructions, `model::analyze` merges by meets of monotone
-///   steps, so what it finds besides dirty bytes does not depend on them. Where
-///   no loop head leaves cells in memory, dirty bytes decide nothing else, and
-///   the blocks, parameters and values agree. The ordinary form only adds the
-///   stores to the frame, their pure address operations, and region starts.
+/// them wait, no entry guard keeps all accesses off the frame in the second if
+/// none would keep some access of the first off it for the shortest slice:
+/// - Both take the same models, except for dirty bytes. Where no loop head
+///   leaves cells in memory, dirty bytes decide nothing else, and the blocks,
+///   parameters, values and refused instructions agree. The ordinary form only
+///   adds the stores to the frame, their pure address operations, and region
+///   starts.
 /// - Propagation can only rename a value to an equal one of the same block
 ///   because of these operations. Checkpoints, recovery parameters and entry
 ///   flags at the added region starts make no two integers equal or constant.
-/// - Whether `reach` finds a bound depends on how values are computed alone.
-///   The length of a slice only moves the bound.
-///
-/// A bound in the ordinary form proves nothing: it may be too wide.
+/// - Whether `reach` finds a bound depends on how values are computed alone,
+///   and a longer slice only widens it.
 pub(crate) struct Prospects {
-    /// Whether frame writes may wait, here or before the last cuts.
+    /// Whether a sliced build may let frame writes wait.
     waits: bool,
     /// Whether a guard could let repeated reads out of the loop.
     reads: bool,
@@ -76,6 +74,9 @@ pub(crate) struct Prospects {
 #[derive(Default)]
 struct Search {
     waits: Cell<bool>,
+    /// Whether some form had other values than the one that lets writes wait,
+    /// so that a sliced build may go another way.
+    differs: Cell<bool>,
     reads: Cell<Option<bool>>,
 }
 
@@ -751,19 +752,12 @@ fn build_trace(
     let search = resident
         .and_then(|r| r.search)
         .filter(|s| s.reads.get().is_none());
-    // Only the first form that could wait is sure to be the one that the
-    // sliced build gets to.
-    let first_wait = search.is_some_and(|s| !s.waits.get());
     let [frame_guard, reads_guard] = slice_guards(insts[0].pc);
-    if let (Some(search), Some(r)) = (search, resident)
-        && shared
-        && !(r.refused_domain)(frame_guard)
-    {
-        search.waits.set(true);
-    }
     let write_through = shared && off_frame.is_none();
     let arrivals = arrivals(unit);
-    let first = model::analyze(unit, &uses, at, &offsets, &[], write_through)?;
+    // A form whose writes wait takes the models of the one that writes them
+    // through, and adds the dirty bytes.
+    let first = model::analyze(unit, &uses, at, &offsets, &[], shared)?;
     let mut complete = Vec::new();
     if let Some(accesses) = &accesses {
         for (i, from) in arrivals.iter().enumerate() {
@@ -790,21 +784,29 @@ fn build_trace(
         frame: &frame,
     };
     let carried = plan.carried(unit, &arrivals, &live);
+    // What heads keep only matters for dirty bytes.
+    let same_values = carried.iter().all(Option::is_none);
+    let analysis = if off_frame.is_some() {
+        let mut analysis = first;
+        analysis.find_dirty(unit, &uses, &offsets, &plan.kept(&carried))?;
+        analysis
+    } else if shared || same_values {
+        first
+    } else {
+        model::analyze(unit, &uses, at, &offsets, &plan.kept(&carried), false)?
+    };
     let model::Analysis {
         models,
         reachable: model_reachable,
         branch: model_branch,
-    } = model::analyze(
-        unit,
-        &uses,
-        at,
-        &offsets,
-        &plan.kept(&carried),
-        write_through,
-    )?;
+    } = analysis;
     let held = plan.held(unit, &live, &carried, &models);
-    // Where the proof at `Prospects` holds.
-    let same_values = first_wait && !assumed.x87 && carried.iter().all(Option::is_none);
+    if let (Some(search), Some(r)) = (search, resident) {
+        let waits = shared && !(r.refused_domain)(frame_guard);
+        let differs = search.differs.get() || waits && !same_values;
+        search.differs.set(differs);
+        search.waits.set(waits || differs);
+    }
     let local = Local {
         models: &models,
         arrivals: &arrivals,
@@ -1037,7 +1039,7 @@ fn build_trace(
         }
     }
     let may_wait = search
-        .filter(|_| same_values && f.func.head_exit.is_some())
+        .filter(|s| !s.differs.get() && f.func.head_exit.is_some())
         .map(|s| &s.waits)
         .filter(|waits| waits.get());
     let hoists_reads = search.map(|s| &s.reads).filter(|r| r.get().is_none());

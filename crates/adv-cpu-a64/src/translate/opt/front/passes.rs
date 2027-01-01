@@ -81,6 +81,14 @@ pub(super) fn run(
         }
     };
     settle(func);
+    // What follows up to the guard changes no address, so the build can fail
+    // here already.
+    if let Some(r) = &resident
+        && r.off_frame.is_some()
+        && !reach::may_keep_off_frame(func, r.frame_range, &[])
+    {
+        return Err(Reject::Frame);
+    }
     let demand = resident.as_ref().map(|_| {
         split_resident_checkpoints(func);
         head_flags::prepare(func)
@@ -101,7 +109,7 @@ pub(super) fn run(
     }
     if let Some(r) = &resident
         && let Some(waits) = r.may_wait
-        && !reach::bounded(func, r.frame_stores)
+        && !reach::may_keep_off_frame(func, r.frame_range, r.frame_stores)
     {
         waits.set(false);
     }

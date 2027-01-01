@@ -2505,7 +2505,7 @@ fn resident_page_cross_checks_overlap_in_the_current_region() {
 fn an_ordinary_form_foretells_the_sliced_one() {
     type Body = fn(&mut CodeAssembler);
     // Each loop, and whether frame writes may wait and reads could leave.
-    let loops: [(&str, Body, bool, bool); 5] = [
+    let loops: [(&str, Body, bool, bool); 7] = [
         (
             "registers alone",
             |a| a.add(eax, edx).unwrap(),
@@ -2535,6 +2535,26 @@ fn an_ordinary_form_foretells_the_sliced_one() {
             |a| {
                 a.mov(esi, dword_ptr(esi)).unwrap();
                 a.add(dword_ptr(esp - 4), esi).unwrap();
+            },
+            false,
+            false,
+        ),
+        (
+            "a frame and a float beside a list",
+            |a| {
+                a.fld(qword_ptr(edi)).unwrap();
+                a.fstp(qword_ptr(esp - 16)).unwrap();
+                a.mov(esi, dword_ptr(esi)).unwrap();
+            },
+            false,
+            true,
+        ),
+        (
+            "a frame beside reads far apart",
+            |a| {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.add(esi, 0x1000_0000).unwrap();
+                a.add(dword_ptr(esp - 4), eax).unwrap();
             },
             false,
             false,
