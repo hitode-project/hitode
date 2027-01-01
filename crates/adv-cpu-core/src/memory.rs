@@ -2155,7 +2155,15 @@ impl Memory {
     pub fn copy(&mut self, source: u32, destination: u32, len: usize) -> Result<(), String> {
         let src = self.committed(source, len)?;
         let dst = self.committed(destination, len)?;
-        if self.overlays(&src) || self.overlays(&dst) {
+        let shared = [&src, &dst].map(|range| self.overlays(range));
+        if shared == [true; 2] && len > PAGE_SIZE {
+            // Two views can share bytes at any distance, so no order of
+            // partial copies is safe.
+            let mut bytes = vec![0; len];
+            self.read_into(source, &mut bytes)?;
+            return self.write(destination, &bytes);
+        }
+        if shared != [false; 2] {
             let mut scratch = [0; PAGE_SIZE];
             let backwards =
                 destination > source && u64::from(destination) < u64::from(source) + len as u64;
@@ -2797,6 +2805,38 @@ mod file_page_tests {
         memory.unmap(0x20000, 8192).unwrap();
         memory.read_into(0x31000, &mut shared).unwrap();
         assert_eq!(shared, [0x55, 0xaa, 0x55, 0xaa]);
+    }
+
+    // spec: A64-MEM-11
+    #[cfg(unix)]
+    #[test]
+    fn copies_between_views_of_one_file_read_their_source_first() {
+        const VIEW: usize = 8 * PAGE_SIZE;
+        const SHIFT: usize = 2 * PAGE_SIZE;
+        const LEN: usize = 5 * PAGE_SIZE + 3;
+        let pattern: Vec<u8> = (0..VIEW).map(|n| (n / 251 + n) as u8).collect();
+        for (from, to) in [(0, SHIFT), (SHIFT, 0)] {
+            let storage = SharedAllocation::new(VIEW).unwrap();
+            storage.store_bytes(0, &pattern);
+            let mut memory = Memory::reserve(0, 0x40000).unwrap();
+            for at in [0x10000, 0x20000] {
+                memory
+                    .map_shared_file(at, VIEW, storage.clone(), READ | WRITE, false)
+                    .unwrap();
+            }
+            // In both address orders of the two views.
+            for (source, target) in [(0x10000, 0x20000), (0x20000, 0x10000)] {
+                storage.store_bytes(0, &pattern);
+                memory
+                    .copy(source + from as u32, target + to as u32, LEN)
+                    .unwrap();
+                let mut got = vec![0; VIEW];
+                memory.read_into(0x10000, &mut got).unwrap();
+                let mut expected = pattern.clone();
+                expected.copy_within(from..from + LEN, to);
+                assert!(got == expected, "{source:x} {from:x}");
+            }
+        }
     }
 
     #[test]

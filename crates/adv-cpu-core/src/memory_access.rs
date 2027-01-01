@@ -270,7 +270,9 @@ impl GuestMem for GuestAddressSpace {
         let src_end = src.checked_add(len64);
         let dst_end = dst.checked_add(len64);
         let disjoint = src_end.is_some_and(|e| e <= dst) || dst_end.is_some_and(|e| e <= src);
-        if disjoint && len > 65_536 {
+        // Two views of one file can share bytes at disjoint addresses. Those
+        // are read in full before the first store.
+        if disjoint && len > 65_536 && !self.may_alias(src, dst, len) {
             let mut chunk = [0u8; 65_536];
             let mut offset = 0usize;
             while offset < len {
@@ -397,6 +399,45 @@ mod tests {
         assert!(GuestMem::writable_bytes(&mut mem, base + PAGE_SIZE as u64, 4).is_none());
         assert!(GuestMem::fill(&mut mem, base + PAGE_SIZE as u64 - 2, 0x55, 4).is_err());
         assert_eq!(mem.read_u8(base + PAGE_SIZE as u64 - 2).unwrap(), 0xaa);
+    }
+
+    // spec: A64-AMD64-2, WINE-SYS-3
+    #[cfg(unix)]
+    #[test]
+    fn large_copies_between_views_of_one_file_read_their_source_first() {
+        use crate::shared_memory::SharedAllocation;
+        const VIEW: usize = 192 << 10;
+        const SHIFT: usize = 64 << 10;
+        const LEN: usize = 128 << 10;
+        let pattern: Vec<u8> = (0..VIEW).map(|n| (n / 251 + n) as u8).collect();
+        let (one, two, private) = (0x1_0000_0000u64, 0x2_0000_0000u64, 0x3_0000_0000u64);
+        for copied in [false, true] {
+            let storage = SharedAllocation::new(VIEW).unwrap();
+            storage.store_bytes(0, &pattern);
+            let mut mem = SparseMemory::new(3 * VIEW / PAGE_SIZE);
+            if copied {
+                mem.map_copy_on_write(one, VIEW as u64, RW, storage.clone())
+            } else {
+                mem.map_existing_shared(one, VIEW as u64, RW, storage.clone())
+            }
+            .unwrap();
+            mem.map_existing_shared(two, VIEW as u64, RW, storage)
+                .unwrap();
+            mem.map_zeroed(private, VIEW as u64, RW).unwrap();
+            assert!(mem.may_alias(one, two, LEN));
+            assert!(!mem.may_alias(one, private, LEN));
+            assert!(!mem.may_alias(private, two, LEN));
+            GuestMem::copy(&mut mem, one, two + SHIFT as u64, LEN).unwrap();
+            let mut got = vec![0; VIEW];
+            mem.read(two, &mut got).unwrap();
+            assert!(got[..SHIFT] == pattern[..SHIFT]);
+            assert!(got[SHIFT..] == pattern[..LEN]);
+            // Without shared bytes the copy still streams.
+            GuestMem::copy(&mut mem, two, private, VIEW).unwrap();
+            let mut streamed = vec![0; VIEW];
+            mem.read(private, &mut streamed).unwrap();
+            assert!(streamed == got);
+        }
     }
 
     #[cfg(unix)]

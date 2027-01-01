@@ -241,7 +241,12 @@ impl NativeAperture {
         let mut at = start & !(self.host_page as u64 - 1);
         while at < end {
             let key = at as usize & !(CHUNK - 1);
-            let view = self.chunks[&key].view.direct_fault_view().unwrap();
+            // Private pages need no chunk: a detached copy-on-write page or a
+            // page beside the view has none.
+            let Some(chunk) = self.chunks.get(&key) else {
+                return false;
+            };
+            let view = chunk.view.direct_fault_view().unwrap();
             let stop = end.min((key + CHUNK) as u64);
             while at < stop {
                 if !view.host_allows(at as usize - key, access) {
@@ -362,6 +367,11 @@ impl Bytes {
     fn direct(&self) -> bool {
         matches!(self, Self::Alias(_))
     }
+
+    /// Whether an owner other than this address space can change the bytes.
+    fn external(&self) -> bool {
+        matches!(self, Self::Shared(..) | Self::Copy(..) | Self::Device(..))
+    }
 }
 
 /// Guest pages of one file-backed mapping. An executable alias of the same
@@ -391,6 +401,15 @@ fn line_mask(offset: usize, len: usize) -> u64 {
     } else {
         ((1u64 << count) - 1) << start_line
     }
+}
+
+/// The byte range of each line in a mask.
+fn lines(mut mask: u64) -> impl Iterator<Item = Range<usize>> {
+    from_fn(move || {
+        let line = mask.trailing_zeros() as usize;
+        mask &= mask.wrapping_sub(1);
+        (line < 64).then(|| line * 64..(line + 1) * 64)
+    })
 }
 
 /// The full 52-bit VPN leaves an impossible tag for an empty slot.
@@ -455,6 +474,9 @@ pub struct GuestAddressSpace {
     mono_verified: Option<(u64, u64)>,
     tlb: Box<NativeTlb>,
     files: Vec<FileRun>,
+    /// What the watched lines of pages with other writers held when code was
+    /// last read from them. Those writers change no version here.
+    shared_code: BTreeMap<u64, Box<[u8; PAGE_SIZE]>>,
     #[cfg(feature = "testing")]
     pub lease_page_checks: usize,
 }
@@ -486,6 +508,7 @@ impl GuestAddressSpace {
             mono_bcl: false,
             mono_verified: None,
             files: Vec::new(),
+            shared_code: BTreeMap::new(),
             #[cfg(feature = "testing")]
             lease_page_checks: 0,
             tlb: Box::new(NativeTlb {
@@ -765,14 +788,59 @@ impl GuestAddressSpace {
             }
             deps.push((base, page.version));
             let mask = line_mask((at & PAGE_MASK) as usize, part.len());
-            self.tlb.invalidate(base >> 12);
-            self.page_mut(base).code_lines |= mask;
+            self.watch_lines(base, mask);
             for alias in self.aliases(base) {
-                self.tlb.invalidate(alias >> 12);
-                self.page_mut(alias).code_lines |= mask;
+                self.watch_lines(alias, mask);
             }
         }
         deps
+    }
+
+    fn watch_lines(&mut self, base: u64, mask: u64) {
+        self.tlb.invalidate(base >> 12);
+        let page = self.page_mut(base);
+        let new = mask & !page.code_lines;
+        page.code_lines |= mask;
+        if new == 0 || !page.bytes.external() {
+            return;
+        }
+        let mut now = [0; PAGE_SIZE];
+        page.bytes.read(0, &mut now);
+        let kept = self
+            .shared_code
+            .entry(base)
+            .or_insert_with(|| Box::new([0; PAGE_SIZE]));
+        for line in lines(new) {
+            kept[line.clone()].copy_from_slice(&now[line]);
+        }
+    }
+
+    /// Retire code whose bytes another owner has replaced in shared storage,
+    /// such as a process that stores to its own view of the same file. Call
+    /// this before running guest code after such an owner may have run.
+    pub fn refresh_shared_code(&mut self) {
+        if self.shared_code.is_empty() {
+            return;
+        }
+        let mut stale = Vec::new();
+        let mut now = [0; PAGE_SIZE];
+        for (&base, kept) in &self.shared_code {
+            let page = self.page(base).unwrap();
+            page.bytes.read(0, &mut now);
+            if lines(page.code_lines).any(|line| now[line.clone()] != kept[line]) {
+                stale.push(base);
+            }
+        }
+        for base in stale {
+            self.changed(base);
+        }
+        // A detached page has no other writer left.
+        let leaves = &self.leaves;
+        self.shared_code.retain(|&base, _| {
+            leaves[&(base & !CHUNK_MASK)][slot(base)]
+                .as_ref()
+                .is_some_and(|page| page.bytes.external())
+        });
     }
 
     pub fn clear_code_watches(&mut self) {
@@ -797,6 +865,7 @@ impl GuestAddressSpace {
                 }
             }
         }
+        self.shared_code.clear();
         self.dirty_code_pages.clear();
         self.last_code_page = None;
         self.code_generation += 1;
@@ -822,12 +891,19 @@ impl GuestAddressSpace {
 
     fn changed(&mut self, base: u64) {
         self.version += 1;
-        self.page_mut(base).version = self.version;
-        self.record_dirty_code(base);
+        self.retire(base);
         for alias in self.aliases(base) {
-            self.page_mut(alias).version = self.version;
-            self.record_dirty_code(alias);
+            self.retire(alias);
         }
+    }
+
+    fn retire(&mut self, base: u64) {
+        self.page_mut(base).version = self.version;
+        if let Some(mut kept) = self.shared_code.remove(&base) {
+            self.page(base).unwrap().bytes.read(0, &mut kept[..]);
+            self.shared_code.insert(base, kept);
+        }
+        self.record_dirty_code(base);
     }
 
     /// The other mapped pages which share this page's file bytes.
@@ -1021,8 +1097,7 @@ impl GuestAddressSpace {
                     .into_iter()
                     .fold(0, |lines, at| lines | self.code_lines(at).unwrap_or(0));
                 if lines != 0 {
-                    self.tlb.invalidate(base >> 12);
-                    self.page_mut(base).code_lines = lines;
+                    self.watch_lines(base, lines);
                 }
             }
         }
@@ -1040,13 +1115,28 @@ impl GuestAddressSpace {
 
     /// Whether writes to the still shared pages of a mapped range detach them
     /// or reach their storage. Detached pages keep their private contents.
+    /// A page that permits writes cannot reach read-only storage: withdraw
+    /// that permission first. A refusal changes no page.
     pub fn set_copy_on_write(
         &mut self,
         address: u64,
         len: u64,
         copy: bool,
     ) -> Result<(), MemoryError> {
-        for base in self.mapped_range(address, len)? {
+        let pages = self.mapped_range(address, len)?;
+        let refused = pages.clone().find(|&base| {
+            let page = self.page(base).unwrap();
+            !copy
+                && page.permissions.write
+                && matches!(&page.bytes, Bytes::Copy(storage, _) if !storage.writable())
+        });
+        if let Some(address) = refused {
+            return Err(MemoryError::PermissionDenied {
+                address,
+                access: Access::Write,
+            });
+        }
+        for base in pages {
             let page = self.page_mut(base);
             let bytes = match &page.bytes {
                 Bytes::Shared(storage, at) if copy => Bytes::Copy(storage.clone(), *at),
@@ -1252,6 +1342,8 @@ impl GuestAddressSpace {
         let last = address + (len - 1);
         self.files
             .retain(|run| run.address < address || run.address + (run.len - 1) > last);
+        self.shared_code
+            .retain(|&base, _| !(address..=last).contains(&base));
         self.mapping_generation += 1;
         Ok(())
     }
@@ -1461,6 +1553,18 @@ impl GuestAddressSpace {
         if self.page(address).unwrap().code_lines & line_mask(offset, len) != 0 {
             self.changed(address & !PAGE_MASK);
         }
+    }
+
+    /// Whether a store to `target` may change bytes of `source` through storage
+    /// that both map. Distinct addresses do not rule it out.
+    pub(crate) fn may_alias(&self, source: u64, target: u64, len: usize) -> bool {
+        let any = |address, test: fn(&Bytes) -> bool| {
+            spans(address, len).any(|(at, _)| self.page(at).is_some_and(|page| test(&page.bytes)))
+        };
+        // The first store to a copy-on-write page leaves its storage alone.
+        any(target, |bytes| {
+            bytes.external() && !matches!(bytes, Bytes::Copy(..))
+        }) && any(source, Bytes::external)
     }
 
     fn page_bytes_checked(&self, address: u64, access: Access) -> Result<&Bytes, MemoryError> {
@@ -1955,6 +2059,154 @@ mod tests {
         assert_ne!(memory.page_version(code + PAGE), version);
         memory.unmap(code, 2 * PAGE).unwrap();
         assert_eq!(memory.files.len(), 1);
+    }
+
+    // spec: A64-AMD64-2, A64-CTL-10, WINE-SYS-20
+    #[cfg(unix)]
+    #[test]
+    fn stores_of_another_space_retire_code_of_the_same_file() {
+        use std::os::{fd::AsFd, unix::fs::FileExt};
+        let rx = Permissions {
+            execute: true,
+            ..RO
+        };
+        for copy in [false, true] {
+            let (file, storage) = file_storage("spaces", true);
+            let view = || SharedAllocation::map_file(file.as_fd(), 0, 2 * PAGE_SIZE, true).unwrap();
+            let mut writer = GuestAddressSpace::new(2);
+            writer
+                .map_existing_shared(BASE, 2 * PAGE, RW, storage)
+                .unwrap();
+            let mut runner = GuestAddressSpace::new(4);
+            if copy {
+                runner.map_copy_on_write(BASE, 2 * PAGE, rx, view())
+            } else {
+                runner.map_existing_shared(BASE, 2 * PAGE, rx, view())
+            }
+            .unwrap();
+            let version = |m: &GuestAddressSpace| m.page_version(BASE).unwrap();
+            runner.watch_code(BASE + 60, 8);
+            let (first, generation) = (version(&runner), runner.code_generation());
+            // Nothing changed, or only bytes that are not code.
+            runner.refresh_shared_code();
+            writer.write(BASE + 128, &[9]).unwrap();
+            writer.write(BASE + PAGE, &[9]).unwrap();
+            runner.refresh_shared_code();
+            assert_eq!(
+                (version(&runner), runner.code_generation()),
+                (first, generation)
+            );
+            writer.write(BASE + 64, &[0xc3]).unwrap();
+            runner.refresh_shared_code();
+            let second = version(&runner);
+            assert_ne!(second, first);
+            assert!(runner.take_dirty_code_pages().contains(&BASE));
+            runner.refresh_shared_code();
+            assert_eq!(version(&runner), second);
+
+            // A line watched later keeps what it held then, and so does a
+            // view mapped behind the translation.
+            runner.watch_code(BASE + 128, 1);
+            runner
+                .map_existing_shared(BASE + 2 * PAGE, 2 * PAGE, rx, view())
+                .unwrap();
+            let alias = runner.page_version(BASE + 2 * PAGE);
+            runner.refresh_shared_code();
+            assert_eq!(version(&runner), second);
+            file.write_all_at(&[7], 128).unwrap();
+            runner.refresh_shared_code();
+            assert_ne!(version(&runner), second);
+            assert_ne!(runner.page_version(BASE + 2 * PAGE), alias);
+            runner.unmap(BASE, 4 * PAGE).unwrap();
+            assert!(runner.shared_code.is_empty());
+        }
+
+        // A detached page ends with what it copied.
+        let (file, storage) = file_storage("detached-code", true);
+        let mut memory = GuestAddressSpace::new(2);
+        let rwx = Permissions {
+            execute: true,
+            ..RW
+        };
+        memory
+            .map_copy_on_write(BASE, 2 * PAGE, rwx, storage)
+            .unwrap();
+        memory.watch_code(BASE, 4);
+        let version = memory.page_version(BASE);
+        file.write_all_at(&[7], 0).unwrap();
+        memory.write(BASE + 512, &[1]).unwrap();
+        assert_eq!(memory.page_version(BASE), version);
+        memory.refresh_shared_code();
+        assert_ne!(memory.page_version(BASE), version);
+        assert!(memory.shared_code.is_empty());
+    }
+
+    // spec: A64-AMD64-2, WINE-SYS-3
+    #[cfg(unix)]
+    #[test]
+    fn writable_pages_never_lose_copy_on_write_to_read_only_storage() {
+        let (_, read_only) = file_storage("cow-ro", false);
+        let (_, writable) = file_storage("cow-rw", true);
+        let mut memory = GuestAddressSpace::new(4);
+        memory
+            .map_copy_on_write(BASE, 2 * PAGE, RW, read_only)
+            .unwrap();
+        memory.protect(BASE, PAGE, RO).unwrap();
+        // The second page refuses, so the first one stays as it was.
+        assert_eq!(
+            memory.set_copy_on_write(BASE, 2 * PAGE, false),
+            Err(MemoryError::PermissionDenied {
+                address: BASE + PAGE,
+                access: Access::Write,
+            })
+        );
+        for page in [BASE, BASE + PAGE] {
+            assert!(matches!(memory.page_mut(page).bytes, Bytes::Copy(..)));
+        }
+        memory.write(BASE + PAGE, &[5]).unwrap();
+        assert!(matches!(
+            memory.page_mut(BASE + PAGE).bytes,
+            Bytes::Private(_)
+        ));
+        // Only a page that permits no write goes back, and then stays so.
+        memory.set_copy_on_write(BASE, 2 * PAGE, false).unwrap();
+        assert!(matches!(memory.page_mut(BASE).bytes, Bytes::Shared(..)));
+        assert!(memory.protect(BASE, PAGE, RW).is_err());
+
+        let other = BASE + 2 * PAGE;
+        memory
+            .map_copy_on_write(other, 2 * PAGE, RW, writable.clone())
+            .unwrap();
+        memory.set_copy_on_write(other, 2 * PAGE, false).unwrap();
+        memory.write(other, &[6]).unwrap();
+        assert_eq!(writable.load_u8(0), 6);
+    }
+
+    // spec: A64-AMD64-2, A64-AMD64-5
+    #[cfg(unix)]
+    #[test]
+    fn leases_refuse_detached_pages_in_a_chunk_without_direct_pages() {
+        let (_, storage) = file_storage("lease", false);
+        let at = CHUNK as u64;
+        let width = 4 * CHUNK;
+        let mut memory = GuestAddressSpace::with_aperture(8, GuestVa(0), width).unwrap();
+        memory.map_copy_on_write(at, 2 * PAGE, RW, storage).unwrap();
+        memory.write(at, &[3; 2 * PAGE_SIZE]).unwrap();
+        assert!(matches!(memory.page_mut(at).bytes, Bytes::Private(_)));
+        assert!(memory.aperture().unwrap().chunks.is_empty());
+        for access in [Access::Read, Access::Write] {
+            let grant = [(at..at + 2 * PAGE, access)];
+            // SAFETY: the closures do not access any memory.
+            unsafe {
+                assert_eq!(memory.with_native_lease(&grant, |_, _| ()), None);
+                assert_eq!(memory.with_direct_lease(&grant, |_| ()), None);
+            }
+        }
+        // The same with a direct page elsewhere in the chunk.
+        memory.map_zeroed(at + (64 << 10), PAGE, RW).unwrap();
+        let grant = [(at..at + PAGE, Access::Read)];
+        // SAFETY: the closure does not access any memory.
+        assert_eq!(unsafe { memory.with_native_lease(&grant, |_, _| ()) }, None);
     }
 
     // spec: A64-MEM-11, A64-CTL-10
