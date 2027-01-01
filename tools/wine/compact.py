@@ -1,4 +1,5 @@
 """Stage the pinned Wine installation for the player, keeping the input intact.
+win64_dist.py trims the modules of the downloadable Win64 layer the same way.
 
 Usage: python3 tools/wine/compact.py DIST CACHE
 Prints the staged directory. Only linked PE32 and PE32+ files with the pinned
@@ -76,6 +77,38 @@ def compact(data: bytes) -> bytes:
     return bytes(result)
 
 
+def trim(root: Path) -> None:
+    """Compact the modules of both widths under `root` in place, with the identity
+    table of each."""
+    for modules_dir, output_dir in (
+        (identity.MODULES, identity.OUTPUT),
+        (identity.MODULES64, identity.OUTPUT64),
+    ):
+        modules_root = root / modules_dir
+        if not modules_root.is_dir():
+            continue
+        for path in modules_root.iterdir():
+            table = root / output_dir / (path.name.lower() + ".tsv")
+            if not table.is_file():
+                continue
+            original = path.read_bytes()
+            packed = compact(original)
+            if packed is original:
+                continue
+            before, after = identity.Image(original), identity.Image(packed)
+            # Hitode's identity rows came from the full build. Never regenerate
+            # them from a player image. Check all mapped payloads, not just code.
+            if (after.symbols or after.symbol_count or before.sections != after.sections
+                    or before.headers != after.headers or len(packed) != before.symbols
+                    or original[before.headers:before.symbols] != packed[after.headers:]):
+                raise ValueError(f"{path.name}: changed Wine image contents")
+            header, rows = table.read_bytes().split(b"\n", 1)
+            if int(header, 16) != identity.fnv1a64(original[:before.headers]):
+                raise ValueError(f"{path.name}: mismatched Wine identity")
+            path.write_bytes(packed)
+            table.write_bytes(b"%016x\n" % identity.fnv1a64(packed[:after.headers]) + rows)
+
+
 def stage(source: Path, cache: Path) -> Path:
     key = hashlib.sha256(Path(__file__).read_bytes() + Path(identity.__file__).read_bytes())
     for path in sorted(source.rglob("*")):
@@ -89,33 +122,7 @@ def stage(source: Path, cache: Path) -> Path:
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         root = Path(tmp) / "player"
         shutil.copytree(source, root)
-        for modules_dir, output_dir in (
-            (identity.MODULES, identity.OUTPUT),
-            (identity.MODULES64, identity.OUTPUT64),
-        ):
-            modules_root = root / modules_dir
-            if not modules_root.is_dir():
-                continue
-            for path in modules_root.iterdir():
-                table = root / output_dir / (path.name.lower() + ".tsv")
-                if not table.is_file():
-                    continue
-                original = path.read_bytes()
-                packed = compact(original)
-                if packed is original:
-                    continue
-                before, after = identity.Image(original), identity.Image(packed)
-                # Hitode's identity rows came from the full build. Never regenerate
-                # them from a player image. Check all mapped payloads, not just code.
-                if (after.symbols or after.symbol_count or before.sections != after.sections
-                        or before.headers != after.headers or len(packed) != before.symbols
-                        or original[before.headers:before.symbols] != packed[after.headers:]):
-                    raise ValueError(f"{path.name}: changed Wine image contents")
-                header, rows = table.read_bytes().split(b"\n", 1)
-                if int(header, 16) != identity.fnv1a64(original[:before.headers]):
-                    raise ValueError(f"{path.name}: mismatched Wine identity")
-                path.write_bytes(packed)
-                table.write_bytes(b"%016x\n" % identity.fnv1a64(packed[:after.headers]) + rows)
+        trim(root)
         try:
             root.rename(target)
         except OSError:

@@ -15,6 +15,9 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compact  # noqa: E402
+import identity  # noqa: E402
+from test_compact import fixture64  # noqa: E402
 from win64_dist import (  # noqa: E402
     DATA,
     IDENTITY,
@@ -434,6 +437,34 @@ class Win64DistributionTests(unittest.TestCase):
         (self.root / WINDOWS64 / "ntdll.dll").chmod(0o755)
         self.ok("pack-x64", str(output))
         self.assertEqual(archive.read_bytes(), first)
+
+    # spec: NAT-ID-1
+    def test_pack_x64_trims_coff_tables_as_the_bundled_half_does(self):
+        self.populate_wow64()
+        write_prefix_template(self.root)
+        source = fixture64()
+        module = self.root / WINDOWS64 / "symbols.dll"
+        module.write_bytes(source)
+        table = self.root / IDENTITY / "x86_64-windows" / "symbols.dll.tsv"
+        table.parent.mkdir(parents=True)
+        rows = b"\n1000\t20\t87654321\tfirst64\n"
+        known = b"%016x" % identity.fnv1a64(source[:512]) + rows
+        table.write_bytes(known)
+        output = self.root.parent / "out"
+        output.mkdir()
+        self.ok("create", "--layout", "unified", "--require-prefix-template")
+        self.ok("pack-x64", str(output))
+
+        (archive,) = output.iterdir()
+        with tarfile.open(archive) as tar:
+            packed = tar.extractfile(module.relative_to(self.root).as_posix()).read()
+            names = tar.extractfile(table.relative_to(self.root).as_posix()).read()
+        self.assertEqual(packed, compact.compact(source))
+        self.assertLess(len(packed), len(source))
+        self.assertEqual(names, b"%016x" % identity.fnv1a64(packed[:512]) + rows)
+        # The distribution keeps its symbols for the build tools.
+        self.assertEqual((module.read_bytes(), table.read_bytes()), (source, known))
+        self.ok("verify", "--layout", "unified", "--require-prefix-template")
 
     def test_pack_x64_defers_whole_blocks_of_modules_no_startup_needs(self):
         self.populate_wow64()

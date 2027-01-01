@@ -76,8 +76,8 @@ mobile device. With one platform, `-- COMMAND` runs a custom command in
 
 Release CI and the local packaging script run [compact.py](../tools/wine/compact.py)
 on the pinned Wine distribution. It removes trailing COFF tables from eligible
-PE32 images, checks section contents and updates PE checksums and identity
-hashes. An explicit local `ADV_WINE_DIST` passes through unchanged.
+PE32 and PE32+ images, checks section contents and updates PE checksums and
+identity hashes. An explicit local `ADV_WINE_DIST` passes through unchanged.
 
 Cargo groups related files into independent XZ streams in one `wine.xz` asset.
 It shares the verified archive and block index under `$CARGO_HOME/hitode/wine`
@@ -327,8 +327,10 @@ python3 tools/wine/win64_dist.py pack-x64 DIST OUT
 `OUT/hitode-wine-x64-<version>.tar.xz` holds what the i386 distribution lacks:
 `lib/wine/x86_64-windows`, `lib/wine/x86_64-unix`,
 `share/hitode/identity/x86_64-windows` and the `#arch=win64` prefix template in
-`share/hitode/prefix`. The same files give the same archive. The command prints
-the archive's size and SHA-256.
+`share/hitode/prefix`. Its modules lose their COFF tables through the same
+[compact.py](../tools/wine/compact.py) step as the bundled i386 half. DIST keeps
+them. The same files give the same archive. The command prints the archive's size
+and SHA-256.
 
 The archive is an ordinary tar file in several xz streams. The first stream
 holds the folders and `share/hitode/wine-x64.json`, which lists every file with

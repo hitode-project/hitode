@@ -18,6 +18,9 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compact  # noqa: E402
+
 PINS = Path(__file__).resolve().parent.parent / "release" / "wine.json"
 # Which modules a session may need at once: the same for both halves of Wine.
 LAYOUT = (
@@ -574,11 +577,8 @@ def x64_layout(root: Path, files: list[dict]) -> tuple[list[dict], list[list[int
 def pack_x64(root: Path, record: dict, output: Path) -> Path:
     """Pack the Win64 layer of a unified distribution whose manifest lists that
     layer as it is; files elsewhere, such as an added Wine Mono, do not matter.
-    The same files give the same archive, whatever their times, owners and modes.
-
-    The archive is a tar file in several xz streams. The first stream holds the
-    manifest and the folders, each further one whole members, so the launcher
-    can unpack one block without the others."""
+    The modules lose their COFF tables, as the bundled i386 half does. The
+    distribution itself keeps them."""
     output = output.resolve(strict=True)
     if output == root or root in output.parents:
         raise ValueError("write the archive outside the distribution")
@@ -593,10 +593,31 @@ def pack_x64(root: Path, record: dict, output: Path) -> Path:
 
     record = layered(record)
     same_record(layered(saved_manifest(root)), record)
-    files, blocks = x64_layout(root, record["files"])
     names = {path.relative_to(root).as_posix() for top in layer for path in folders(root, top)}
     for name in X64_LAYER:
         names.update(parent.as_posix() for parent in Path(name).parents if parent.name)
+    with tempfile.TemporaryDirectory(dir=output, prefix=".wine-x64-") as tmp:
+        staged = Path(tmp)
+        for row in record["files"]:
+            data = (root / row["path"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != row["sha256"]:
+                raise ValueError(f"{row['path']}: changed while packing")
+            path = staged / row["path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        compact.trim(staged)
+        files = [file_row(staged / row["path"], staged) for row in record["files"]]
+        return write_x64(staged, {**record, "files": files}, names, output)
+
+
+def write_x64(root: Path, record: dict, names: set[str], output: Path) -> Path:
+    """Write the files of `record` and the folders `names` as one archive. The
+    same files give the same archive, whatever their times, owners and modes.
+
+    The archive is a tar file in several xz streams. The first stream holds the
+    manifest and the folders, each further one whole members, so the launcher
+    can unpack one block without the others."""
+    files, blocks = x64_layout(root, record["files"])
 
     def member(name: str, kind: bytes, data: bytes = b"") -> bytes:
         info = tarfile.TarInfo(name)
@@ -623,8 +644,6 @@ def pack_x64(root: Path, record: dict, output: Path) -> Path:
         for index in indices:
             row = files[index]
             data = (root / row["path"]).read_bytes()
-            if hashlib.sha256(data).hexdigest() != row["sha256"]:
-                raise ValueError(f"{row['path']}: changed while packing")
             members.append(member(row["path"], tarfile.REGTYPE, data))
         if indices is blocks[-1]:
             members.append(bytes(2 * tarfile.BLOCKSIZE))
