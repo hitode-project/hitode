@@ -2150,6 +2150,11 @@ impl Faults {
         let chunk = &mut self.sites[index];
         let prev_len = chunk.len();
         let prev_max = chunk.last().map(|&(at, _)| at);
+        // Doubling would leave up to half of a table of several megabytes
+        // unused. A quarter still copies each site a bounded number of times.
+        if chunk.capacity() - prev_len < sites.len() {
+            chunk.reserve_exact(sites.len().max(prev_len / 4));
+        }
         chunk.extend(
             sites
                 .iter()
