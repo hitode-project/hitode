@@ -38,7 +38,7 @@ pub const CACHE_SCHEMA_VERSION: u32 = 1;
 /// Default total disk budget for the persistent cache (64 MiB).
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum number of indexed entry records in a single [`TranslationIndex`].
-pub const MAX_INDEX_ENTRIES: usize = 65_536;
+pub const MAX_INDEX_ENTRIES: usize = 131_072;
 
 /// Entry classification tags persisted in [`IndexedEntry::kind`].
 pub const ENTRY_KIND_INTERPRETED: u8 = 0;

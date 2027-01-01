@@ -152,8 +152,13 @@ impl Warm {
         self.placed.push((rip, born));
     }
 
+    pub(super) fn release(&mut self, bytes: u32) {
+        self.bytes -= bytes as usize;
+    }
+
     /// The counters are gone. A result without its ticket is dropped.
     pub fn reset(&mut self) {
+        self.bytes = 0;
         self.drafts.clear();
         self.ready.clear();
     }
@@ -196,6 +201,10 @@ impl Store {
         self.sync(memory);
         self.collect();
         self.place_ready(memory);
+        if !self.warm.ready.is_empty() {
+            // The next unit is waiting for space, still claimable on demand.
+            return true;
+        }
         // A cold miss may withdraw the last draft before its job finishes.
         // Drain that result on a later slice instead of joining a busy worker.
         let more = self.submit(memory, next) || self.warm.sent != 0;
@@ -273,11 +282,15 @@ impl Store {
                 self.claim(memory, rip);
                 continue;
             }
-            self.warm.bytes += bytes;
+            // A dispatch or retirement returns speculative space. Preserve
+            // ticket order while the window is full, without decoding more.
+            if self.warm.bytes + bytes > MAX_BYTES {
+                self.warm.ready.push_front(rip);
+                return;
+            }
             // Never make the cache reclaim a chunk of code that has run.
-            if self.warm.bytes > MAX_BYTES
-                || (self.cache.as_mut())
-                    .is_some_and(|cache| !cache.ensure_in_domain(bytes + SLACK, CHUNK))
+            if (self.cache.as_mut())
+                .is_some_and(|cache| !cache.ensure_in_domain(bytes + SLACK, CHUNK))
             {
                 return self.stop_warming();
             }
@@ -285,6 +298,8 @@ impl Store {
             if self.place(memory, &state, false, u64::MAX).is_none() {
                 return self.stop_warming();
             }
+            self.entries.get_mut(&rip).unwrap().ahead = bytes as u32;
+            self.warm.bytes += bytes;
             self.ready_to_enter();
         }
     }

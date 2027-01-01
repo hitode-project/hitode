@@ -190,6 +190,31 @@ fn a_cold_miss_claims_a_finished_unit_and_withdraws_an_unfinished_one() {
     assert_eq!(e.observed_entries(), [(GuestVa(G), 1)]);
 }
 
+// spec: A64-AMD64-1
+#[test]
+fn waiting_code_resumes_after_an_owner_dispatch() {
+    let mut e = executor(&[(G, &[0x90, 0xcc]), (G + 0x1000, &[0x90, 0xcc])]);
+    prepare(&mut e, [G]);
+    compiled(&mut e);
+    assert!(!prepare(&mut e, []));
+    let bytes = e.code.native.warm.bytes;
+    assert!(bytes > 0);
+    e.code.native.warm.bytes = MAX_BYTES;
+    prepare(&mut e, [G + 0x1000]);
+    compiled(&mut e);
+    assert!(e.prepare_entries(|| unreachable!()));
+    assert_eq!(e.prepared_entries(0..u64::MAX).placed, 1);
+    run(&mut e, G, 1);
+    run(&mut e, G, 1);
+    assert_eq!(e.code.native.warm.bytes, MAX_BYTES - bytes);
+    assert!(!prepare(&mut e, []));
+    assert_eq!(e.prepared_entries(0..u64::MAX).placed, 2);
+    assert_eq!(e.code.native.warm.bytes, MAX_BYTES);
+    e.memory.write(G + 0x1000, &[0xcc]).unwrap();
+    e.code.native.sync(&e.memory);
+    assert_eq!(e.code.native.warm.bytes, MAX_BYTES - bytes);
+}
+
 // spec: A64-AMD64-1, A64-CTL-1
 #[test]
 fn warming_stops_before_the_cache_reclaims_live_code() {

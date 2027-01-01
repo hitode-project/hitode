@@ -93,6 +93,8 @@ struct Entry {
     count: u64,
     checked: bool,
     sampled: bool,
+    /// Until the owner asks for this entry, its bytes count against prewarming.
+    ahead: u32,
 }
 
 fn code_pages(insns: &[Instruction]) -> impl Iterator<Item = u64> {
@@ -359,6 +361,7 @@ impl Store {
                 continue;
             }
             let entry = placed.remove();
+            self.warm.release(entry.ahead);
             self.free_counters.push(entry.counter);
             self.edges
                 .dependents(&self.entries, (rip, entry.born), &mut stale);
@@ -966,6 +969,7 @@ impl Store {
         let mut born = cache.emitted();
         if let Some(old) = self.entries.get_mut(&rip) {
             born = old.born;
+            self.warm.release(old.ahead);
             // External latches still own live patches after a checked rebuild.
             // This head stays a dependent of each of them.
             back = std::mem::take(&mut old.back);
@@ -1012,6 +1016,7 @@ impl Store {
                 count,
                 checked,
                 sampled: false,
+                ahead: 0,
             },
         );
         if reserved.is_some() {
@@ -1151,6 +1156,9 @@ impl Store {
             }
             return self.serial(memory, state, fuel, limit.is_none());
         };
+        if entry.ahead != 0 {
+            self.warm.release(std::mem::take(&mut entry.ahead));
+        }
         if limit.is_none()
             && matches!(entry.promotion, Promotion::MonoSha256)
             && memory
