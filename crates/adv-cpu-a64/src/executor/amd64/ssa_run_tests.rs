@@ -549,6 +549,46 @@ fn prepare_lookups(e: &mut Amd64Executor) {
     e.state.regs[8] = DATA + 0xc000;
 }
 
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn a_shorter_slice_can_leave_a_gap_in_a_combined_grant() {
+    let mut pair = Pair::new(SUM, |e| {
+        sum(2048)(e);
+        e.state.regs[7] = SP - 0x2000;
+    });
+    let checked = pair.native.memory.lease_page_checks;
+    for trips in [2048, 800, 2048] {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state.rip = G;
+            e.state.regs[1] = trips;
+        }
+        pair.finish(None, "output before the slot");
+        assert_eq!(pair.native.memory.lease_page_checks - checked, 6);
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn coalescing_page_grants_preserves_byte_alias_checks() {
+    // The store and the promoted slot share a page without overlapping.
+    let mut pair = Pair::new(SUM, |e| {
+        sum(800)(e);
+        e.state.regs[7] = SP + 16;
+    });
+    let start = pair.native.state.clone();
+    let checked = pair.native.memory.lease_page_checks;
+    pair.finish(None, "disjoint");
+    assert_eq!(pair.native.optimized_loop_runs(), 1);
+    // Input and slot reads, then a single combined output page.
+    assert_eq!(pair.native.memory.lease_page_checks - checked, 3);
+    for e in [&mut pair.native, &mut pair.oracle] {
+        e.state = start.clone();
+        e.state.regs[7] = SP;
+    }
+    pair.finish(None, "overlapping");
+    assert_eq!(pair.native.optimized_loop_runs(), 1);
+}
+
 // spec: A64-AMD64-2, A64-AMD64-3, A64-OPT-6
 #[test]
 fn repeated_lookups_renew_their_pages_until_a_watch() {

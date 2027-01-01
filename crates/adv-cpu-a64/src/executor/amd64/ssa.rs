@@ -142,6 +142,20 @@ fn read(memory: &SparseMemory, at: u64, width: u8) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
+/// After byte-precise dependency and alias checks, permission is uniform
+/// on each guest page. Combine only contiguous pages of the same access.
+fn combine(grants: &mut Vec<(Range<u64>, Access)>) {
+    grants.sort_unstable_by_key(|(span, access)| (*access == Access::Write, span.start));
+    grants.dedup_by(|(next, b), (prev, a)| {
+        let page = |at| at / PAGE_SIZE as u64;
+        if a != b || page(next.start) > page(prev.end - 1) + 1 {
+            return false;
+        }
+        prev.end = prev.end.max(next.end);
+        true
+    });
+}
+
 impl Proof {
     fn matches(
         &self,
@@ -167,12 +181,22 @@ impl Proof {
 
     fn covers(&self, grants: &[(Range<u64>, Access)]) -> bool {
         let page = |at| at / PAGE_SIZE as u64;
-        self.grants.len() == grants.len()
-            && self.grants.iter().zip(grants).all(|((old, a), (new, b))| {
-                a == b
-                    && page(old.start) <= page(new.start)
-                    && page(new.end - 1) <= page(old.end - 1)
-            })
+        // Both lists are ordered by access and address. A shorter slice
+        // may leave several disjoint spans inside one original grant.
+        let mut old = self.grants.iter().peekable();
+        for (span, access) in grants {
+            while old
+                .next_if(|(prior, a)| a != access || page(prior.end - 1) < page(span.start))
+                .is_some()
+            {}
+            let Some((prior, _)) = old.peek() else {
+                return false;
+            };
+            if page(prior.start) > page(span.start) || page(prior.end - 1) < page(span.end - 1) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -387,7 +411,8 @@ impl Installed {
             return Some((*base, proof.fuel));
         }
         let access = |write| if write { Access::Write } else { Access::Read };
-        let mut check = |memory: &mut SparseMemory, grants: Vec<(Range<u64>, Access)>| {
+        let mut check = |memory: &mut SparseMemory, mut grants: Vec<(Range<u64>, Access)>| {
+            combine(&mut grants);
             if let Some((_, proof)) = &mut prior
                 && proof.covers(&grants)
             {
