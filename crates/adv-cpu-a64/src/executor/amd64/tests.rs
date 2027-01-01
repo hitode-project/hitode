@@ -266,15 +266,17 @@ fn a_full_length_loop_compiles_and_preserves_short_budgets() {
             }
         }
         e.code.native.finish_compilation();
-        assert!(e.code.native.optimized(G));
+        assert!(e.code.native.private(G).is_some());
         let mut oracle = executor(&code);
-        let head = e.state.clone();
+        let mut head = e.state.clone();
+        head.regs[1] = 2;
         let len = LOOP_LIMIT as u64;
-        for fuel in [65, 96, 97, len - 1, len] {
+        for fuel in [65, 96, 97, len - 1, len, 2 * len] {
             e.state = head.clone();
             oracle.state = head.clone();
             compare_dispatch(&mut e, &mut oracle, fuel, fuel);
         }
+        assert_eq!(e.optimized_loop_runs(), 1);
     }
 }
 
