@@ -34,13 +34,16 @@ impl Resolver for Platform {
 }
 fn allocate(e: &mut Env<'_>) -> Outcome {
     assert_eq!(e.cpu.arg(0).unwrap(), 48 * 48 + 2 * 24 * 24);
-    let allocator = e.ext.get_mut::<Allocator>();
+    if e.ext.get::<Provider>().bindings[0].abi == Abi::Stack {
+        assert_eq!(e.cpu.arg(1).unwrap(), 16);
+    }
+    let allocator = e.ext.get_mut::<GuestHeap>();
     allocator.allocations += 1;
     Outcome::Return(if allocator.fail { 0 } else { STORAGE })
 }
 fn free(e: &mut Env<'_>) -> Outcome {
     assert_eq!(e.cpu.arg(0).unwrap(), STORAGE);
-    e.ext.get_mut::<Allocator>().frees += 1;
+    e.ext.get_mut::<GuestHeap>().frees += 1;
     Outcome::Return(0)
 }
 fn done(_: &mut Env<'_>) -> Outcome {
@@ -103,7 +106,7 @@ const GRANULE: u32 = PACKET + 32;
 const SLOT: u32 = PACKET + 40;
 const RESULT: u32 = PACKET + 48;
 const STORAGE: u32 = CONTEXT + 0x10000;
-struct Allocator {
+struct GuestHeap {
     fail: bool,
     allocations: u32,
     frees: u32,
@@ -132,7 +135,36 @@ fn create(e: &mut Env<'_>) -> Outcome {
     };
     native_init(e, 0, CONTEXT, Decoder::with_run_ahead(&setup).unwrap())
 }
+/// Calls a decoder function with the convention `abi` names.
+fn call_decoder(caller: &mut Asm, abi: Abi, function: u32, arguments: &[u32]) {
+    let registers = if abi == Abi::Register {
+        arguments.len().min(2)
+    } else {
+        0
+    };
+    for (opcode, value) in [0xb9, 0xba].into_iter().zip(&arguments[..registers]) {
+        caller.bytes.push(opcode);
+        caller.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let stack = &arguments[registers..];
+    for &value in stack.iter().rev() {
+        caller.push_imm(value);
+    }
+    caller.call(function);
+    if !stack.is_empty() {
+        caller.add_esp(4 * stack.len() as u8);
+    }
+}
+fn thunk(machine: &mut Machine<JitCpu>, abi: Abi, name: &str) -> u32 {
+    let prefix = if abi == Abi::Stack { "stack-" } else { "" };
+    machine
+        .resolve_import(MODULE, &format!("{prefix}{name}_0"))
+        .unwrap()
+}
 fn fixture(mode: Mode, fail: bool) -> Machine<JitCpu> {
+    abi_fixture(mode, fail, Abi::Register)
+}
+fn abi_fixture(mode: Mode, fail: bool, abi: Abi) -> Machine<JitCpu> {
     let mut machine = Machine::new(
         JitCpu::new(PARK_ADDR, false).unwrap(),
         Platform,
@@ -170,7 +202,11 @@ fn fixture(mode: Mode, fail: bool) -> Machine<JitCpu> {
         mode,
         bindings: vec![Binding {
             layout: FIXTURE_LAYOUT,
-            allocator: SLOT,
+            abi,
+            allocator: match abi {
+                Abi::Register => Allocator::Slot(SLOT),
+                Abi::Stack => Allocator::Aligned(malloc),
+            },
             live: true,
             init: entry(),
             packet: entry(),
@@ -186,7 +222,7 @@ fn fixture(mode: Mode, fail: bool) -> Machine<JitCpu> {
         stats: Stats::default(),
         file_counts: Arc::default(),
     });
-    machine.ext.insert(Allocator {
+    machine.ext.insert(GuestHeap {
         fail,
         allocations: 0,
         frees: 0,
@@ -196,11 +232,14 @@ fn fixture(mode: Mode, fail: bool) -> Machine<JitCpu> {
 // spec: DEV-VIDEO-1, CODEC-CALL-2
 #[test]
 fn native_lifetime_uses_guest_allocator_and_preserves_first_duplicate_frame() {
-    for fail in [false, true] {
-        let mut machine = fixture(Mode::Native, fail);
+    for (abi, fail) in [Abi::Register, Abi::Stack]
+        .into_iter()
+        .flat_map(|abi| [(abi, false), (abi, true)])
+    {
+        let mut machine = abi_fixture(Mode::Native, fail, abi);
         let ctor = machine.resolve_import(MODULE, "create").unwrap();
-        let packet = machine.resolve_import(MODULE, "packet_0").unwrap();
-        let clear = machine.resolve_import(MODULE, "clear_0").unwrap();
+        let packet = thunk(&mut machine, abi, "packet");
+        let clear = thunk(&mut machine, abi, "clear");
         let done = machine.resolve_import(MODULE, "done").unwrap();
         let mut caller = Asm::new(CODE);
         caller
@@ -210,16 +249,11 @@ fn native_lifetime_uses_guest_allocator_and_preserves_first_duplicate_frame() {
             .jnz(done);
         caller
             .mov_mem_imm(CONTEXT + CURRENT, 0)
-            .mov_mem_imm(CONTEXT + CURRENT + 4, 0)
-            .mov_ecx_imm(CONTEXT);
-        caller.bytes.push(0xba);
-        caller.bytes.extend_from_slice(&PACKET.to_le_bytes());
-        caller
-            .push_imm(GRANULE)
-            .call(packet)
-            .add_esp(4)
-            .mov_mem_eax(RESULT + 4);
-        caller.mov_ecx_imm(CONTEXT).call(clear).call(done);
+            .mov_mem_imm(CONTEXT + CURRENT + 4, 0);
+        call_decoder(&mut caller, abi, packet, &[CONTEXT, PACKET, GRANULE]);
+        caller.mov_mem_eax(RESULT + 4);
+        call_decoder(&mut caller, abi, clear, &[CONTEXT]);
+        caller.call(done);
         machine.cpu.write(CODE, &caller.bytes).unwrap();
         machine
             .spawn("authored Theora ABI fixture", CODE, &[], 0x10000)
@@ -228,8 +262,8 @@ fn native_lifetime_uses_guest_allocator_and_preserves_first_duplicate_frame() {
             machine.run_virtual(1_000_000),
             RunResult::Exited(0)
         ));
-        assert_eq!(machine.ext.get::<Allocator>().allocations, 1);
-        assert_eq!(machine.ext.get::<Allocator>().frees, u32::from(!fail));
+        assert_eq!(machine.ext.get::<GuestHeap>().allocations, 1);
+        assert_eq!(machine.ext.get::<GuestHeap>().frees, u32::from(!fail));
         assert!(machine.ext.get::<Provider>().decoders.is_empty());
         assert_eq!(
             machine.cpu.read_u32(RESULT).unwrap(),
@@ -297,7 +331,10 @@ fn family_fixture() -> (Family, Vec<u8>) {
 // spec: CODEC-MAP-1, CODEC-CALL-2, DEV-VIDEO-1
 #[test]
 fn complete_family_admission_rejects_changed_code_and_tables() {
-    for change in [None, Some(0x107), Some(0x400), Some(7)] {
+    for (abi, change) in [Abi::Register, Abi::Stack]
+        .into_iter()
+        .flat_map(|abi| [None, Some(0x107), Some(0x400), Some(7)].map(|change| (abi, change)))
+    {
         let mut m = Machine::new(
             JitCpu::new(PARK_ADDR, false).unwrap(),
             Platform,
@@ -319,6 +356,7 @@ fn complete_family_admission_rejects_changed_code_and_tables() {
                     len: PAGE,
                 }],
                 &family,
+                abi,
             )
         })
         .unwrap()
@@ -332,6 +370,20 @@ fn complete_family_admission_rejects_changed_code_and_tables() {
 // spec: CODEC-CALL-2
 #[test]
 fn unowned_decoder_declines_without_guest_memory_changes() {
+    for abi in [Abi::Register, Abi::Stack] {
+        unowned_decoder(abi);
+    }
+}
+
+// spec: CODEC-MAP-1
+#[test]
+fn bundled_families_parse() {
+    for (text, _) in FAMILIES {
+        Family::parse(text).unwrap();
+    }
+}
+
+fn unowned_decoder(abi: Abi) {
     let mut m = Machine::new(
         JitCpu::new(PARK_ADDR, false).unwrap(),
         Platform,
@@ -351,27 +403,19 @@ fn unowned_decoder_declines_without_guest_memory_changes() {
                 len: PAGE,
             }],
             &family,
+            abi,
         )
     })
     .unwrap()
     .unwrap();
-    let packet = m.resolve_import(MODULE, "packet_0").unwrap();
-    let init = m.resolve_import(MODULE, "init_0").unwrap();
+    let packet = thunk(&mut m, abi, "packet");
+    let init = thunk(&mut m, abi, "init");
     let done = m.resolve_import(MODULE, "done").unwrap();
     let mut caller = Asm::new(CODE + PAGE);
-    caller.mov_ecx_imm(CONTEXT);
-    caller.bytes.push(0xba);
-    caller.bytes.extend_from_slice(&PACKET.to_le_bytes());
-    caller.push_imm(0).call(init).add_esp(4).mov_mem_eax(RESULT);
-    caller.mov_ecx_imm(CONTEXT);
-    caller.bytes.push(0xba);
-    caller.bytes.extend_from_slice(&PACKET.to_le_bytes());
-    caller
-        .push_imm(GRANULE)
-        .call(packet)
-        .add_esp(4)
-        .mov_mem_eax(RESULT + 4)
-        .call(done);
+    call_decoder(&mut caller, abi, init, &[CONTEXT, PACKET, 0]);
+    caller.mov_mem_eax(RESULT);
+    call_decoder(&mut caller, abi, packet, &[CONTEXT, PACKET, GRANULE]);
+    caller.mov_mem_eax(RESULT + 4).call(done);
     m.cpu.write(CODE + PAGE, &caller.bytes).unwrap();
     m.cpu.write(CONTEXT, &[0xa5; 64]).unwrap();
     m.spawn("Theora fallback fixture", CODE + PAGE, &[], 0x10000)
@@ -428,10 +472,13 @@ fn packet_body(result: u32, frame_type: u8) -> Asm {
 #[test]
 fn packet_pixels_state_and_result_match_guest() {
     // The device fixture's all-EOB keyframe and the ABI fixture's empty packet.
-    for (input, result, frame_type) in [(Vec::new(), 1, 1), (vec![0; 5], 0, 0)] {
+    for (abi, input, result, frame_type) in [Abi::Register, Abi::Stack]
+        .into_iter()
+        .flat_map(|abi| [(abi, Vec::new(), 1, 1), (abi, vec![0; 5], 0, 0)])
+    {
         let mut observations = Vec::new();
         for mode in [Mode::Native, Mode::Verify] {
-            let mut m = fixture(mode, false);
+            let mut m = abi_fixture(mode, false, abi);
             let guest = packet_body(result, frame_type);
             m.cpu.write(PACKET + 0x100, &input).unwrap();
             m.cpu.write_u32(PACKET, PACKET + 0x100).unwrap();
@@ -439,22 +486,15 @@ fn packet_pixels_state_and_result_match_guest() {
             m.cpu.write(CODE + 0x500, &guest.bytes).unwrap();
             m.ext.get_mut::<Provider>().bindings[0].packet.original = CODE + 0x500;
             let ctor = m.resolve_import(MODULE, "create").unwrap();
-            let packet = m.resolve_import(MODULE, "packet_0").unwrap();
+            let packet = thunk(&mut m, abi, "packet");
             let done = m.resolve_import(MODULE, "done").unwrap();
             let mut caller = Asm::new(CODE);
             caller
                 .call(ctor)
                 .mov_mem_imm(CONTEXT + CURRENT, 0)
-                .mov_mem_imm(CONTEXT + CURRENT + 4, 0)
-                .mov_ecx_imm(CONTEXT);
-            caller.bytes.push(0xba);
-            caller.bytes.extend_from_slice(&PACKET.to_le_bytes());
-            caller
-                .push_imm(GRANULE)
-                .call(packet)
-                .add_esp(4)
-                .mov_mem_eax(RESULT)
-                .call(done);
+                .mov_mem_imm(CONTEXT + CURRENT + 4, 0);
+            call_decoder(&mut caller, abi, packet, &[CONTEXT, PACKET, GRANULE]);
+            caller.mov_mem_eax(RESULT).call(done);
             m.cpu.write(CODE, &caller.bytes).unwrap();
             m.spawn("Theora packet differential", CODE, &[], 0x10000)
                 .unwrap();

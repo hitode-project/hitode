@@ -12,8 +12,59 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Instant;
 
-const FAMILY: &str = include_str!("../../../../data/codec/theora-msvc-x86.txt");
+/// Reviewed library builds and how their decoder functions take arguments.
+const FAMILIES: [(&str, Abi); 2] = [
+    (
+        include_str!("../../../../data/codec/theora-msvc-x86.txt"),
+        Abi::Register,
+    ),
+    (
+        include_str!("../../../../data/codec/theora-msvc-x86-stack.txt"),
+        Abi::Stack,
+    ),
+];
 const MODULE: &str = "adv-theora";
+
+/// How a reviewed build passes the decoder, then the info or packet, then the
+/// setup tables or granule position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Abi {
+    /// ECX, EDX, then the stack.
+    Register,
+    /// All on the stack.
+    Stack,
+}
+impl Abi {
+    fn decoder(self, e: &Env<'_>) -> Result<u32, String> {
+        match self {
+            Self::Register => Ok(e.cpu.reg(Reg::Ecx)),
+            Self::Stack => e.cpu.arg(0).map_err(|e| e.to_string()),
+        }
+    }
+    fn arguments(self, e: &Env<'_>) -> Result<[u32; 3], String> {
+        let stack = |index| e.cpu.arg(index).map_err(|e| e.to_string());
+        Ok(match self {
+            Self::Register => [e.cpu.reg(Reg::Ecx), e.cpu.reg(Reg::Edx), stack(0)?],
+            Self::Stack => [stack(0)?, stack(1)?, stack(2)?],
+        })
+    }
+    /// Stack words for a call that keeps the caller's registers.
+    fn stack_words(self, arguments: [u32; 3]) -> Vec<u32> {
+        match self {
+            Self::Register => vec![arguments[2]],
+            Self::Stack => arguments.to_vec(),
+        }
+    }
+}
+
+/// The guest allocator whose blocks the library's clear routine frees.
+#[derive(Clone, Copy)]
+enum Allocator {
+    /// A word holding the address of `malloc`.
+    Slot(u32),
+    /// The library's own aligned allocator, which takes a size and an alignment.
+    Aligned(u32),
+}
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub installed: u64,
@@ -95,8 +146,9 @@ impl Layout {
 
 struct Binding {
     layout: Layout,
+    abi: Abi,
     live: bool,
-    allocator: u32,
+    allocator: Allocator,
     init: Entry,
     packet: Entry,
     clear: Entry,
@@ -202,6 +254,9 @@ pub(super) fn host_fn(module: &str, name: &str) -> Option<HostFn> {
         "init" => (init as adv_machine::Handler, 1),
         "packet" => (packet as adv_machine::Handler, 1),
         "clear" => (clear as adv_machine::Handler, 0),
+        "stack-init" => (init as adv_machine::Handler, 3),
+        "stack-packet" => (packet as adv_machine::Handler, 3),
+        "stack-clear" => (clear as adv_machine::Handler, 1),
         "ctl" => (ctl as adv_machine::Handler, 4),
         _ => return None,
     };
@@ -216,10 +271,18 @@ pub(super) fn host_fn(module: &str, name: &str) -> Option<HostFn> {
 }
 
 pub(super) fn bind(e: &mut Env<'_>, ranges: &[ExecutableRange]) -> Result<(), String> {
-    bind_family(e, ranges, &Family::parse(FAMILY)?)
+    for (text, abi) in FAMILIES {
+        bind_family(e, ranges, &Family::parse(text)?, abi)?;
+    }
+    Ok(())
 }
 
-fn bind_family(e: &mut Env<'_>, ranges: &[ExecutableRange], family: &Family) -> Result<(), String> {
+fn bind_family(
+    e: &mut Env<'_>,
+    ranges: &[ExecutableRange],
+    family: &Family,
+    abi: Abi,
+) -> Result<(), String> {
     let Some(library) = family.scan(ranges, &mut |a, n| read(e.cpu, a, n).ok()) else {
         return Ok(());
     };
@@ -241,7 +304,10 @@ fn bind_family(e: &mut Env<'_>, ranges: &[ExecutableRange], family: &Family) -> 
             e.cpu,
             e.sys,
             MODULE,
-            &format!("{name}_{index}"),
+            &match abi {
+                Abi::Register => format!("{name}_{index}"),
+                Abi::Stack => format!("stack-{name}_{index}"),
+            },
             address,
             prefix,
             bytes,
@@ -261,8 +327,12 @@ fn bind_family(e: &mut Env<'_>, ranges: &[ExecutableRange], family: &Family) -> 
     let provider = e.ext.get_mut::<Provider>();
     provider.bindings.push(Binding {
         layout,
+        abi,
         live: true,
-        allocator: library.symbols["malloc"],
+        allocator: match library.symbols.get("aligned_malloc") {
+            Some(&function) => Allocator::Aligned(function),
+            None => Allocator::Slot(library.symbols["malloc"]),
+        },
         init: hooks.next().unwrap(),
         packet: hooks.next().unwrap(),
         clear: hooks.next().unwrap(),
@@ -318,7 +388,9 @@ fn clear(e: &mut Env<'_>) -> Outcome {
     if !e.ext.get::<Provider>().bindings[index].live {
         return Outcome::Fail("Theora binding image was retired".into());
     }
-    let address = e.cpu.reg(Reg::Ecx);
+    let Ok(address) = e.ext.get::<Provider>().bindings[index].abi.decoder(e) else {
+        return Outcome::Fail("unreadable Theora clear".into());
+    };
     let provider = e.ext.get_mut::<Provider>();
     remove_decoder(provider, address);
     original(e, e.ext.get::<Provider>().bindings[index].clear.original)
@@ -440,9 +512,8 @@ fn init(e: &mut Env<'_>) -> Outcome {
     if !e.ext.get::<Provider>().bindings[index].live {
         return Outcome::Fail("Theora binding image was retired".into());
     }
-    let address = e.cpu.reg(Reg::Ecx);
-    let info = e.cpu.reg(Reg::Edx);
-    let Ok(tables) = e.cpu.arg(0) else {
+    let abi = e.ext.get::<Provider>().bindings[index].abi;
+    let Ok([address, info, tables]) = abi.arguments(e) else {
         return Outcome::Fail("unreadable Theora initialization".into());
     };
     let provider = e.ext.get_mut::<Provider>();
@@ -471,7 +542,8 @@ fn init(e: &mut Env<'_>) -> Outcome {
             }
         };
     }
-    Outcome::call(target, vec![tables], move |e, result| {
+    let arguments = abi.stack_words([address, info, tables]);
+    Outcome::call(target, arguments, move |e, result| {
         if result.value() == 0 {
             let provider = e.ext.get_mut::<Provider>();
             match native {
@@ -505,12 +577,14 @@ fn native_init(e: &mut Env<'_>, index: usize, address: u32, native: Decoder) -> 
     };
     let binding = &e.ext.get::<Provider>().bindings[index];
     let layout = binding.layout;
-    let slot = binding.allocator;
-    let allocator = match read(e.cpu, slot, 4) {
-        Ok(value) => word(&value, 0),
-        Err(error) => return Outcome::Fail(error),
+    let (allocator, arguments) = match binding.allocator {
+        Allocator::Slot(slot) => match read(e.cpu, slot, 4) {
+            Ok(value) => (word(&value, 0), vec![size]),
+            Err(error) => return Outcome::Fail(error),
+        },
+        Allocator::Aligned(function) => (function, vec![size, 16]),
     };
-    Outcome::call(allocator, vec![size], move |e, result| {
+    Outcome::call(allocator, arguments, move |e, result| {
         let allocation = result.value();
         if allocation == 0 {
             return Outcome::Return((-1i32) as u32);
@@ -587,9 +661,11 @@ fn packet(e: &mut Env<'_>) -> Outcome {
     if !e.ext.get::<Provider>().bindings[index].live {
         return Outcome::Fail("Theora binding image was retired".into());
     }
-    let address = e.cpu.reg(Reg::Ecx);
-    let op = e.cpu.reg(Reg::Edx);
-    let target = e.ext.get::<Provider>().bindings[index].packet.original;
+    let binding = &e.ext.get::<Provider>().bindings[index];
+    let target = binding.packet.original;
+    let Ok([address, op, _]) = binding.abi.arguments(e) else {
+        return Outcome::Fail("unreadable Theora packet call".into());
+    };
     if op == 0 {
         let provider = e.ext.get_mut::<Provider>();
         if let Some(instance) = provider.decoders.get_mut(&address) {
@@ -724,6 +800,7 @@ fn decode(
         return Err("admitted library changed during decoding".into());
     }
     let layout = binding.layout;
+    let abi = binding.abi;
     let observation = saved.is_none().then(|| ogg::take(e.ext, op)).flatten();
     if let Some((source, true)) = observation {
         ogg::locate_page(e.ext, source);
@@ -731,10 +808,8 @@ fn decode(
     let (packet, granpos_out) = if let Some(saved) = saved {
         saved
     } else {
-        (
-            Packet::read(e.cpu, op)?,
-            e.cpu.arg(0).map_err(|e| e.to_string())?,
-        )
+        let [_, _, granpos_out] = abi.arguments(e)?;
+        (Packet::read(e.cpu, op)?, granpos_out)
     };
     let mut state = state(e.cpu, address, layout)?;
     let stripe = read(e.cpu, address + layout.stripe, 8)?.try_into().unwrap();
@@ -813,7 +888,7 @@ fn decode(
         }
         return Ok(Outcome::call(
             target,
-            vec![granpos_out],
+            abi.stack_words([address, op, granpos_out]),
             move |e, resume| {
                 let comparison = (|| -> Result<(), String> {
                     let actual = state_read(e.cpu, address, layout)?;
