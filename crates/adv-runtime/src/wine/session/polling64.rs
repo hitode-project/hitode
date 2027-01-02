@@ -422,7 +422,8 @@ impl Session64 {
         let round = PollRound::waiting(ready, services.poll_wake.is_some(), || false, skipping)?;
         if self.round.until.is_none() {
             let pause = if !self.returned(round.timeless(), now) {
-                Pause::Tick(sched::next_tick(now + 1))
+                let tick = sched::next_tick(now + 1);
+                Pause::Tick(self.frame_spin_round(tick, busy).unwrap_or(tick))
             } else if stirred {
                 self.begin_round();
                 return None;
@@ -434,6 +435,41 @@ impl Session64 {
             self.host.services.scheduling.polling_rounds += 1;
         }
         self.round.until
+    }
+
+    /// Frame spin (PROC-CLOCK-4): when every runnable thread completed a frame,
+    /// passed one ordinary polling round since, and ran under 0.5 ms since its
+    /// last round, wait for the first vsync after that frame instead of 1 ms.
+    fn frame_spin_round(&mut self, soon: u64, busy: bool) -> Option<u64> {
+        const SPIN_RUN_US: u64 = 500;
+        let held = self.host.services.frame_pacer().is_none()
+            || self.host.services.frame_pacer_input_held()
+            || self.held_input.as_ref().is_some_and(|held| held())
+            || self.time_skip.as_ref().is_some_and(|source| source(false));
+        let mut wait = (!held).then_some(u64::MAX);
+        let mut any = false;
+        for slot in &mut self.threads {
+            if !slot.runnable(busy) {
+                continue;
+            }
+            any = true;
+            wait = wait.zip(slot.frame_spin_until).and_then(|(w, until)| {
+                (slot.frame_spin_rounds > 0 && slot.frame_spin_ran_us < SPIN_RUN_US && until > soon)
+                    .then_some(w.min(until))
+            });
+            slot.frame_spin_rounds = slot.frame_spin_rounds.saturating_add(1);
+            slot.frame_spin_ran_us = 0;
+        }
+        let wait = wait.filter(|_| any);
+        if wait.is_some() {
+            for slot in &mut self.threads {
+                if slot.runnable(busy) {
+                    slot.frame_spin_until = None;
+                }
+            }
+            self.host.services.scheduling.frame_spin_waits += 1;
+        }
+        wait
     }
 
     /// Begin the host's wait until `until`, when no thread can run.

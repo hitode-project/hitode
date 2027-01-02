@@ -109,7 +109,7 @@ pub fn changes() -> u64 {
 }
 
 /// Queued waiter completions observed so far on this thread's ntsync device.
-pub(crate) fn completions() -> u64 {
+pub fn completions() -> u64 {
     DEVICE.with_borrow(|device| device.completions)
 }
 const LOCAL_FD: i32 = 1 << 28;

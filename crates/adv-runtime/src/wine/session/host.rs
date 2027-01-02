@@ -646,6 +646,9 @@ impl Host {
             image_observer,
             text: Default::default(),
             audio_pump_us: None,
+            audio_wake_gen: 0,
+            non_audio_pump_us: None,
+            non_audio_wake_gen: 0,
             processes_spawned: 1,
         };
         if graphics || frames.is_some() {

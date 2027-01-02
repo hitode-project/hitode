@@ -26,8 +26,14 @@ use super::{
     window_json,
 };
 
-/// How long the guest runs between looks at the host's events.
+/// How long the guest runs between looks at the host's events when a short
+/// polling cadence (subtitles DIB draw flush or headless auto-dialog) is active.
 pub(super) const SLICE: Duration = Duration::from_millis(20);
+/// Outer execution slice for windowed sessions; frontend input and control
+/// commands wake immediately via `WakeEvent::signal_frontend`.
+const WINDOWED_SLICE: Duration = Duration::from_millis(100);
+/// Outer execution slice for headless sessions when no shorter limit applies.
+const HEADLESS_SLICE: Duration = Duration::from_millis(200);
 /// How long a closed window waits for the guest to exit by itself.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// How often a headless run presses one dialog's default button.
@@ -535,7 +541,7 @@ struct Host64 {
     keys: Arc<KeyState>,
     capture: Option<adv_device::frame::Waker>,
     gpu: Option<adv_device::gpu::Gpu>,
-    vsync: Option<Arc<adv_sync::vsync::Vsync>>,
+    pacer: Option<super::frame_pacer::HostPacer>,
     wake: WakeEvent,
     /// A display no window shows, which lasts as long as the session.
     _display: Option<adv_device::gpu::Gpu>,
@@ -560,7 +566,7 @@ impl Host64 {
             keys: Arc::default(),
             capture: Some(display.waker()),
             gpu: gpu.map_err(|e| e.to_string())?,
-            vsync: None,
+            pacer: None,
             wake,
             _display: Some(display),
         })
@@ -582,11 +588,17 @@ impl Host64 {
             startup.start()
         });
         let gpu = gpu.transpose()?;
+        let pacer = super::frame_pacer::HostPacer {
+            vsync: worker.vsync.take(),
+            cadence_origin: worker.cadence_origin.take(),
+            keys: keys.clone(),
+            origin: Instant::now(),
+        };
         Ok(Self {
             keys,
             capture: gpu.as_ref().map(|gpu| gpu.waker()),
             gpu,
-            vsync: worker.vsync.take(),
+            pacer: Some(pacer),
             wake,
             _display: None,
         })
@@ -594,7 +606,7 @@ impl Host64 {
 
     /// The options of a session that presents here.
     fn options<'a>(&mut self, options: &'a Options) -> Win64Options<'a> {
-        let (capture, vsync) = (self.capture.take(), self.vsync.take());
+        let (capture, pacer) = (self.capture.take(), self.pacer.take());
         Win64Options {
             graphics: true,
             time_skip: options.time_skip_source(&self.wake, &self.keys),
@@ -605,8 +617,11 @@ impl Host64 {
                 if let Some(capture) = capture {
                     services.ext.insert(capture);
                 }
-                if let Some(vsync) = vsync {
-                    services.ext.insert(vsync);
+                if let Some(pacer) = pacer {
+                    if let Some(vsync) = &pacer.vsync {
+                        services.ext.insert(vsync.clone());
+                    }
+                    services.services.set_frame_pacer(Some(Arc::new(pacer)));
                 }
                 adv_runtime::wine::codec::install(&mut services.ext, options.codec_kernels);
                 let cache = options.gpu_cache_dir();
@@ -2121,17 +2136,27 @@ fn run_amd64_session(
             break 'run;
         }
 
-        let slice = match wall_deadline {
+        let base_slice = if auto_delay.is_some() {
+            SLICE
+        } else if worker.is_some() {
+            WINDOWED_SLICE
+        } else {
+            HEADLESS_SLICE
+        };
+        let mut slice = match wall_deadline {
             Some(limit) => {
                 let remaining = limit.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     outcome.reason = "time_limit";
                     break 'run;
                 }
-                SLICE.min(remaining)
+                base_slice.min(remaining)
             }
-            None => SLICE,
+            None => base_slice,
         };
+        if let Some(at) = close_at {
+            slice = slice.min(CLOSE_GRACE.saturating_sub(at.elapsed()));
+        }
 
         let now = Instant::now();
         let slice = subtitles
@@ -3571,7 +3596,25 @@ fn drive(
             metrics.audio.update();
             let run_before = session.control_metrics().run_time;
             let now = Instant::now();
-            let mut slice = metrics.gate.remaining(now).unwrap_or(SLICE).min(SLICE);
+            let base_slice = if auto_delay.is_some() {
+                SLICE
+            } else if worker.is_some() {
+                WINDOWED_SLICE
+            } else {
+                HEADLESS_SLICE
+            };
+            let mut slice = metrics
+                .gate
+                .remaining(now)
+                .unwrap_or(base_slice)
+                .min(base_slice);
+            if let Some(seconds) = options.seconds {
+                slice =
+                    slice.min(Duration::from_secs_f64(seconds).saturating_sub(started.elapsed()));
+            }
+            if let Some(at) = close_at {
+                slice = slice.min(CLOSE_GRACE.saturating_sub(at.elapsed()));
+            }
             if let Some(wait) = sequencer.next_wait(now) {
                 slice = slice.min(wait);
             }

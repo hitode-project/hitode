@@ -237,6 +237,9 @@ pub struct Session64 {
     image_observer: Option<ImageObserver64>,
     text: probes64::Text,
     audio_pump_us: Option<u64>,
+    audio_wake_gen: u64,
+    non_audio_pump_us: Option<u64>,
+    non_audio_wake_gen: u64,
     pub processes_spawned: u32,
     root: Option<Box<NativeRoot>>,
 }
@@ -2289,7 +2292,7 @@ impl Session {
             let idle_count = self.idle.len();
             loop {
                 let now = self.machine.sys.clock.now_us();
-                let guest_deadline = self.idle.values().flatten().min().copied();
+                let guest_deadline = self.idle.values().flatten().copied().min();
                 if guest_deadline.is_some_and(|deadline| deadline <= now) {
                     break;
                 }
@@ -2297,15 +2300,25 @@ impl Session {
                     self.idle.clear();
                     return Stop::Paused;
                 }
-                let server_deadline = self.shared.driver.borrow().deadline;
-                let host_deadline = server_deadline.map_or(until, |deadline| deadline.min(until));
-                let host_wait = host_deadline.saturating_duration_since(Instant::now());
+                let server_deadline = self
+                    .shared
+                    .driver
+                    .borrow()
+                    .guest_deadline
+                    .map(|ticks| self.machine.sys.timer_tick(ticks.div_ceil(10)));
+                let host_wait = until.saturating_duration_since(Instant::now());
                 let guest_wait = guest_deadline
                     .map(|deadline| Duration::from_micros(deadline.saturating_sub(now)));
-                let wait = guest_wait.map_or(host_wait, |guest| host_wait.min(guest));
+                let server_wait = server_deadline
+                    .map(|deadline| Duration::from_micros(deadline.saturating_sub(now)));
+                let wait = [Some(host_wait), guest_wait, server_wait]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap();
                 let server_only = !self.machine.sys.clock.is_virtual()
-                    && server_deadline.is_some_and(|deadline| deadline < until)
-                    && guest_wait.is_none_or(|guest| host_wait < guest);
+                    && server_wait
+                        .is_some_and(|sw| sw < host_wait && guest_wait.is_none_or(|gw| sw < gw));
                 self.machine
                     .sys
                     .clock
@@ -2361,17 +2374,21 @@ impl Session {
                 // A server housekeeping timer (such as the 16 ms shared-clock
                 // refresh) must not cut a guest's idle wait short when it
                 // delivered no wake-up.
+                let next_server_due = self
+                    .shared
+                    .driver
+                    .borrow()
+                    .guest_deadline
+                    .is_some_and(|ticks| {
+                        self.machine.sys.timer_tick(ticks.div_ceil(10))
+                            <= self.machine.sys.clock.now_us()
+                    });
                 if !server_only
                     || signaled
                     || active_delivered
                     || parked_delivered
                     || self.idle.len() < idle_count
-                    || self
-                        .shared
-                        .driver
-                        .borrow()
-                        .deadline
-                        .is_some_and(|deadline| deadline <= Instant::now())
+                    || next_server_due
                 {
                     break;
                 }
