@@ -6,7 +6,7 @@ import { removeRuntimeComponent } from "./host";
 import { t } from "./i18n.svelte";
 import { library } from "./library.svelte";
 import { storageSize } from "./storage";
-import { containsManagedCopy } from "./managed-copy";
+import { containsManagedCopy, isStaleManagedCopy } from "./managed-copy";
 
 export interface GameCopy {
   id: string;
@@ -123,7 +123,9 @@ class GameStorage {
   }
 
   get orphanFolders() {
-    return this.folders.filter((folder) => this.linked(folder).length === 0);
+    return this.folders.filter((folder) => this.linked(folder).length === 0
+      && !library.games.some((game) => game.offline === "missing"
+        && isStaleManagedCopy(folder.directory, game.path)));
   }
 
   get orphanFiles() {
@@ -209,7 +211,7 @@ class GameStorage {
   }
 
   linked(folder: GameCopy) {
-    return library.games.filter((game) => this.contains(folder, game.path));
+    return library.games.filter((game) => !game.offline && this.contains(folder, game.path));
   }
 
   linkedFile(file: ImportedFile) {

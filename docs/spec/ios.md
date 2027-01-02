@@ -103,7 +103,7 @@ The launcher holds selected directories' security scopes while it runs. Game fol
 
 > Note: some signatures, such as shared development certificates, get no security scope for picked folders. A copying picker limited to folders fails a UIKit assertion. One that allows other types offers the open folder only with multiple selection.
 
-Managed game copies stay below the app data directory. If re-signing changes the iOS data-container path, startup rebinds saved managed-copy paths by their relative path below `imports/<copy-id>`, after verifying the saved executable exists.
+Managed game copies stay below the app data directory. If re-signing changes the iOS data-container path, startup rebinds saved managed-copy paths by copy ID and relative location. It verifies installed executables remain inside the same copy and rebinds pending setup records only at the copy root. Storage cleanup preserves an association only when the saved iOS container differs from the current one and the copy ID matches.
 
 ### IOS-APP-7 Advice to copy on import
 

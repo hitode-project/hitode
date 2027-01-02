@@ -403,9 +403,11 @@ A program whose image has a CLR header MUST fail before it starts with `missing_
 Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update one `sessions` entry per run without double-counting. Active play MUST count toward its own local date. Paused and sleeping intervals MUST NOT accrue duration.
 
 ### HOST-LIB-7 Managed game copies
-**Rule**: Game storage MUST enumerate complete copies below `<app_data_dir>/imports`. On iOS, startup MUST rebind missing managed-copy paths by relative imports path after confirming the executable, and cleanup MUST treat matching stale paths as linked. Deletion MUST retain entries and saves, export MUST retain its source, and relinking MUST validate affected executables.
+**Rule**: Game storage MUST enumerate complete copies below `<app_data_dir>/imports`. Deleting a copy MUST retain library entries and separate save data. Export MUST retain its source.
 **Applies to**: Launcher
 **Verification**: Test
+
+On iOS, startup MUST rebind missing managed paths after container changes by matching copy IDs and preserving relative locations. Installed-game executables MUST remain inside the same copy after rebinding. Pending setup entries MUST have an empty executable and rebind only at their copy root. Cleanup MUST protect a missing path only when its iOS container differs and its copy ID matches. Relinking MUST validate every affected executable.
 
 ### HOST-LIB-8 Cache clearing
 **Rule**: Clearing the launcher cache MUST remove rebuildable graphics caches, obsolete runtimes and crash staging directories without following symbolic links. It MUST NOT modify game files, saves, covers, library records or installed components.
@@ -988,12 +990,10 @@ Dedicated save folders with only safe save-like siblings and game-specific `HKCU
 **Verification**: Test
 
 Withdrawn: HOST-DAMAGE-3, HOST-AND-1, HOST-AND-2, HOST-AND-3, HOST-AND-4, HOST-AND-5, HOST-AND-6, HOST-AND-7, HOST-AND-8, HOST-AND-9, HOST-AND-10, HOST-AND-11, HOST-SES-9, HOST-SAVE-1
-
 ### HOST-DAMAGE-1 Software texture uploads
 
 **Rule**: Software ingest MUST transfer only damaged tiles with matching origins and row pitches. New or resized targets MUST ingest whole images, while repaint MUST preserve existing images. Mapped guest-format slots MUST remain immutable through GPU reads and decode identically to CPU snapshots.
 **Verification**: Test
-
 ### HOST-DAMAGE-2 Software work counters
 
 **Rule**: Software frame counters MUST expose copied, CPU-converted, CPU-uploaded and GPU-transferred bytes, published frames and empty damage. Byte rates MUST use elapsed real time and exclude diagnostic reference work.

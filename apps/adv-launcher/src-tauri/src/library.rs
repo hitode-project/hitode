@@ -376,9 +376,92 @@ fn rewrite_prefix(path: &Path, old_a: &Path, old_b: &Path, new_base: &Path) -> O
     })
 }
 
+/// Return the iOS app's managed-import root from a saved absolute container path.
+#[cfg(any(target_os = "ios", test))]
+fn ios_imports_prefix(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    let components: Vec<_> = path.components().collect();
+    for (index, window) in components.windows(8).enumerate() {
+        let normal = |offset: usize, expected: &str| matches!(window[offset], Component::Normal(value) if value == expected);
+        let container_id = matches!(window[3], Component::Normal(value) if !value.is_empty());
+        if normal(0, "Containers")
+            && normal(1, "Data")
+            && normal(2, "Application")
+            && container_id
+            && normal(4, "Library")
+            && normal(5, "Application Support")
+            && normal(6, "org.hitode.launcher")
+            && normal(7, "imports")
+        {
+            let mut prefix = PathBuf::new();
+            for component in &components[..index + 8] {
+                prefix.push(component.as_os_str());
+            }
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+/// Resolve a saved managed path under the matching, real `imports/<id>` directory.
+#[cfg(any(target_os = "ios", test))]
+fn rebound_managed_path(
+    old_imports: &Path,
+    imports: &Path,
+    id: &str,
+    path: &Path,
+) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let relative = path.strip_prefix(old_imports).ok()?;
+    let mut components = relative.components();
+    let Some(Component::Normal(saved_id)) = components.next() else {
+        return None;
+    };
+    if saved_id != id {
+        return None;
+    }
+    let imports = fs::canonicalize(imports).ok()?;
+    let copy_root = imports.join(id);
+    if !fs::symlink_metadata(&copy_root).ok()?.file_type().is_dir() {
+        return None;
+    }
+    let copy_root = fs::canonicalize(copy_root).ok()?;
+    if !copy_root.starts_with(imports) {
+        return None;
+    }
+    let mut destination = copy_root.clone();
+    for component in components {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        destination.push(name);
+    }
+    let destination = fs::canonicalize(destination).ok()?;
+    (destination.starts_with(&copy_root) && destination.is_dir()).then_some(destination)
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn valid_game_exe(exe: &str) -> bool {
+    use std::path::Component;
+
+    !exe.is_empty()
+        && Path::new(exe).is_relative()
+        && Path::new(exe)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
 /// Rebind managed copies after iOS re-signing changes the app data container
-/// path. Preserve the relative path inside `imports/<id>` and only accept a
-/// destination whose saved executable still exists.
+/// path. Preserve the relative path inside `imports/<id>` and validate targets.
 #[cfg(any(target_os = "ios", test))]
 fn rebind_managed_copies(data_dir: &Path, games: &mut [LibraryGame]) -> bool {
     let imports = data_dir.join("imports");
@@ -390,98 +473,58 @@ fn rebind_managed_copies(data_dir: &Path, games: &mut [LibraryGame]) -> bool {
         if game.folder.exists() {
             continue;
         }
-        let mut prefix = PathBuf::new();
-        let mut found_imports = None;
-        for component in game.folder.components() {
-            prefix.push(component);
-            if prefix.ends_with(Path::new(
-                "Library/Application Support/org.hitode.launcher/imports",
-            )) {
-                found_imports = Some(prefix.clone());
-            }
-        }
-        let Some(old_imports) = found_imports else {
+        let old_folder = game.folder.clone();
+        let Some(old_imports) = ios_imports_prefix(&old_folder) else {
             continue;
         };
-        let Ok(relative) = game.folder.strip_prefix(&old_imports) else {
+        let Ok(relative) = old_folder.strip_prefix(&old_imports) else {
             continue;
         };
-        let mut components = relative.components();
-        let Some(std::path::Component::Normal(id)) = components.next() else {
+        let Some(std::path::Component::Normal(id)) = relative.components().next() else {
             continue;
         };
         let Some(id) = id.to_str().filter(|id| valid_import_id(id)) else {
             continue;
         };
-        let mut destination = imports.join(id);
-        for component in components {
-            if let std::path::Component::Normal(name) = component {
-                destination.push(name);
-            } else {
-                destination.clear();
-                break;
-            }
-        }
-        let Ok(destination) = fs::canonicalize(destination) else {
+        let id = id.to_owned();
+        let Some(destination) = rebound_managed_path(&old_imports, &imports, &id, &old_folder)
+        else {
             continue;
         };
-        if destination.starts_with(&imports)
-            && destination.is_dir()
-            && destination.join(&game.exe).is_file()
-        {
-            let old_folder = game.folder.clone();
-            game.folder = destination;
-            if let Some(program_files) = &game.program_files
-                && !program_files.exists()
-                && let Ok(relative) = program_files.strip_prefix(&old_folder)
-            {
-                game.program_files = Some(game.folder.join(relative));
+        let exe_exists = if valid_game_exe(&game.exe) {
+            fs::canonicalize(destination.join(&game.exe))
+                .is_ok_and(|exe| exe.starts_with(&destination) && exe.is_file())
+        } else {
+            game.exe.is_empty() && game.setup.is_some() && destination == imports.join(&id)
+        };
+        if exe_exists {
+            let rebound_program_files = game.program_files.as_ref().and_then(|program_files| {
+                let belongs_to_copy = program_files
+                    .strip_prefix(&old_imports)
+                    .ok()
+                    .and_then(|relative| relative.components().next())
+                    .is_some_and(|component| {
+                        matches!(component, std::path::Component::Normal(saved_id) if saved_id == id.as_str())
+                    });
+                if belongs_to_copy {
+                    Some(rebound_managed_path(
+                        &old_imports,
+                        &imports,
+                        &id,
+                        program_files,
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some(rebound_program_files) = rebound_program_files {
+                game.program_files = rebound_program_files;
             }
+            game.folder = destination;
             changed = true;
         }
     }
     changed
-}
-
-#[cfg(test)]
-#[test]
-fn load_rebinds_managed_copy_after_container_change() {
-    let dir = std::env::temp_dir().join(format!(
-        "adv-library-{}-container-rebind",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let app = dir.join("current-app-data");
-    let copy = app.join("imports/a1b2c3d4e5f60708/Game");
-    fs::create_dir_all(&copy).unwrap();
-    fs::write(copy.join("game.exe"), b"exe").unwrap();
-    let old = Path::new(
-        "/private/var/mobile/Containers/Data/Application/old-container/Library/Application Support/org.hitode.launcher/imports/a1b2c3d4e5f60708/Game",
-    );
-    let lib = Library {
-        version: 1,
-        track_play_time: true,
-        games: vec![LibraryGame {
-            id: "a1b2c3d4e5f60708".into(),
-            title: "Game".into(),
-            folder: old.into(),
-            exe: "game.exe".into(),
-            codepage: 932,
-            program_files: Some(old.join("Installed")),
-            ..LibraryGame::default()
-        }],
-        records: vec![],
-        path: app.join("library.json"),
-    };
-    lib.save().unwrap();
-    let loaded = Library::load(app.clone()).unwrap();
-    assert_eq!(loaded.games[0].folder, fs::canonicalize(&copy).unwrap());
-    assert_eq!(
-        loaded.games[0].program_files,
-        Some(fs::canonicalize(&copy).unwrap().join("Installed"))
-    );
-    assert_eq!(loaded.games[0].offline, None);
-    let _ = fs::remove_dir_all(dir);
 }
 
 /// Moves legacy disc-install folders from `<app_data_dir>/installed/` into
@@ -2162,6 +2205,193 @@ pub fn library_delete_record(state: Store<'_>, id: String) -> Reply<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn old_container_path(id: &str, suffix: &str) -> PathBuf {
+        Path::new(
+            "/private/var/mobile/Containers/Data/Application/old-container/Library/Application Support/org.hitode.launcher/imports",
+        )
+        .join(id)
+        .join(suffix)
+    }
+
+    fn stale_game(id: &str, suffix: &str, exe: &str) -> LibraryGame {
+        LibraryGame {
+            id: id.into(),
+            title: "Game".into(),
+            folder: old_container_path(id, suffix),
+            exe: exe.into(),
+            codepage: 932,
+            ..LibraryGame::default()
+        }
+    }
+
+    // spec: HOST-LIB-7
+    #[test]
+    fn load_rebinds_managed_games_and_program_files_after_container_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "adv-library-{}-container-rebind",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("current-app-data");
+        let parent_copy = app.join("imports/a1b2c3d4e5f60708");
+        let child_copy = app.join("imports/a1b2c3d4e5f60709");
+        let pending_copy = app.join("imports/a1b2c3d4e5f60710");
+        let missing_program_files_copy = app.join("imports/a1b2c3d4e5f60717");
+        fs::create_dir_all(parent_copy.join("Brand/Game")).unwrap();
+        fs::write(parent_copy.join("Brand/Game/game.exe"), b"exe").unwrap();
+        fs::create_dir_all(child_copy.join("Brand/Game/Installed")).unwrap();
+        fs::write(child_copy.join("Brand/Game/game.exe"), b"exe").unwrap();
+        fs::create_dir_all(&pending_copy).unwrap();
+        fs::create_dir_all(missing_program_files_copy.join("Brand/Game")).unwrap();
+        fs::write(
+            missing_program_files_copy.join("Brand/Game/game.exe"),
+            b"exe",
+        )
+        .unwrap();
+
+        let mut parent_pf = stale_game("a1b2c3d4e5f60708", "Brand/Game", "game.exe");
+        parent_pf.program_files = Some(old_container_path("a1b2c3d4e5f60708", ""));
+        let mut child_pf = stale_game("a1b2c3d4e5f60709", "Brand/Game", "game.exe");
+        child_pf.program_files = Some(old_container_path(
+            "a1b2c3d4e5f60709",
+            "Brand/Game/Installed",
+        ));
+        let mut pending = stale_game("a1b2c3d4e5f60710", "", "");
+        pending.setup = Some("SETUP.EXE".into());
+        pending.program_files = Some(old_container_path("a1b2c3d4e5f60710", ""));
+        let mut missing_program_files = stale_game("a1b2c3d4e5f60717", "Brand/Game", "game.exe");
+        missing_program_files.program_files =
+            Some(old_container_path("a1b2c3d4e5f60717", "Brand/Game/Deleted"));
+        let library = Library {
+            version: 1,
+            track_play_time: true,
+            games: vec![parent_pf, child_pf, pending, missing_program_files],
+            records: vec![],
+            path: app.join("library.json"),
+        };
+        library.save().unwrap();
+
+        let loaded = Library::load(app.clone()).unwrap();
+        assert_eq!(
+            loaded.games[0].folder,
+            fs::canonicalize(parent_copy.join("Brand/Game")).unwrap()
+        );
+        assert_eq!(
+            loaded.games[0].program_files,
+            Some(fs::canonicalize(&parent_copy).unwrap())
+        );
+        assert_eq!(
+            loaded.games[1].folder,
+            fs::canonicalize(child_copy.join("Brand/Game")).unwrap()
+        );
+        assert_eq!(
+            loaded.games[1].program_files,
+            Some(fs::canonicalize(child_copy.join("Brand/Game/Installed")).unwrap())
+        );
+        assert_eq!(
+            loaded.games[2].folder,
+            fs::canonicalize(&pending_copy).unwrap()
+        );
+        assert_eq!(
+            loaded.games[2].program_files,
+            Some(fs::canonicalize(&pending_copy).unwrap())
+        );
+        assert_eq!(loaded.games[3].program_files, None);
+        assert_eq!(offline(&loaded.games[0].folder), None);
+
+        let saved = fs::read_to_string(app.join("library.json")).unwrap();
+        assert!(!saved.contains("old-container"));
+        let reloaded = Library::load(app).unwrap();
+        assert_eq!(reloaded.games[0].folder, loaded.games[0].folder);
+        assert_eq!(
+            reloaded.games[0].program_files,
+            loaded.games[0].program_files
+        );
+        assert_eq!(reloaded.games[3].program_files, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-LIB-7
+    #[test]
+    fn rebind_rejects_missing_or_escaping_executables_and_non_container_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "adv-library-{}-container-rebind-invalid",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        let ids = ["a1b2c3d4e5f60711", "a1b2c3d4e5f60712", "a1b2c3d4e5f60713"];
+        for id in ids {
+            let game = app.join("imports").join(id).join("Game");
+            fs::create_dir_all(&game).unwrap();
+            fs::write(game.join("game.exe"), b"exe").unwrap();
+        }
+        let outside = dir.join("outside.exe");
+        fs::write(&outside, b"exe").unwrap();
+        fs::write(app.join("imports/a1b2c3d4e5f60711/outside.exe"), b"exe").unwrap();
+        let mut games = vec![
+            stale_game(ids[0], "Game", "../outside.exe"),
+            stale_game(ids[1], "Game", outside.to_str().unwrap()),
+            stale_game(ids[2], "Game", "missing.exe"),
+        ];
+        assert!(!rebind_managed_copies(&app, &mut games));
+        for (game, id) in games.iter().zip(ids) {
+            assert_eq!(game.folder, old_container_path(id, "Game"));
+        }
+
+        assert!(ios_imports_prefix(Path::new(
+            "Containers/Data/Application/container/Library/Application Support/org.hitode.launcher/imports/id/Game"
+        ))
+        .is_none());
+        assert!(
+            ios_imports_prefix(Path::new(
+                "/mounted/mac/Library/Application Support/org.hitode.launcher/imports/id/Game"
+            ))
+            .is_none()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    // spec: HOST-LIB-7
+    #[test]
+    fn rebind_rejects_copy_root_and_executable_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "adv-library-{}-container-rebind-symlinks",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        let imports = app.join("imports");
+        let linked_copy = imports.join("a1b2c3d4e5f60714");
+        let real_copy = imports.join("a1b2c3d4e5f60715");
+        let exe_copy = imports.join("a1b2c3d4e5f60716");
+        fs::create_dir_all(real_copy.join("Game")).unwrap();
+        fs::write(real_copy.join("Game/game.exe"), b"exe").unwrap();
+        symlink(&real_copy, &linked_copy).unwrap();
+        fs::create_dir_all(exe_copy.join("Game")).unwrap();
+        let outside = dir.join("outside.exe");
+        fs::write(&outside, b"exe").unwrap();
+        symlink(&outside, exe_copy.join("Game/game.exe")).unwrap();
+
+        let mut games = vec![
+            stale_game("a1b2c3d4e5f60714", "Game", "game.exe"),
+            stale_game("a1b2c3d4e5f60716", "Game", "game.exe"),
+        ];
+        assert!(!rebind_managed_copies(&app, &mut games));
+        assert_eq!(
+            games[0].folder,
+            old_container_path("a1b2c3d4e5f60714", "Game")
+        );
+        assert_eq!(
+            games[1].folder,
+            old_container_path("a1b2c3d4e5f60716", "Game")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn immersive_cover_and_work_banner_join_unified_cover_storage() {
