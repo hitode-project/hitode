@@ -11,7 +11,7 @@ impl Objects {
             signaled,
             period_us,
             ..
-        } = &mut self.entries.get_mut(&id).unwrap().value
+        } = self.entries.get_value_mut(&id).unwrap()
         else {
             return false;
         };
@@ -28,7 +28,7 @@ impl Objects {
         let Some(&id) = self.targets.get(&(0, u64::from(handle))) else {
             return false;
         };
-        let Object::Timer { deadline, .. } = &mut self.entries.get_mut(&id).unwrap().value else {
+        let Object::Timer { deadline, .. } = self.entries.get_value_mut(&id).unwrap() else {
             return false;
         };
         if let Some(deadline) = deadline.take() {
@@ -42,7 +42,7 @@ impl Objects {
         // coalesces missed periods before consuming the existing signal.
         self.timer_deadlines.iter().find_map(|&(deadline, id)| {
             matches!(
-                self.entries.get(&id)?.value,
+                self.entries.get_value(&id)?,
                 Object::Timer {
                     signaled: false,
                     ..
@@ -62,11 +62,10 @@ impl Objects {
                 deadline,
                 period_us,
                 ..
-            } = &mut self
+            } = self
                 .entries
-                .get_mut(&id)
+                .get_value_mut(&id)
                 .expect("indexed timer is live")
-                .value
             else {
                 unreachable!()
             };

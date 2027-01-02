@@ -462,6 +462,36 @@ impl Services {
         crate::sched::poll_object(&mut self.objects, &[], h, current, true)
     }
 
+    /// Non-consuming readiness check for a newly installed wait.
+    pub fn is_wait_ready(&mut self, current: CtxId, wait: &Wait) -> bool {
+        match wait {
+            Wait::Yield => true,
+            Wait::Until(t) | Wait::ClockPoll(t) => *t <= self.clock.now_us(),
+            Wait::Object { handle, deadline } => {
+                deadline.is_some_and(|t| t <= self.clock.now_us())
+                    || crate::sched::poll_object(&mut self.objects, &[], *handle, current, false)
+            }
+            Wait::Objects {
+                handles,
+                all,
+                deadline,
+                ..
+            } => {
+                deadline.is_some_and(|t| t <= self.clock.now_us())
+                    || if *all {
+                        !handles.is_empty()
+                            && handles.iter().all(|&h| {
+                                crate::sched::poll_object(&mut self.objects, &[], h, current, false)
+                            })
+                    } else {
+                        handles.iter().any(|&h| {
+                            crate::sched::poll_object(&mut self.objects, &[], h, current, false)
+                        })
+                    }
+            }
+        }
+    }
+
     /// Acquire a wait set after [`Self::expire_timers_at`] has already run for
     /// the current scheduler pass, without partially consuming an unsatisfied WaitAll.
     pub fn try_acquire_objects_polled(

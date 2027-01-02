@@ -172,15 +172,20 @@ impl PlaybackClock {
                 return virtual_us;
             }
             let current = virtual_us.min(self.live_limit_us.load(Ordering::Acquire));
-            return self
-                .observed_us
-                .fetch_max(current, Ordering::Relaxed)
-                .max(current);
+            return Self::observe_monotonic(&self.observed_us, current);
         }
         if self.paused.load(Ordering::Acquire) {
             return self.paused_us.load(Ordering::Relaxed);
         }
         self.now_at(virtual_us, self.host_now_us())
+    }
+    #[inline]
+    fn observe_monotonic(slot: &AtomicU64, current: u64) -> u64 {
+        let prev = slot.load(Ordering::Relaxed);
+        if current <= prev {
+            return prev;
+        }
+        slot.fetch_max(current, Ordering::Relaxed).max(current)
     }
     /// When what the device consumed by now is heard: device time less the
     /// output latency beyond the callback buffer; guest time without a
@@ -193,9 +198,7 @@ impl PlaybackClock {
         } else {
             consumed
         };
-        self.presented_us
-            .fetch_max(current, Ordering::Relaxed)
-            .max(current)
+        Self::observe_monotonic(&self.presented_us, current)
     }
     /// The device worker publishes the output latency on each open and check.
     #[cfg(any(feature = "device", test))]
@@ -223,10 +226,7 @@ impl PlaybackClock {
             // Before the first device, guest time runs the clock up to a held
             // render frontier.
             let current = virtual_us.min(self.live_limit_us.load(Ordering::Acquire));
-            return self
-                .observed_us
-                .fetch_max(current, Ordering::Relaxed)
-                .max(current);
+            return Self::observe_monotonic(&self.observed_us, current);
         }
         if self.paused.load(Ordering::Acquire) {
             return self.paused_us.load(Ordering::Relaxed);
@@ -249,10 +249,7 @@ impl PlaybackClock {
                 .min(self.live_limit_us.load(Ordering::Acquire));
                 // Device reopen and buffered callback timestamp jitter must not
                 // rewind a cursor that guest code has already observed.
-                return self
-                    .observed_us
-                    .fetch_max(current, Ordering::Relaxed)
-                    .max(current);
+                return Self::observe_monotonic(&self.observed_us, current);
             }
         }
     }

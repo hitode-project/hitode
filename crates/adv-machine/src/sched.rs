@@ -191,7 +191,7 @@ pub fn next_tick(us: u64) -> u64 {
 }
 
 impl Wait {
-    pub(crate) fn deadline(&self) -> Option<u64> {
+    pub fn deadline(&self) -> Option<u64> {
         match self {
             Self::Until(at) | Self::ClockPoll(at) => Some(*at),
             Self::Object { deadline, .. } | Self::Objects { deadline, .. } => *deadline,

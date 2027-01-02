@@ -5,11 +5,21 @@ use std::time::Duration;
 #[cfg(unix)]
 mod os {
     use super::*;
+    const EMPTY: u32 = 0;
+    const WRITING: u32 = 1;
+    const READY: u32 = 2;
+    const DRAINING: u32 = 3;
+    const DRAINING_PENDING: u32 = 4;
+
     pub struct Handle {
         read: i32,
         write: i32,
         #[cfg(target_vendor = "apple")]
         queue: i32,
+        /// Coalesces concurrent signals so redundant wakes cost zero syscalls
+        /// while keeping the pipe readable whenever a wake is pending for
+        /// external `as_raw_fd()` watchers.
+        state: AtomicU32,
     }
     impl Handle {
         pub fn new() -> std::io::Result<Self> {
@@ -22,6 +32,7 @@ mod os {
                 write: fds[1],
                 #[cfg(target_vendor = "apple")]
                 queue: unsafe { libc::kqueue() },
+                state: AtomicU32::new(EMPTY),
             };
             #[cfg(target_vendor = "apple")]
             {
@@ -64,14 +75,106 @@ mod os {
             self.read
         }
         pub fn signal(&self) {
+            // Order producer payload writes before checking an already-pending
+            // wake state (StoreLoad barrier on weak memory models).
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let mut state = self.state.load(Ordering::Acquire);
+            loop {
+                match state {
+                    READY | WRITING | DRAINING_PENDING => return,
+                    EMPTY => match self.state.compare_exchange_weak(
+                        EMPTY,
+                        WRITING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            unsafe {
+                                libc::write(self.write, [1u8].as_ptr().cast(), 1);
+                            }
+                            self.state.store(READY, Ordering::Release);
+                            return;
+                        }
+                        Err(actual) => state = actual,
+                    },
+                    DRAINING => match self.state.compare_exchange_weak(
+                        DRAINING,
+                        DRAINING_PENDING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => state = actual,
+                    },
+                    _ => unreachable!(),
+                }
+            }
+        }
+        fn drain_pipe(&self) {
+            let mut bytes = [0u8; 256];
             unsafe {
-                libc::write(self.write, [1u8].as_ptr().cast(), 1);
+                while libc::read(self.read, bytes.as_mut_ptr().cast(), bytes.len())
+                    == bytes.len() as isize
+                {}
+            }
+            if self
+                .state
+                .compare_exchange(DRAINING, EMPTY, Ordering::SeqCst, Ordering::Acquire)
+                .is_err()
+            {
+                // A producer signaled during draining (`DRAINING_PENDING`).
+                // Restore the pipe byte so `as_raw_fd()` and the next `wait`
+                // observe it.
+                unsafe {
+                    libc::write(self.write, [1u8].as_ptr().cast(), 1);
+                }
+                self.state.store(READY, Ordering::Release);
+            }
+        }
+        fn try_drain(&self, wait_for_writer: bool) -> bool {
+            let mut spins = 0u32;
+            loop {
+                match self.state.load(Ordering::Acquire) {
+                    EMPTY => return false,
+                    WRITING if !wait_for_writer => return false,
+                    READY => {
+                        if self
+                            .state
+                            .compare_exchange(READY, DRAINING, Ordering::SeqCst, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            self.drain_pipe();
+                            return true;
+                        }
+                    }
+                    WRITING | DRAINING | DRAINING_PENDING => {
+                        spins = spins.saturating_add(1);
+                        if spins < 64 {
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
         }
         pub fn wait(&self, timeout: Option<Duration>) -> std::io::Result<bool> {
+            if timeout == Some(Duration::ZERO) {
+                return Ok(self.try_drain(true));
+            }
+            if self.try_drain(false) {
+                return Ok(true);
+            }
             let started = std::time::Instant::now();
             loop {
+                if self.try_drain(false) {
+                    return Ok(true);
+                }
                 let remaining = timeout.map(|d| d.saturating_sub(started.elapsed()));
+                if remaining == Some(Duration::ZERO) {
+                    return Ok(self.try_drain(true));
+                }
                 #[cfg(not(target_vendor = "apple"))]
                 let mut fd = libc::pollfd {
                     fd: self.read,
@@ -215,11 +318,9 @@ mod os {
                     }
                     return Err(error);
                 }
-                let mut bytes = [0u8; 256];
-                unsafe {
-                    libc::read(self.read, bytes.as_mut_ptr().cast(), bytes.len());
+                if self.try_drain(true) {
+                    return Ok(true);
                 }
-                return Ok(true);
             }
         }
     }
@@ -280,7 +381,9 @@ impl WakeEvent {
     }
     /// Called by the front end before it drains its queues.
     pub fn clear_frontend(&self) {
-        self.deliveries.frontend.swap(false, Ordering::AcqRel);
+        if self.deliveries.frontend.load(Ordering::Acquire) {
+            self.deliveries.frontend.swap(false, Ordering::AcqRel);
+        }
     }
     /// Retain an OS wake without requesting a CPU safepoint exit. Read-only
     /// diagnostics use this so they cannot overtake an input's guest time slice.
@@ -301,6 +404,9 @@ impl WakeEvent {
     /// Call before draining channels, never after: a concurrent new delivery
     /// must keep its interrupt until the next drain, including during guest work.
     pub fn take_interrupt(&self) -> bool {
+        if self.interrupt.load(Ordering::Acquire) & crate::pending::INTERRUPT == 0 {
+            return false;
+        }
         self.interrupt
             .fetch_and(!crate::pending::INTERRUPT, Ordering::AcqRel)
             & crate::pending::INTERRUPT
@@ -421,5 +527,58 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn coalesced_signals_drain_cleanly_and_never_lose_concurrent_wakes() {
+        let wake = WakeEvent::new().unwrap();
+        for _ in 0..1024 {
+            wake.signal();
+        }
+        assert!(wake.wait(Some(Duration::ZERO)).unwrap());
+        assert!(!wake.wait(Some(Duration::ZERO)).unwrap());
+        assert!(wake.take_interrupt());
+        assert!(!wake.take_interrupt());
+
+        let published = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let producers: Vec<_> = (0..4)
+            .map(|_| {
+                let wake = wake.clone();
+                let published = published.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..2_000 {
+                        published.fetch_add(1, Ordering::Release);
+                        wake.notify();
+                    }
+                })
+            })
+            .collect();
+        let stopper_wake = wake.clone();
+        let stopper_done = done.clone();
+        let joiner = std::thread::spawn(move || {
+            for p in producers {
+                p.join().unwrap();
+            }
+            stopper_done.store(true, Ordering::Release);
+            stopper_wake.notify();
+        });
+        let mut seen = 0;
+        loop {
+            let now = published.load(Ordering::Acquire);
+            if now != seen {
+                seen = now;
+                continue;
+            }
+            if done.load(Ordering::Acquire) {
+                seen = published.load(Ordering::Acquire);
+                break;
+            }
+            assert!(wake.wait(Some(Duration::from_secs(5))).unwrap());
+        }
+        joiner.join().unwrap();
+        assert_eq!(seen, 8_000);
+        let _ = wake.wait(Some(Duration::ZERO)).unwrap();
+        assert!(!wake.wait(Some(Duration::ZERO)).unwrap());
     }
 }

@@ -695,6 +695,50 @@ impl Trace<'_, '_> {
         self.peers.transfer(pid, address, transfer)
     }
 }
+/// Monotonic `Instant` derived from the AArch64 virtual counter anchored once
+/// per process, avoiding libc clock calls on `Shared::step` fast-path checks.
+#[inline]
+pub(super) fn fast_instant_now() -> Instant {
+    #[cfg(target_arch = "aarch64")]
+    {
+        struct Anchor {
+            instant: Instant,
+            ticks: u64,
+            mult: u64,
+            shift: u32,
+        }
+        static ANCHOR: std::sync::OnceLock<Anchor> = std::sync::OnceLock::new();
+        let anchor = ANCHOR.get_or_init(|| {
+            let hz = adv_cpu::backend::host_tick_hz();
+            let mut shift = 64u32;
+            let mult = loop {
+                let m = (1_000_000_000u128 << shift).div_ceil(u128::from(hz));
+                if let Ok(m) = u64::try_from(m) {
+                    break m;
+                }
+                shift -= 1;
+            };
+            // Sample counter before `Instant::now()` so `fast_instant_now()`
+            // never trails a real `Instant::now()` taken just before it.
+            let ticks = adv_cpu::backend::host_ticks();
+            let instant = Instant::now();
+            Anchor {
+                instant,
+                ticks,
+                mult,
+                shift,
+            }
+        });
+        let dt = adv_cpu::backend::host_ticks().wrapping_sub(anchor.ticks);
+        let ns = ((u128::from(dt) * u128::from(anchor.mult)) >> anchor.shift) as u64;
+        anchor.instant + Duration::from_nanos(ns)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        Instant::now()
+    }
+}
+
 impl Shared {
     fn step(&mut self, time: Time, cpu: Option<&mut dyn Guest>) {
         let mut driver = self.driver.borrow_mut();
@@ -702,11 +746,12 @@ impl Shared {
         if matches!(driver.server.state(), State::Waiting(delay) if delay != Some(Duration::ZERO))
             && driver.input == driver.server.input_generation()
             && driver
-                .deadline
-                .is_none_or(|deadline| deadline > Instant::now())
-            && driver
                 .guest_deadline
                 .is_none_or(|deadline| time.monotonic < deadline)
+            && driver.deadline.is_none_or(|deadline| {
+                deadline.saturating_duration_since(fast_instant_now()) > Duration::from_micros(10)
+                    || deadline > Instant::now()
+            })
             && !driver.server.kernel_ready()
         {
             return;
@@ -1588,7 +1633,11 @@ fn serve_audio64(
     let midi = adv_drv::audio::midi::native_pump_services(&host.services, &mut host.ext)?;
     let xaudio = adv_dx::xaudio2::pump64(&mut host.services, &mut host.ext)?;
     let notices = dsound.into_iter().chain(midi).chain(xaudio).min();
-    host.ext.insert(SoundDeadline(notices));
+    if let Some(deadline) = host.ext.try_get_mut::<SoundDeadline>() {
+        deadline.0 = notices;
+    } else {
+        host.ext.insert(SoundDeadline(notices));
+    }
     let after = (
         host.services.poll_generation(),
         host.services.released_waits(),
@@ -1618,9 +1667,17 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
         .chain(xaudio)
         .chain(dmsynth)
         .min();
-    machine.ext.insert(SoundDeadline(notices));
+    if let Some(deadline) = machine.ext.try_get_mut::<SoundDeadline>() {
+        deadline.0 = notices;
+    } else {
+        machine.ext.insert(SoundDeadline(notices));
+    }
     let video = adv_dx::dshow::pump_video(machine)?;
-    machine.ext.insert(VideoDeadline(video));
+    if let Some(deadline) = machine.ext.try_get_mut::<VideoDeadline>() {
+        deadline.0 = video;
+    } else {
+        machine.ext.insert(VideoDeadline(video));
+    }
     let media = adv_drv::media::pump(&mut machine.ext, |event| machine.sys.set_event(event));
     let woke = machine.sys.released_waits() != released;
     #[cfg(feature = "gpu")]

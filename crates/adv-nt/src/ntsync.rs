@@ -97,12 +97,20 @@ struct Device {
     waiters: Vec<Waiter>,
     /// Operations that can let an acquisition succeed.
     changes: u64,
+    /// Queued waiter completions (`None -> Some`), so `deliver_inproc` can skip
+    /// scanning when no waiter has completed since its last pass.
+    completions: u64,
 }
 
 /// Operations so far that can let an acquisition succeed, whether or not a
 /// thread waits. One that only polls its objects has to look again after them.
 pub fn changes() -> u64 {
     DEVICE.with_borrow(|device| device.changes)
+}
+
+/// Queued waiter completions observed so far on this thread's ntsync device.
+pub(crate) fn completions() -> u64 {
+    DEVICE.with_borrow(|device| device.completions)
 }
 const LOCAL_FD: i32 = 1 << 28;
 
@@ -570,17 +578,20 @@ impl Device {
                 result: Ok(acquired),
                 signaler: None,
             }));
+            self.completions += 1;
         } else if waiter.timeout != u64::MAX && waiter.timeout <= now {
             waiter.result.set(Some(CompletedWait {
                 result: Err(libc::ETIMEDOUT),
                 signaler: None,
             }));
+            self.completions += 1;
         } else {
             self.waiters.push(waiter);
         }
     }
 
     fn wake(&mut self, changed: &ObjectRef, signaler: Option<adv_machine::CtxId>) {
+        let mut completed = 0u64;
         self.waiters.retain(|waiter| {
             let now = if waiter.realtime {
                 self.unix
@@ -592,6 +603,7 @@ impl Device {
                     result: Err(libc::ETIMEDOUT),
                     signaler: None,
                 }));
+                completed += 1;
                 return false;
             }
             if let Some(result) = waiter.acquire() {
@@ -615,11 +627,13 @@ impl Device {
                     result: Ok(result),
                     signaler,
                 }));
+                completed += 1;
                 false
             } else {
                 true
             }
         });
+        self.completions += completed;
     }
 }
 

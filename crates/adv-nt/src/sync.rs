@@ -709,12 +709,15 @@ struct TimerEntry {
 
 pub(crate) fn cancel_wait(env: &mut impl Caller, context: adv_machine::CtxId) {
     let ext = env.ext_mut();
-    if let Some(timers) = ext.try_get_mut::<Timers>()
-        && let Some(wake) = timers.waits.remove(&context)
-        && let Some(waits) = ext.try_get_mut::<InprocWaits>()
-        && let Some(index) = waits.0.iter().position(|(handle, _, _)| *handle == wake)
+    let wake = ext
+        .try_get_mut::<Timers>()
+        .and_then(|timers| timers.waits.remove(&context));
+    if let Some(wake) = wake {
+        remove_inproc_wait(ext, wake);
+        env.services_mut().objects.close(wake);
+    } else if let Some(waits) = ext.try_get_mut::<InprocWaits>()
+        && let Some(wake) = waits.remove_context(context)
     {
-        waits.0.swap_remove(index);
         env.services_mut().objects.close(wake);
     }
 }
@@ -980,14 +983,22 @@ pub fn set_timer<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         status::check(reply.header.error)?;
         let when = (expire != TIMEOUT_INFINITE).then(|| deadline_us(env, expire));
         let timers = env.ext_mut().get_or_default::<Timers>();
+        let prev_min = timers.armed.values().map(|entry| entry.deadline_us).min();
         if let Some(deadline_us) = when {
             timers.armed.insert(handle, TimerEntry { deadline_us });
         } else {
             timers.armed.remove(&handle);
         }
-        let waits: Vec<_> = timers.waits.values().copied().collect();
-        for wake in waits {
-            env.set_event(wake);
+        // Only wake blocked timer/alertable waiters if the newly armed timer
+        // can expire earlier than any timer deadline they already carry.
+        if let Some(deadline_us) = when
+            && !timers.waits.is_empty()
+            && prev_min.is_none_or(|prev| deadline_us < prev)
+        {
+            let waits: Vec<_> = timers.waits.values().copied().collect();
+            for wake in waits {
+                env.set_event(wake);
+            }
         }
         if resume as u8 != 0 {
             return Err(0x4000_0025.into());
@@ -2238,21 +2249,65 @@ fn inproc_operation_as(
 
 type InprocCompletion = std::rc::Weak<ntsync::Completion>;
 #[derive(Default)]
-struct InprocWaits(Vec<(adv_machine::sched::Handle, InprocCompletion, bool)>);
+struct InprocWaits {
+    entries: Vec<(
+        adv_machine::CtxId,
+        adv_machine::sched::Handle,
+        InprocCompletion,
+        bool,
+    )>,
+    seen_completions: u64,
+    any_notified: bool,
+}
+
+impl InprocWaits {
+    fn remove_wake(&mut self, wake: adv_machine::sched::Handle) {
+        if let Some(index) = self.entries.iter().position(|(_, h, _, _)| *h == wake) {
+            let (_, _, _, was_notified) = self.entries.swap_remove(index);
+            if was_notified {
+                self.any_notified = self.entries.iter().any(|(_, _, _, n)| *n);
+            }
+        }
+    }
+
+    fn remove_context(
+        &mut self,
+        context: adv_machine::CtxId,
+    ) -> Option<adv_machine::sched::Handle> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(ctx, _, _, _)| *ctx == context)?;
+        let (_, wake, _, was_notified) = self.entries.swap_remove(index);
+        if was_notified {
+            self.any_notified = self.entries.iter().any(|(_, _, _, n)| *n);
+        }
+        Some(wake)
+    }
+}
+
+fn remove_inproc_wait(ext: &mut adv_machine::Ext, wake: adv_machine::sched::Handle) {
+    if let Some(waits) = ext.try_get_mut::<InprocWaits>() {
+        waits.remove_wake(wake);
+    }
+}
+
 pub(crate) fn deliver_inproc(env: &mut impl Caller) -> bool {
     deliver_inproc_as(env, adv_machine::WakePriority::Normal)
 }
 fn deliver_inproc_as(env: &mut impl Caller, priority: adv_machine::WakePriority) -> bool {
+    let completions = ntsync::completions();
     let Some(waits) = env.ext_mut().try_get_mut::<InprocWaits>() else {
         return false;
     };
-    // Signaling takes the caller, so the waits leave their owner meanwhile.
-    if waits.0.is_empty() {
+    if waits.entries.is_empty() || (!waits.any_notified && waits.seen_completions == completions) {
         return false;
     }
+    // Signaling takes the caller, so the waits leave their owner meanwhile.
     let mut waits = std::mem::take(waits);
     let mut delivered = false;
-    waits.0.retain_mut(|(wake, result, notified)| {
+    let mut any_notified = false;
+    waits.entries.retain_mut(|(_, wake, result, notified)| {
         let Some(result) = result.upgrade() else {
             return false;
         };
@@ -2262,9 +2317,12 @@ fn deliver_inproc_as(env: &mut impl Caller, priority: adv_machine::WakePriority)
             }
             // A family delivery pass still needs to see this ready process.
             delivered |= *notified;
+            any_notified |= *notified;
         }
         true
     });
+    waits.seen_completions = completions;
+    waits.any_notified = any_notified;
     *env.ext_mut().get_mut::<InprocWaits>() = waits;
     delivered
 }
@@ -2282,6 +2340,7 @@ pub fn set_audio_event(env: &mut impl Caller, handle: u32) -> Result<(), status:
 }
 struct InprocWait {
     observation: bool,
+    watches_timers: bool,
     pending: ntsync::Pending,
     _objects: Vec<server::InprocFd>,
     _alert: Option<server::InprocFd>,
@@ -2299,6 +2358,40 @@ fn inproc_wait<H: Host>(
     signal: Option<u32>,
 ) -> Option<Reply<H>> {
     server::inproc_device(env)?;
+    // Zero-allocation fast path for immediately satisfied waits and zero-timeout
+    // polls when all handles are cached (single-object or wait-any).
+    if signal.is_none()
+        && !handles.is_empty()
+        && handles.len() <= MAXIMUM_WAIT_OBJECTS as usize
+        && (any || handles.len() == 1)
+    {
+        let mut fds = [0; MAXIMUM_WAIT_OBJECTS as usize];
+        let is_alertable = alertable as u8 != 0;
+        if let Some((tid, alert_fd)) = server::inproc_cached(env, handles, is_alertable, &mut fds) {
+            let parsed_timeout = match read_timeout(env, timeout) {
+                Ok(t) => t,
+                Err(code) => return Some(status::done(code)),
+            };
+            match ntsync::service_wait(&fds[..handles.len()], tid, false) {
+                Ok(Some((index, dead))) => {
+                    let code = (if dead { 0x80 } else { 0 }) + if any { index } else { 0 };
+                    return Some(status::done(code));
+                }
+                Ok(None) => {
+                    if parsed_timeout == Some(0)
+                        && !alert_fd.is_some_and(|fd| ntsync::service_alert(fd, tid))
+                    {
+                        if env.services().proves_polls {
+                            env.services_mut()
+                                .poll_observation(adv_machine::Observation::Object);
+                        }
+                        return Some(status::done(0x102));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
     match prepare_inproc_wait(env, handles, any, alertable, timeout, signal) {
         Err(status::Error::Status(status::NOT_IMPLEMENTED)) => None,
         Err(error) => Some(status::finish(Err(error))),
@@ -2386,8 +2479,10 @@ fn prepare_inproc_wait(
         // SAFETY: fds stays live until wait_ioctl has registered the objects.
         let pending = unsafe { ntsync::wait_ioctl(device, command, &args) }
             .map_err(|e| status::Error::from(inproc_status(e, command)))?;
+        let watches_timers = alert.is_some() || objects.iter().any(|o| o.kind == 1);
         Ok::<_, status::Error>(InprocWait {
             observation: observation && timeout == Some(0),
+            watches_timers,
             pending,
             _objects: objects,
             _alert: alert,
@@ -2422,7 +2517,10 @@ fn run_inproc_wait<H: Host>(env: &mut H, mut wait: InprocWait, then: Then<H::Wor
                 .poll_observation(adv_machine::Observation::Object);
         }
         if let Some(wake) = wait.wake {
-            end_wait(env);
+            if wait.watches_timers {
+                end_wait(env);
+            }
+            remove_inproc_wait(env.ext_mut(), wake);
             env.services_mut().objects.close(wake);
         }
         drop(wait);
@@ -2437,6 +2535,7 @@ fn run_inproc_wait<H: Host>(env: &mut H, mut wait: InprocWait, then: Then<H::Wor
         }
         return conclude(env, then, Ended::Status(result));
     }
+    let context = env.context();
     let wake = *wait.wake.get_or_insert_with(|| {
         let wake = env
             .services_mut()
@@ -2445,32 +2544,34 @@ fn run_inproc_wait<H: Host>(env: &mut H, mut wait: InprocWait, then: Then<H::Wor
                 manual_reset: false,
                 signaled: false,
             });
-        env.ext_mut().get_or_default::<InprocWaits>().0.push((
-            wake,
-            wait.pending.completion(),
-            false,
-        ));
+        let waits = env.ext_mut().get_or_default::<InprocWaits>();
+        waits
+            .entries
+            .push((context, wake, wait.pending.completion(), false));
         wake
     });
-    let timer = match timer_deadline(env) {
-        Ok(timer) => timer,
-        Err(error) => return status::finish(Err(error)),
+    let deadline = if wait.watches_timers {
+        let timer = match timer_deadline(env) {
+            Ok(timer) => timer,
+            Err(error) => return status::finish(Err(error)),
+        };
+        env.ext_mut()
+            .get_or_default::<Timers>()
+            .waits
+            .insert(context, wake);
+        match (wait.deadline, timer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    } else {
+        wait.deadline
     };
-    let deadline = match (wait.deadline, timer) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    let context = env.context();
-    env.ext_mut()
-        .get_or_default::<Timers>()
-        .waits
-        .insert(context, wake);
     let object = Wait::Object {
         handle: wake,
         deadline,
     };
     H::World::block(object, false, move |env, _| {
-        if wait.pending.result().is_none() || has_due_timer(env) {
+        if wait.pending.result().is_none() || (wait.watches_timers && has_due_timer(env)) {
             server::run(env);
         }
         run_inproc_wait(env, wait, then)
