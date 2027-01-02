@@ -2374,15 +2374,15 @@ impl Session {
                 // A server housekeeping timer (such as the 16 ms shared-clock
                 // refresh) must not cut a guest's idle wait short when it
                 // delivered no wake-up.
-                let next_server_due = self
-                    .shared
-                    .driver
-                    .borrow()
-                    .guest_deadline
-                    .is_some_and(|ticks| {
-                        self.machine.sys.timer_tick(ticks.div_ceil(10))
-                            <= self.machine.sys.clock.now_us()
-                    });
+                let next_server_due =
+                    self.shared
+                        .driver
+                        .borrow()
+                        .guest_deadline
+                        .is_some_and(|ticks| {
+                            self.machine.sys.timer_tick(ticks.div_ceil(10))
+                                <= self.machine.sys.clock.now_us()
+                        });
                 if !server_only
                     || signaled
                     || active_delivered

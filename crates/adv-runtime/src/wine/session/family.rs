@@ -456,9 +456,11 @@ impl Task<'_> {
 
     fn step_server(&mut self) -> Result<(), String> {
         match self {
-            Self::I386(m) => m.visit_context(None, |env| adv_nt::server::run(env)),
+            Self::I386(m) => m.visit_context(None, |env| {
+                let _ = adv_nt::server::run(env);
+            }),
             Self::Native(s) => {
-                adv_nt::server::run(&mut nt(&mut s.host, s.current as u32));
+                let _ = adv_nt::server::run(&mut nt(&mut s.host, s.current as u32));
                 Ok(())
             }
         }

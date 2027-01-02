@@ -202,7 +202,7 @@ type Id = ComIdentity<Payload>;
 enum Payload {
     Factory(Dialect),
     Device(Box<Device>),
-    Resource(Resource),
+    Resource(Box<Resource>),
     Buffer(buffers::Buffer),
     Declaration(declaration::Declaration),
     Shader(shaders::Shader),
@@ -935,7 +935,7 @@ fn destroy(env: &mut ServiceEnv<'_>, destroyed: Destroyed<Payload>) {
         }
     } else if let Payload::Resource(resource) = destroyed.value {
         recording::forget(env, resource.device, child, resource.pointer);
-        resources::destroy(env, resource);
+        resources::destroy(env, *resource);
     } else if let Payload::Buffer(buffer) = destroyed.value {
         buffers::destroy(env, buffer);
     } else if let Payload::Query(q) = destroyed.value {
