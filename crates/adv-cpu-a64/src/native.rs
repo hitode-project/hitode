@@ -2348,10 +2348,10 @@ mod tests {
         let afp = native.features.afp;
         let dispatch_words = if afp { 20 } else { 19 };
         let enter_br = if afp { 41 } else { 37 };
-        assert_eq!((stubs.lookup_slow - stubs.lookup) / 4, 8);
+        assert_eq!((stubs.lookup_slow - stubs.lookup) / 4, 11);
         assert_eq!((stubs.lookup - stubs.dispatch) / 4 - 2, dispatch_words);
         assert_eq!(
-            native.code.cache.word(stubs.lookup + 7 * 4),
+            native.code.cache.word(stubs.lookup + 10 * 4),
             crate::encode::br(crate::encode::Reg::new(17))
         );
         assert_eq!(
@@ -5154,6 +5154,116 @@ mod tests {
         );
         assert_eq!(native.runtime.shadow, native.runtime.shadow_top);
         assert_eq!(native.diagnostics.global_invalidations, invalidations);
+    }
+
+    // spec: A64-CTL-6
+    #[test]
+    fn two_way_indirect_table_survives_set_collisions_and_clears_on_write_and_flush() {
+        use adv_cpu_core::memory::EXEC;
+
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.count_resident_entries = true;
+
+        // Two distinct guest pages that hash to the exact same 2-way set:
+        // (0x1_0000 ^ (0x1_0000 >> 15)) & 0x7fff == 2
+        // (0x1_8001 ^ (0x1_8001 >> 15)) & 0x7fff == (1 ^ 3) == 2
+        let a = 0x1_0000u32;
+        let b = 0x1_8001u32;
+        let caller = 0x2_0000u32;
+        let stop = 0x2_0020u32;
+        assert_eq!(runtime::table_set(a), runtime::table_set(b));
+        assert_eq!(runtime::table_slot(a), runtime::table_slot(b));
+        assert_ne!(runtime::table_set(caller), runtime::table_set(a));
+
+        memory.map(a, 0x4000, READ | WRITE | EXEC).unwrap();
+        memory
+            .map(b & !0x3fff, 0x4000, READ | WRITE | EXEC)
+            .unwrap();
+        memory.map(caller, 0x4000, READ | WRITE | EXEC).unwrap();
+        // Target A: add eax, 1; ret
+        memory.write(a, &[0x83, 0xc0, 0x01, 0xc3]).unwrap();
+        // Target B: add eax, 10; ret
+        memory.write(b, &[0x83, 0xc0, 0x0a, 0xc3]).unwrap();
+        // Caller loop: call ebx; xchg ebx, edx; dec ecx; jnz loop; nop (stop)
+        // 0x20000: ff d3       call ebx
+        // 0x20002: 87 da       xchg edx, ebx
+        // 0x20004: 49          dec ecx
+        // 0x20005: 75 f9       jnz 0x20000
+        // 0x20007: e9 14 00 00 00  jmp stop (0x20020)
+        memory
+            .write(
+                caller,
+                &[
+                    0xff, 0xd3, 0x87, 0xda, 0x49, 0x75, 0xf9, 0xe9, 0x14, 0x00, 0x00, 0x00,
+                ],
+            )
+            .unwrap();
+        memory.write(stop, &[0x90]).unwrap();
+
+        // Eager population on translate() places BOTH colliding targets into
+        // the two ways of their shared set before any indirect call runs.
+        let ua = native
+            .translate(&mut memory, a, crate::facts::Key::default())
+            .unwrap()
+            .unit;
+        let ub = native
+            .translate(&mut memory, b, crate::facts::Key::default())
+            .unwrap()
+            .unit;
+        assert_eq!(native.code.lookup_indirect(a), Some(ua));
+        assert_eq!(native.code.lookup_indirect(b), Some(ub));
+        let set_base = runtime::table_slot(a);
+        assert_eq!(native.code.table[set_base], [u64::from(a), ua as u64]);
+        assert_eq!(native.code.table[set_base + 1], [u64::from(b), ub as u64]);
+
+        // Alternating indirect calls between colliding targets A and B must hit
+        // inline in the 2-way table with ZERO `lookup_miss` exits!
+        let stack = 0x3_0000u32;
+        memory.map(stack, 0x4000, READ | WRITE).unwrap();
+        let mut state = CpuState {
+            eip: caller,
+            regs: [0, 20, b, a, stack + 0x800, 0, 0, 0],
+            ..CpuState::default()
+        };
+        let misses_before = native
+            .diagnostics
+            .plan_events
+            .get("lookup_miss")
+            .copied()
+            .unwrap_or(0);
+        native.observe_stop(stop);
+        let run = native
+            .run(&mut state, &mut memory, stop, 10_000, std::ptr::null_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.eip, stop);
+        // 10 calls to A (+1) and 10 calls to B (+10).
+        assert_eq!(state.regs[0], 110);
+        assert!(run.retired > 0);
+        let misses_after = native
+            .diagnostics
+            .plan_events
+            .get("lookup_miss")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            misses_after, misses_before,
+            "2-way set-associative table + eager placement must incur zero lookup_miss exits on colliding pair"
+        );
+
+        // Code write to A clears only A and promotes surviving B into way 0.
+        memory.write(a, &[0x90]).unwrap();
+        native.invalidate(&mut memory);
+        assert_eq!(native.code.lookup_indirect(a), None);
+        assert_eq!(native.code.lookup_indirect(b), Some(ub));
+        assert_eq!(native.code.table[set_base], [u64::from(b), ub as u64]);
+        assert_eq!(native.code.table[set_base + 1], EMPTY);
+
+        // Cache clear empties every way across the entire table.
+        native.clear();
+        assert_eq!(native.code.lookup_indirect(b), None);
+        assert!(native.code.table.iter().all(|entry| *entry == EMPTY));
     }
 
     // spec: A64-MEM-6 A64-VER-2

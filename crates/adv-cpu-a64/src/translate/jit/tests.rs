@@ -73,11 +73,12 @@ fn translation_words_match_baseline() {
             ),
             "switch" => concat!(
                 "d1000d29 b7f80149 7100067f 540001a8 52800031 4b11026a 4a11026b 4a0a016b ",
-                "10000411 f8737a31 d61f0220 91000d29 52800100 52800001 72a00021 17fffff1 ",
+                "10000451 f8737a31 d61f0220 91000d29 52800100 52800001 72a00021 17fffff1 ",
                 "52800031 4b11026a 4a11026b 4a0a016b 91000529 52802001 72a00021 10ffffc2 ",
-                "17ffffe8 10ffff8e 14000000 531e7670 52a00051 0b110210 b8704b70 f9401fb1 ",
-                "4a504206 53003cc6 8b061231 a9404626 cb1000c6 b50000e6 d61f0220 d503201f ",
-                "1000006c 00000000 1000006c 00000000 52800164 72a00024 f2c00044 17ffffd1 ",
+                "17ffffe8 10ffff8e 14000000 531e7670 52a00051 0b110210 b8704b70 f9401faf ",
+                "4a503e06 530038c6 8b0615ef a94045e6 cb1000c6 b4000086 a94145e6 cb1000c6 ",
+                "b50000c6 d61f0220 1000006c 00000000 1000006c 00000000 52800164 72a00024 ",
+                "f2c00044 17ffffcf ",
             ),
             "loop" => concat!(
                 "d1001d29 b7f80329 b8794b73 31000673 b83a4b73 31001339 3100135a 51000694 ",
@@ -217,7 +218,7 @@ fn whole_unit_emission_matches_baseline() {
         let baseline = match name {
             "scalar" => (24, 0x7ced329c2d703d35),
             "checked" => (104, 0x20f24b50de03f256),
-            "switch" => (48, 0x1b76e4b83d612bcd),
+            "switch" => (50, 0x8ed9a6b880295eea),
             "loop" => (119, 0xc9d1325febae744c),
             "worker" => (182, 0x24457677e5ec1a39),
             "resident" => (615, 0xb2fd712c90299623),
@@ -450,7 +451,7 @@ fn bytecode_vm_dispatch_instruction_gate() {
     let branch = work.words().iter().position(|&w| w == br(X17)).unwrap();
     let target_load = work.sites().last().unwrap().0 / 4;
     let before = branch + 1 - target_load;
-    assert_eq!(before, 9, "guest target load through the hit-path br");
+    assert_eq!(before, 12, "guest target load through the 2-way probe br");
     // LDR (register), option 011: [x17, x19, lsl #3]. The existing
     // encoder's option 010 is UXTW; bit 13 selects the X-register form.
     let resolved = ldr_reg(X, X17, X17, host(0), true) | (1 << 13);

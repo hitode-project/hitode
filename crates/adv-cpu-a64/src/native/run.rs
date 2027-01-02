@@ -1022,6 +1022,9 @@ impl Native {
     fn emit(&mut self, memory: &mut Memory, eip: u32, observed: Key) -> Option<Tier1Unit> {
         let loops = self.promotion == 0 || self.plans.promoted(eip);
         if !loops && let Some(entry) = self.reload_unit(memory, eip) {
+            if entry.retired != 0 && !self.is_stop(eip) {
+                self.code.publish_indirect_eager(eip, entry.unit);
+            }
             return Some(entry);
         }
         let unit = self.front_unit(memory, eip, loops, false, None);
@@ -1073,6 +1076,9 @@ impl Native {
                 })
             };
             self.code.set_tier1(eip, entry, table_target, chain);
+            if entry.retired != 0 && !self.is_stop(eip) {
+                self.code.publish_indirect_eager(eip, entry.unit);
+            }
             self.code.repoint_resident_fallback(eip, entry.unit);
             if mask != 0 {
                 self.diagnostics.fp.fp_versions += 1;

@@ -1268,9 +1268,12 @@ impl<R> CodeStore<R> {
 
     pub(super) fn repoint_tier1(&mut self, eip: u32, checked: usize, counting: bool, offer: bool) {
         let _w = crate::cache::write_batch();
-        let slot = &mut self.table[runtime::table_slot(eip)];
-        if slot[0] == u64::from(eip) {
-            slot[1] = checked as u64;
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        for way in 0..runtime::TABLE_WAYS {
+            if self.table[base + way][0] == key {
+                self.table[base + way][1] = checked as u64;
+            }
         }
         self.repoint_resident_fallback(eip, checked);
         let resident = self.resident(eip).and_then(ResidentSite::entry);
@@ -1396,8 +1399,46 @@ impl<R> CodeStore<R> {
         }
     }
 
+    /// Publishes `eip -> target` into the 2-way indirect table, promoting it to
+    /// MRU way 0 and demoting the previous way 0 into way 1 so colliding EIPs
+    /// remain resident without thrashing.
     pub(super) fn publish_indirect(&mut self, eip: u32, target: usize) {
-        self.table[runtime::table_slot(eip)] = [u64::from(eip), target as u64];
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        let entry = [key, target as u64];
+        if self.table[base][0] == key {
+            self.table[base] = entry;
+        } else {
+            // Promote a way-1 hit or insert a new entry into MRU way 0,
+            // demoting the previous way 0 into way 1.
+            self.table[base + 1] = self.table[base];
+            self.table[base] = entry;
+        }
+    }
+
+    /// Eagerly populates the 2-way indirect table on unit placement without
+    /// demoting an already-resident MRU way-0 target in the same set.
+    pub(super) fn publish_indirect_eager(&mut self, eip: u32, target: usize) {
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        if self.table[base][0] == key {
+            self.table[base][1] = target as u64;
+        } else if self.table[base + 1][0] == key {
+            self.table[base + 1][1] = target as u64;
+        } else if self.table[base] == EMPTY {
+            self.table[base] = [key, target as u64];
+        } else {
+            self.table[base + 1] = [key, target as u64];
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lookup_indirect(&self, eip: u32) -> Option<usize> {
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        (0..runtime::TABLE_WAYS)
+            .find(|&way| self.table[base + way][0] == key)
+            .map(|way| self.table[base + way][1] as usize)
     }
 
     pub(super) fn sync(&mut self) {
@@ -1738,9 +1779,14 @@ impl<R> CodeStore<R> {
         self.repoint_internal_edges(eip, None, None);
         let dropped = self.tier1.remove(&eip).is_some() | self.chains.remove(&eip).is_some();
         self.tier1_chains.remove(&eip);
-        let slot = &mut self.table[runtime::table_slot(eip)];
-        if slot[0] == u64::from(eip) {
-            *slot = EMPTY;
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        if self.table[base + 1][0] == key {
+            self.table[base + 1] = EMPTY;
+        }
+        if self.table[base][0] == key {
+            self.table[base] = self.table[base + 1];
+            self.table[base + 1] = EMPTY;
         }
         if let Some(targets) = self.table_sources.remove(&eip) {
             for target in targets {

@@ -38,6 +38,41 @@ pub const MAX_LEN: usize = 512 << 20;
 pub(crate) const DOMAIN: usize = 128 << 20;
 pub(crate) const CHUNK: usize = 8 << 20;
 
+/// Default paired hot/cold sub-arena size (512 KiB).
+///
+/// Within each sub-arena, hot code grows upward from the start and cold code
+/// grows downward from the end, so every hot↔cold distance is strictly less
+/// than `HOT_COLD_ARENA` (< 512 KiB) — safely within AArch64's ±1 MiB reach
+/// for `b.cond`, `cbz`, `cbnz`, `adr`, and `ldr` (literal).
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HOT_COLD_ARENA: usize = 512 << 10;
+
+/// Maximum sub-arena span that also keeps AArch64 `tbz`/`tbnz` (±32 KiB) in
+/// range without branch widening.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HOT_COLD_ARENA_TBZ: usize = 32 << 10;
+
+/// Executable addresses returned by `CodeCache`'s paired hot/cold allocation
+/// methods.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitPlacement {
+    /// Executable address of the hot section (grows upward in the sub-arena).
+    pub hot: usize,
+    /// Executable address of the cold section (grows downward in the sub-arena,
+    /// or `hot + hot_bytes` when `cold` is empty or placed contiguously).
+    pub cold: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+struct SubArena {
+    start: usize,
+    end: usize,
+    hot: usize,
+    cold: usize,
+}
+
 /// Keeps the calling thread's JIT mapping writable across a batch of writes.
 pub(crate) use backend::write_batch;
 
@@ -68,6 +103,9 @@ pub struct CodeCache {
     dirty: Vec<(usize, usize)>,
     /// Monotonic generation updated after every icache synchronization (A64-CTL-3).
     sync_generation: u64,
+    /// Active bounded sub-arena where hot code grows upward and cold code grows
+    /// downward (`arena.end <= self.used <= self.limit`).
+    arena: Option<SubArena>,
 }
 
 /// Sort and coalesce overlapping or nearby dirty ranges (within one 128-byte
@@ -165,6 +203,7 @@ impl CodeCache {
             storage,
             dirty: Vec::new(),
             sync_generation: next_sync_generation(),
+            arena: None,
         })
     }
 
@@ -210,6 +249,9 @@ impl CodeCache {
         if !self.ensure(skip + bytes) {
             return false;
         }
+        if skip != 0 {
+            self.arena = None;
+        }
         // Skipping unused space must not cap growth at the current lease.
         self.used += skip;
         true
@@ -242,6 +284,7 @@ impl CodeCache {
         }
         self.used = next;
         self.limit = self.max_len;
+        self.arena = None;
         true
     }
 
@@ -259,6 +302,7 @@ impl CodeCache {
         assert!(start < end && end <= self.len);
         self.used = start;
         self.limit = end;
+        self.arena = None;
     }
 
     /// Each patchable cross-domain edge can claim its own tail slot.
@@ -325,6 +369,7 @@ impl CodeCache {
         self.order.clear();
         self.limit = self.max_len;
         self.dirty.clear();
+        self.arena = None;
         Some(self.exec.as_ptr() as usize)
     }
 
@@ -335,10 +380,256 @@ impl CodeCache {
         if !self.ensure(bytes) {
             return None;
         }
+        if let Some(arena) = self.arena
+            && self.used + bytes > (arena.start / CHUNK + 1) * CHUNK
+        {
+            self.arena = None;
+        }
         let address = self.next();
         self.emit_at(self.used, words);
         self.used += bytes;
         Some(address)
+    }
+
+    /// Free bytes remaining inside the currently open hot/cold sub-arena, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn split_arena_remaining(&self) -> usize {
+        self.arena
+            .map_or(0, |arena| arena.cold.saturating_sub(arena.hot))
+    }
+
+    /// Reserves paired hot and cold ranges inside the current chunk/limit
+    /// (`[used, limit)`), keeping hot↔cold distance strictly `< max_span` when
+    /// `hot_bytes + cold_bytes <= max_span`. Oversized units fall back cleanly
+    /// to contiguous placement.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reserve_split(
+        &mut self,
+        hot_bytes: usize,
+        cold_bytes: usize,
+        max_span: usize,
+    ) -> Option<SplitPlacement> {
+        self.reserve_split_core(hot_bytes, cold_bytes, CHUNK, max_span, false, 0)
+    }
+
+    /// Reserves paired hot and cold ranges within one `domain`-byte chunk
+    /// (typically `CHUNK = 8 MiB`), advancing to the next `domain` and growing
+    /// the lease in place when needed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reserve_split_in_domain(
+        &mut self,
+        hot_bytes: usize,
+        cold_bytes: usize,
+        domain: usize,
+        max_span: usize,
+    ) -> Option<SplitPlacement> {
+        self.reserve_split_core(hot_bytes, cold_bytes, domain, max_span, true, 0)
+    }
+
+    /// Atomically reserves paired hot/cold ranges and `tail` bytes from
+    /// `self.limit` (for downward veneer slots in the current chunk).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reserve_split_with_tail(
+        &mut self,
+        hot_bytes: usize,
+        cold_bytes: usize,
+        tail: usize,
+        max_span: usize,
+    ) -> Option<SplitPlacement> {
+        self.reserve_split_core(hot_bytes, cold_bytes, CHUNK, max_span, false, tail)
+    }
+
+    /// Writes `hot` and `cold` words into a previously reserved
+    /// [`SplitPlacement`], updating `high`, `emitted`, and dirty ranges under a
+    /// single W^X write batch.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn write_split(&mut self, placement: SplitPlacement, hot: &[u32], cold: &[u32]) {
+        let base = self.base();
+        let _batch = write_batch();
+        if !hot.is_empty() {
+            let offset = placement
+                .hot
+                .checked_sub(base)
+                .expect("split hot address inside the cache");
+            self.emit_at(offset, hot);
+        }
+        if !cold.is_empty() {
+            let offset = placement
+                .cold
+                .checked_sub(base)
+                .expect("split cold address inside the cache");
+            self.emit_at(offset, cold);
+        }
+    }
+
+    /// Reserves and writes paired `hot` and `cold` words using the default
+    /// `HOT_COLD_ARENA` (512 KiB) sub-arena span within the current chunk/limit.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn append_split(&mut self, hot: &[u32], cold: &[u32]) -> Option<SplitPlacement> {
+        let placement = self.reserve_split(hot.len() * 4, cold.len() * 4, HOT_COLD_ARENA)?;
+        self.write_split(placement, hot, cold);
+        Some(placement)
+    }
+
+    /// Reserves and writes paired `hot` and `cold` words within a `domain`-byte
+    /// chunk, advancing across `domain` boundaries and growing the lease in
+    /// place when needed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn append_split_in_domain(
+        &mut self,
+        hot: &[u32],
+        cold: &[u32],
+        domain: usize,
+        max_span: usize,
+    ) -> Option<SplitPlacement> {
+        let placement =
+            self.reserve_split_in_domain(hot.len() * 4, cold.len() * 4, domain, max_span)?;
+        self.write_split(placement, hot, cold);
+        Some(placement)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn reserve_split_core(
+        &mut self,
+        hot_bytes: usize,
+        cold_bytes: usize,
+        domain: usize,
+        max_span: usize,
+        advance_domain: bool,
+        tail: usize,
+    ) -> Option<SplitPlacement> {
+        assert!(hot_bytes.is_multiple_of(4) && cold_bytes.is_multiple_of(4));
+        assert!(max_span >= 4 && max_span.is_multiple_of(4));
+        assert!(domain >= 4 && domain.is_multiple_of(4));
+        let total = hot_bytes.checked_add(cold_bytes)?;
+        if total == 0 {
+            if tail != 0 {
+                if !self.ensure(tail) {
+                    return None;
+                }
+                self.limit -= tail;
+            }
+            let addr = self.next();
+            return Some(SplitPlacement {
+                hot: addr,
+                cold: addr,
+            });
+        }
+
+        let alloc_from_arena = |arena: &mut SubArena, base: usize| -> SplitPlacement {
+            let hot_off = arena.hot;
+            arena.hot += hot_bytes;
+            let cold_off = if cold_bytes == 0 {
+                hot_off + hot_bytes
+            } else {
+                arena.cold -= cold_bytes;
+                arena.cold
+            };
+            SplitPlacement {
+                hot: base + hot_off,
+                cold: base + cold_off,
+            }
+        };
+
+        // Fast path: reuse the active sub-arena when it belongs to the current
+        // domain, fits `total`, and keeps hot↔cold within `max_span`.
+        if total <= max_span
+            && let Some(arena) = self.arena
+        {
+            let arena_domain_end = (arena.start / domain + 1) * domain;
+            let free = arena.cold - arena.hot;
+            let span_ok = cold_bytes == 0 || free <= max_span;
+            if self.used <= arena_domain_end && arena.end <= self.limit && free >= total && span_ok
+            {
+                if tail != 0 {
+                    if !self.ensure(tail) {
+                        return None;
+                    }
+                    self.limit -= tail;
+                }
+                let base = self.base();
+                let placement = alloc_from_arena(self.arena.as_mut().unwrap(), base);
+                return Some(placement);
+            }
+        }
+
+        // Oversized unit: cannot fit inside a `max_span` sub-arena; place
+        // contiguously without disturbing any still-valid active sub-arena.
+        if total > max_span {
+            let need = total.checked_add(tail)?;
+            if advance_domain {
+                let rem = domain - self.used % domain;
+                let skip = if rem < need { rem } else { 0 };
+                if !self.ensure(skip.checked_add(need)?) {
+                    return None;
+                }
+                if skip != 0
+                    || self
+                        .arena
+                        .is_some_and(|a| self.used + total > (a.start / domain + 1) * domain)
+                {
+                    self.arena = None;
+                }
+                self.used += skip;
+            } else {
+                let rem = domain - self.used % domain;
+                if rem < total || !self.ensure(need) {
+                    return None;
+                }
+            }
+            self.limit -= tail;
+            let hot_off = self.used;
+            self.used += total;
+            let base = self.base();
+            return Some(SplitPlacement {
+                hot: base + hot_off,
+                cold: base + hot_off + hot_bytes,
+            });
+        }
+
+        // Open a new bounded sub-arena inside a single `domain`.
+        let domain_end = (self.used / domain + 1) * domain;
+        let cur_cap = domain_end.min(self.limit);
+        let cur_avail = cur_cap.saturating_sub(self.used.saturating_add(tail));
+        let (skip, max_arena) = if cur_avail >= total {
+            (0, cur_avail.min(max_span) & !3)
+        } else if advance_domain {
+            let skip = domain_end - self.used;
+            let next_end = domain_end.saturating_add(domain).min(self.limit);
+            let next_avail = next_end.saturating_sub(domain_end.saturating_add(tail));
+            if next_avail < total {
+                return None;
+            }
+            (skip, next_avail.min(max_span) & !3)
+        } else {
+            return None;
+        };
+
+        let mut arena_size = max_arena;
+        if !self.ensure(skip.checked_add(arena_size)?.checked_add(tail)?) {
+            if !self.ensure(skip.checked_add(total)?.checked_add(tail)?) {
+                return None;
+            }
+            let avail_in_lease = self.len.saturating_sub(self.used + skip + tail);
+            arena_size = avail_in_lease.min(arena_size) & !3;
+            debug_assert!(arena_size >= total);
+        }
+
+        self.limit -= tail;
+        self.used += skip;
+        let start = self.used;
+        let end = start + arena_size;
+        self.used = end;
+        let mut arena = SubArena {
+            start,
+            end,
+            hot: start,
+            cold: end,
+        };
+        let base = self.base();
+        let placement = alloc_from_arena(&mut arena, base);
+        self.arena = Some(arena);
+        Some(placement)
     }
 
     /// Rewrites one word that is already in the cache.
@@ -387,6 +678,7 @@ impl CodeCache {
         self.high = keep;
         self.order.clear();
         self.limit = self.max_len;
+        self.arena = None;
         // Later appends reuse the space and are synchronized themselves.
         self.dirty.retain(|&(start, _)| start < keep);
     }
@@ -405,6 +697,171 @@ impl CodeCache {
         }
         backend::writable(false);
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+const fn sign_extend(value: u32, bits: u32) -> i32 {
+    let shift = 32 - bits;
+    ((value << shift) as i32) >> shift
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+const fn in_signed_bits(value: isize, bits: u32) -> bool {
+    let limit = 1isize << (bits - 1);
+    value >= -limit && value < limit
+}
+
+/// Relocates a single AArch64 PC-relative instruction when a contiguous
+/// `[hot..., cold...]` unit of `total_bytes` (split at `hot_bytes`) has its
+/// cold section shifted by `cold_delta` bytes (`placement.cold - (placement.hot + hot_bytes)`).
+///
+/// - Branches/references staying inside `hot` or inside `cold`, and hot-to-external
+///   branches, are returned unchanged.
+/// - Hot-to-cold references shift by `+cold_delta`.
+/// - Cold-to-hot and cold-to-external references shift by `-cold_delta`.
+/// - Returns `None` if the relocated displacement would overflow the instruction's
+///   immediate field (e.g. a cross-split `tbz`/`tbnz` beyond ±32 KiB).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn relocate_split_word(
+    word: u32,
+    offset_bytes: usize,
+    hot_bytes: usize,
+    total_bytes: usize,
+    cold_delta: isize,
+) -> Option<u32> {
+    if cold_delta == 0 {
+        return Some(word);
+    }
+    enum Kind {
+        Imm26,
+        Imm19,
+        Imm14,
+        Adr,
+    }
+    let (kind, disp_bytes) =
+        if (word & 0xfc00_0000) == 0x1400_0000 || (word & 0xfc00_0000) == 0x9400_0000 {
+            (
+                Kind::Imm26,
+                sign_extend(word & 0x03ff_ffff, 26) as isize * 4,
+            )
+        } else if (word & 0xff00_0010) == 0x5400_0000
+            || (word & 0x7e00_0000) == 0x3400_0000
+            || ((word & 0x3b00_0000) == 0x1800_0000 && (word & 0xc400_0000) != 0xc400_0000)
+        {
+            (
+                Kind::Imm19,
+                sign_extend((word >> 5) & 0x7_ffff, 19) as isize * 4,
+            )
+        } else if (word & 0x7e00_0000) == 0x3600_0000 {
+            (
+                Kind::Imm14,
+                sign_extend((word >> 5) & 0x3fff, 14) as isize * 4,
+            )
+        } else if (word & 0x9f00_0000) == 0x1000_0000 {
+            let imm21 = ((word >> 29) & 3) | (((word >> 5) & 0x7_ffff) << 2);
+            (Kind::Adr, sign_extend(imm21, 21) as isize)
+        } else {
+            return Some(word);
+        };
+
+    let in_cold = offset_bytes >= hot_bytes;
+    let target = offset_bytes as isize + disp_bytes;
+    let target_in_cold = target >= hot_bytes as isize && target <= total_bytes as isize;
+    let new_disp = match (in_cold, target_in_cold) {
+        (false, true) => disp_bytes + cold_delta,
+        (true, false) => disp_bytes - cold_delta,
+        _ => return Some(word),
+    };
+
+    match kind {
+        Kind::Imm26 => {
+            if new_disp % 4 != 0 || !in_signed_bits(new_disp / 4, 26) {
+                return None;
+            }
+            Some((word & 0xfc00_0000) | ((new_disp / 4) as u32 & 0x03ff_ffff))
+        }
+        Kind::Imm19 => {
+            if new_disp % 4 != 0 || !in_signed_bits(new_disp / 4, 19) {
+                return None;
+            }
+            Some((word & 0xff00_001f) | (((new_disp / 4) as u32 & 0x7_ffff) << 5))
+        }
+        Kind::Imm14 => {
+            if new_disp % 4 != 0 || !in_signed_bits(new_disp / 4, 14) {
+                return None;
+            }
+            Some((word & 0xfff8_001f) | (((new_disp / 4) as u32 & 0x3fff) << 5))
+        }
+        Kind::Adr => {
+            if !in_signed_bits(new_disp, 21) {
+                return None;
+            }
+            let imm = new_disp as u32;
+            Some((word & 0x9f00_001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7_ffff) << 5))
+        }
+    }
+}
+
+/// Relocates PC-relative instructions across `hot` and `cold` when `cold` is
+/// shifted by `cold_delta` bytes relative to contiguous placement.
+///
+/// `cold_data_ranges` lists byte ranges relative to the start of `cold`
+/// containing non-instruction literals (such as 64-bit address pools or switch
+/// tables) that must not be decoded or rewritten. Returns `false` without
+/// mutating `hot` or `cold` if any instruction would overflow its reach.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn relocate_split_code(
+    hot: &mut [u32],
+    cold: &mut [u32],
+    cold_delta: isize,
+    cold_data_ranges: &[Range<usize>],
+) -> bool {
+    if cold_delta == 0 || cold.is_empty() {
+        return true;
+    }
+    let hot_bytes = hot.len() * 4;
+    let total_bytes = hot_bytes + cold.len() * 4;
+    let is_data = |cold_off: usize| cold_data_ranges.iter().any(|r| r.contains(&cold_off));
+
+    // Validate all instructions before mutating so failure leaves buffers intact.
+    for (i, &word) in hot.iter().enumerate() {
+        if relocate_split_word(word, i * 4, hot_bytes, total_bytes, cold_delta).is_none() {
+            return false;
+        }
+    }
+    for (i, &word) in cold.iter().enumerate() {
+        let cold_off = i * 4;
+        if !is_data(cold_off)
+            && relocate_split_word(
+                word,
+                hot_bytes + cold_off,
+                hot_bytes,
+                total_bytes,
+                cold_delta,
+            )
+            .is_none()
+        {
+            return false;
+        }
+    }
+
+    for (i, word) in hot.iter_mut().enumerate() {
+        *word = relocate_split_word(*word, i * 4, hot_bytes, total_bytes, cold_delta).unwrap();
+    }
+    for (i, word) in cold.iter_mut().enumerate() {
+        let cold_off = i * 4;
+        if !is_data(cold_off) {
+            *word = relocate_split_word(
+                *word,
+                hot_bytes + cold_off,
+                hot_bytes,
+                total_bytes,
+                cold_delta,
+            )
+            .unwrap();
+        }
+    }
+    true
 }
 
 /// Owned by one cache; an own mapping unmaps when the cache drops.
@@ -1171,5 +1628,164 @@ pub(crate) mod tests {
         cache.sync();
         assert_eq!(call(first), 11);
         assert_eq!(call(second), 22);
+    }
+
+    // spec: A64-CTL-1, A64-CTL-2
+    #[test]
+    fn split_sub_arena_packs_hot_up_cold_down_within_branch_reach_and_executes() {
+        let mut cache = CodeCache::new(2 * HOT_COLD_ARENA).unwrap();
+        let base = cache.base();
+
+        // Build two functions whose hot paths branch via b.cond/cbz/adr/ldr_literal
+        // into their cold sections, and whose cold sections branch back to hot.
+        let mut placements = Vec::new();
+        for value in [42u16, 99u16] {
+            let mut asm = crate::asm::Asm::new();
+            let cold_label = asm.label();
+            let done_label = asm.label();
+            let lit_label = asm.label();
+            // Hot:
+            asm.emit(movz(W, Reg::new(1), 1, 0));
+            asm.cbz(W, true, Reg::new(1), cold_label);
+            asm.emit(movz(W, Reg::new(0), 0, 0));
+            asm.bind(done_label);
+            asm.emit(ret(Reg::LR));
+            let hot_words = asm.words().len();
+            // Cold:
+            asm.bind(cold_label);
+            asm.ldr_literal(Reg::new(0), lit_label);
+            asm.b(done_label);
+            asm.bind(lit_label);
+            asm.emit_all(&[u32::from(value), 0]);
+            let mut words = asm.finish();
+            let (hot, cold) = words.split_at_mut(hot_words);
+            let lit_cold_off = (cold.len() - 2) * 4;
+
+            let place = cache
+                .reserve_split(hot.len() * 4, cold.len() * 4, HOT_COLD_ARENA)
+                .unwrap();
+            let delta = place.cold as isize - (place.hot + hot.len() * 4) as isize;
+            assert!(delta > 0, "cold should live near top of 512 KiB sub-arena");
+            assert!(
+                (place.cold + cold.len() * 4) - place.hot <= HOT_COLD_ARENA,
+                "hot↔cold span must stay strictly inside HOT_COLD_ARENA (512 KiB)"
+            );
+            assert!(relocate_split_code(
+                hot,
+                cold,
+                delta,
+                std::slice::from_ref(&(lit_cold_off..lit_cold_off + 8)),
+            ));
+            cache.write_split(place, hot, cold);
+            placements.push((place, hot.len() * 4, cold.len() * 4, u32::from(value)));
+        }
+
+        // Hot sections of unit 0 and unit 1 are strictly contiguous at arena start.
+        assert_eq!(placements[0].0.hot, base);
+        assert_eq!(placements[1].0.hot, placements[0].0.hot + placements[0].1);
+        // Cold sections are strictly contiguous growing downward from arena end.
+        assert_eq!(
+            placements[0].0.cold + placements[0].2,
+            base + HOT_COLD_ARENA
+        );
+        assert_eq!(placements[1].0.cold + placements[1].2, placements[0].0.cold);
+
+        cache.sync();
+        for &(place, _, _, expected) in &placements {
+            assert_eq!(call(place.hot), expected);
+        }
+        // Patching inside cold works and takes effect after sync.
+        let cold0_lit = placements[0].0.cold + placements[0].2 - 8;
+        cache.patch(cold0_lit, 777);
+        cache.sync();
+        assert_eq!(call(placements[0].0.hot), 777);
+    }
+
+    // spec: A64-CTL-1
+    #[test]
+    fn split_sub_arena_rolls_over_mixes_append_and_handles_oversized_and_tail() {
+        let mut cache = CodeCache::new(2 * CHUNK).unwrap();
+        let base = cache.base();
+
+        // Fill sub-arena 0 almost completely, then trigger rollover into sub-arena 1.
+        let p0 = cache.append_split(&[NOP; 1024], &[NOP; 1024]).unwrap();
+        assert_eq!(p0.hot, base);
+        assert_eq!(p0.cold, base + HOT_COLD_ARENA - 4096);
+        assert_eq!(cache.split_arena_remaining(), HOT_COLD_ARENA - 8192);
+
+        // Interleaved plain `append` allocates past arena 0 without disturbing it.
+        let plain = cache.append(&[NOP; 16]).unwrap();
+        assert_eq!(plain, base + HOT_COLD_ARENA);
+        let p1 = cache.append_split(&[NOP; 4], &[NOP; 4]).unwrap();
+        assert_eq!(p1.hot, p0.hot + 4096);
+        assert_eq!(p1.cold, p0.cold - 16);
+
+        // Empty-cold unit packs right into the hot stream.
+        let hot_only = cache.append_split(&[NOP; 8], &[]).unwrap();
+        assert_eq!(hot_only.hot, p1.hot + 16);
+        assert_eq!(hot_only.cold, hot_only.hot + 32);
+
+        // Oversized unit (> max_span) falls back to contiguous placement without
+        // clobbering the active sub-arena.
+        let big = cache
+            .reserve_split(HOT_COLD_ARENA / 2 + 4, HOT_COLD_ARENA / 2, HOT_COLD_ARENA)
+            .unwrap();
+        assert_eq!(big.cold, big.hot + HOT_COLD_ARENA / 2 + 4);
+        let p2 = cache.append_split(&[NOP; 4], &[NOP; 4]).unwrap();
+        assert_eq!(p2.hot, hot_only.hot + 32);
+
+        // Requesting more than arena 0's remaining free space opens sub-arena 1.
+        let rem = cache.split_arena_remaining();
+        let p3 = cache
+            .reserve_split(rem / 2 + 4, rem / 2, HOT_COLD_ARENA)
+            .unwrap();
+        assert!(p3.hot >= big.cold);
+        assert!(p3.cold + rem / 2 - p3.hot <= HOT_COLD_ARENA);
+
+        // `select` resets active sub-arena; `reserve_split_with_tail` protects veneers.
+        cache.select(CHUNK, 2 * CHUNK);
+        assert_eq!(cache.split_arena_remaining(), 0);
+        let tailed = cache
+            .reserve_split_with_tail(64, 64, 24, HOT_COLD_ARENA)
+            .unwrap();
+        assert_eq!(tailed.hot, base + CHUNK);
+        assert_eq!(tailed.cold, base + CHUNK + HOT_COLD_ARENA - 64);
+        assert_eq!(cache.limit, 2 * CHUNK - 24);
+    }
+
+    // spec: A64-CTL-1
+    #[test]
+    fn split_in_domain_advances_across_chunks_and_relocator_rejects_out_of_range_tbz() {
+        let mut cache = CodeCache::new(2 * CHUNK).unwrap();
+        let base = cache.base();
+        // Leave only 32 bytes at the end of chunk 0.
+        assert!(cache.ensure(CHUNK - 32));
+        cache.used = CHUNK - 32;
+        let p = cache
+            .append_split_in_domain(&[NOP; 16], &[NOP; 16], CHUNK, HOT_COLD_ARENA)
+            .unwrap();
+        assert_eq!(p.hot, base + CHUNK);
+        assert_eq!(p.cold, base + CHUNK + HOT_COLD_ARENA - 64);
+        assert_eq!((p.hot - base) / CHUNK, (p.cold - base) / CHUNK);
+
+        // A cross-split `tbz` beyond ±32 KiB must cleanly fail relocation without
+        // mutating the buffers.
+        let mut hot = [tbz(true, Reg::new(0), 0, 8), ret(Reg::LR)];
+        let mut cold = [ret(Reg::LR)];
+        let orig_hot = hot;
+        let orig_cold = cold;
+        assert!(!relocate_split_code(&mut hot, &mut cold, 64 << 10, &[]));
+        assert_eq!(hot, orig_hot);
+        assert_eq!(cold, orig_cold);
+        // Within ±32 KiB (`HOT_COLD_ARENA_TBZ`), both sub-arena span and
+        // `tbz` relocation succeed cleanly.
+        let mut small_cache = CodeCache::new(HOT_COLD_ARENA).unwrap();
+        let tbz_place = small_cache
+            .reserve_split(hot.len() * 4, cold.len() * 4, HOT_COLD_ARENA_TBZ)
+            .unwrap();
+        let tbz_delta = tbz_place.cold as isize - (tbz_place.hot + hot.len() * 4) as isize;
+        assert!(tbz_delta > 0 && tbz_delta < HOT_COLD_ARENA_TBZ as isize);
+        assert!(relocate_split_code(&mut hot, &mut cold, tbz_delta, &[]));
+        assert_eq!(hot[0], tbz(true, Reg::new(0), 0, 8 + tbz_delta as i32));
     }
 }
