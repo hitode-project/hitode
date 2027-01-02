@@ -733,6 +733,7 @@ pub(crate) struct Native {
     hot_samples: [(u32, u8); 64],
     compacted_bytes: usize,
     compacted_eips: rustc_hash::FxHashSet<u32>,
+    compact_stalled_used: Option<usize>,
     /// Live timestamp bridge, including runs without a trap handler.
     pub(crate) clock: *mut std::ffi::c_void,
 }
@@ -1163,6 +1164,7 @@ impl Native {
             hot_samples: [(0, 0); 64],
             compacted_bytes: 0,
             compacted_eips: rustc_hash::FxHashSet::default(),
+            compact_stalled_used: None,
             clock: std::ptr::null_mut(),
         };
         native.code.select_chunk(0);
@@ -1239,6 +1241,7 @@ impl Native {
         self.code.retire_chunk(index);
         self.compacted_bytes = 0;
         self.compacted_eips.clear();
+        self.compact_stalled_used = None;
         self.hot_samples = [(0, 0); 64];
         self.code.sync();
     }

@@ -57,16 +57,18 @@ const HEAT_SAMPLE_STRIDE: u32 = 4;
 /// Heat samples required before seeding a unit for `hot_arena` compaction.
 const COMPACT_HEAT: u8 = 3;
 /// Maximum units compacted in one synchronous DFS trace batch (`write_batch` +
-/// single `cache.sync`).
-const MAX_COMPACT_BATCH: usize = 24;
+/// single `cache.sync`). Kept modest so scene transitions compact smoothly
+/// without multi-millisecond synchronous pauses on the emulation thread.
+const MAX_COMPACT_BATCH: usize = 12;
 /// Maximum DFS call/jump depth when packing a hot seed and its callees.
 const MAX_COMPACT_DEPTH: u8 = 6;
 /// Maximum direct children enqueued per compacted unit.
 const MAX_COMPACT_CHILDREN: usize = 4;
 /// Maximum pending seeds buffered in `compact_queue`.
 const MAX_COMPACT_QUEUE: usize = 256;
-/// Cold sample threshold before considering a scene-transition epoch rotation.
-const ROTATE_COLD_SAMPLES: u16 = 128;
+/// Post-fill cold sample threshold before considering a scene-transition epoch
+/// rotation.
+const ROTATE_COLD_SAMPLES: u16 = 256;
 /// Cap on epoch rotations per 128 MiB branch domain.
 const MAX_ROTATIONS_PER_DOMAIN: u8 = 6;
 /// Sentinel `compact_epoch` for entries excluded from compaction.
@@ -549,6 +551,7 @@ pub(super) struct Store {
     heat_ticks: u32,
     cold_sample_hits: u16,
     hot_sample_hits: u16,
+    compact_stalled_used: Option<usize>,
     compact_queue: VecDeque<u64>,
     pool: Option<Pool>,
     pub offloaded_loop_runs: u64,
@@ -601,6 +604,7 @@ impl Default for Store {
             heat_ticks: 0,
             cold_sample_hits: 0,
             hot_sample_hits: 0,
+            compact_stalled_used: None,
             compact_queue: VecDeque::new(),
             pool: None,
             offloaded_loop_runs: 0,
@@ -734,6 +738,7 @@ impl Store {
         self.heat_ticks = 0;
         self.cold_sample_hits = 0;
         self.hot_sample_hits = 0;
+        self.compact_stalled_used = None;
         self.compact_queue.clear();
         self.warm.reset();
         self.reset_links();
@@ -746,6 +751,7 @@ impl Store {
     /// changes the base. Otherwise only reuse the oldest chunk, in order.
     fn rollover(&mut self, bytes: usize) {
         self.stop_warming();
+        self.compact_stalled_used = None;
         let cache = self.cache.as_mut().unwrap();
         if cache.resume_growth(bytes) {
             return;
@@ -1371,6 +1377,7 @@ impl Store {
             self.compact_epoch = next_compact_epoch(self.compact_epoch);
             self.cold_sample_hits = 0;
             self.hot_sample_hits = 0;
+            self.compact_stalled_used = None;
             self.compact_queue.clear();
         }
     }
@@ -1397,30 +1404,28 @@ impl Store {
         let base = cache.base();
         let cur_domain = cache.used().saturating_sub(1) / DOMAIN;
         let entry_off = entry.root - base;
-        if entry_off / DOMAIN == cur_domain {
-            return true;
+        let (hot_lo, hot_hi) = cache.hot_arena_target_bounds();
+        if entry_off / DOMAIN != cur_domain {
+            let lo_chunk = hot_lo / CHUNK;
+            let hi_chunk = hot_hi.saturating_sub(1) / CHUNK;
+            for chunk_idx in lo_chunk..=hi_chunk {
+                if let Some(chunk) = self.chunks.get(chunk_idx)
+                    && chunk.free_veneers() < VENEER_RESERVE
+                {
+                    return false;
+                }
+            }
         }
-        // Entry was placed in an earlier 128 MiB domain (e.g., during startup
-        // before crossing 128 MiB). Permit compacting it into the current
-        // domain's `hot_arena` only when veneer headroom is guaranteed.
-        let hot_chunk = cache
-            .split_arena_chunk(ArenaKind::Hot, CHUNK)
-            .unwrap_or(cache.used() / CHUNK);
-        if let Some(chunk) = self.chunks.get(hot_chunk)
-            && chunk.free_veneers() < VENEER_RESERVE
-        {
-            return false;
-        }
-        let hot_off = cache
-            .split_arena_chunk(ArenaKind::Hot, CHUNK)
-            .map_or(cache.used(), |idx| idx * CHUNK);
+        // Check every live unveneered caller against the conservative destination
+        // interval `[hot_lo, hot_hi]`, including callers in an earlier domain.
         let mut cursor = self.edges.linked.walk(rip);
         while let Some(patch) = self.edges.linked.next(&mut cursor) {
             if !links::live(&self.entries, patch.source) || patch.veneer != 0 {
                 continue;
             }
             let caller_off = patch.at - base;
-            if caller_off.abs_diff(hot_off) + HOT_COLD_ARENA < DOMAIN {
+            let max_dist = caller_off.abs_diff(hot_lo).max(caller_off.abs_diff(hot_hi));
+            if max_dist < DOMAIN {
                 continue;
             }
             let caller_chunk = caller_off / CHUNK;
@@ -1472,7 +1477,9 @@ impl Store {
                 return;
             };
             if entry.compact_epoch == epoch {
-                self.hot_sample_hits = self.hot_sample_hits.saturating_add(1);
+                if !under_budget {
+                    self.hot_sample_hits = self.hot_sample_hits.saturating_add(1);
+                }
                 return;
             }
             if entry.compact_epoch == COMPACT_EXCLUDED
@@ -1483,7 +1490,9 @@ impl Store {
             {
                 return;
             }
-            self.cold_sample_hits = self.cold_sample_hits.saturating_add(1);
+            if !under_budget {
+                self.cold_sample_hits = self.cold_sample_hits.saturating_add(1);
+            }
             entry.hot_hits = entry.hot_hits.saturating_add(weight);
             if under_budget && entry.hot_hits >= COMPACT_HEAT && seed_len < seeds.len() {
                 seeds[seed_len] = target;
@@ -1497,13 +1506,18 @@ impl Store {
         for &seed in &seeds[..seed_len] {
             self.enqueue_compact_seed(seed);
         }
-        // Detect a scene transition once the current epoch's 1 MiB hot budget is
-        // full: if >= 50% of active samples fall outside the current epoch,
-        // rotate to a fresh <= 1 MiB `hot_arena` (bounded per domain).
+        // Detect a genuine scene transition only from samples observed AFTER
+        // the current epoch's 1 MiB hot budget filled: require >2:1 cold-to-hot
+        // dominance so minor phase jitter or counter saturation cannot trigger
+        // spurious rotations.
         if self.compacted_bytes >= COMPACT_BUDGET {
             if self.cold_sample_hits >= ROTATE_COLD_SAMPLES
-                && self.cold_sample_hits >= self.hot_sample_hits
+                && self.cold_sample_hits > self.hot_sample_hits.saturating_mul(2)
                 && self.compact_rotations < MAX_ROTATIONS_PER_DOMAIN
+                && self
+                    .cache
+                    .as_ref()
+                    .is_some_and(|c| self.compact_stalled_used != Some(c.used()))
             {
                 self.compact_epoch = next_compact_epoch(self.compact_epoch);
                 self.compacted_bytes = 0;
@@ -1589,7 +1603,10 @@ impl Store {
     fn compact_batch(&mut self, memory: &mut SparseMemory, max_units: usize) {
         if self.compacted_bytes >= COMPACT_BUDGET
             || self.compact_queue.is_empty()
-            || self.cache.is_none()
+            || self
+                .cache
+                .as_ref()
+                .is_none_or(|c| self.compact_stalled_used == Some(c.used()))
         {
             return;
         }
@@ -1627,6 +1644,20 @@ impl Store {
             };
             let mut unit =
                 tier1::compile(&insns, window, features, false, counter, guards, &exit_live);
+            let hot_bytes = unit.hot_end * 4;
+            if self.compacted_bytes.saturating_add(hot_bytes) > COMPACT_BUDGET {
+                if self.compacted_bytes == 0 {
+                    if let Some(entry) = self.entries.get_mut(&rip) {
+                        entry.compact_epoch = COMPACT_EXCLUDED;
+                    }
+                    continue;
+                }
+                self.compacted_bytes = COMPACT_BUDGET;
+                self.hot_sample_hits = 0;
+                self.cold_sample_hits = 0;
+                self.compact_queue.clear();
+                break;
+            }
             let cache = self.cache.as_mut().unwrap();
             let Ok(placed) = append(
                 cache,
@@ -1636,12 +1667,14 @@ impl Store {
                 true,
                 ArenaKind::Hot,
             ) else {
-                // Never trigger cache rollover for opportunistic compaction.
+                // Never trigger cache rollover for opportunistic compaction, and
+                // suspend retries until cache capacity or usage changes.
+                self.compact_stalled_used = Some(cache.used());
+                self.compact_queue.clear();
                 break;
             };
             let root = placed.root;
             let body = root + unit.entry;
-            let hot_bytes = unit.hot_end * 4;
             let entry = self.entries.get_mut(&rip).unwrap();
             let born = entry.born;
             entry.root = root;
@@ -1650,6 +1683,11 @@ impl Store {
             entry.compact_epoch = epoch;
             entry.hot_hits = 0;
             self.compacted_bytes += hot_bytes;
+            if self.compacted_bytes >= COMPACT_BUDGET {
+                self.hot_sample_hits = 0;
+                self.cold_sample_hits = 0;
+                self.compact_queue.clear();
+            }
             let base = self.cache.as_ref().unwrap().base();
             self.chunks[(root - base) / CHUNK].owners.push((rip, born));
             if let Some(cold) = placed.cold {
@@ -2036,7 +2074,10 @@ impl Store {
         if let Some(old) = self.entries.get_mut(&rip) {
             replacing = true;
             born = old.born;
-            prev_sampled = old.sampled;
+            // Only keep `sampled` when a stitched trace is already installed;
+            // if a stitch was merely pending and invalidated by this rebuild,
+            // allow the rebuilt entry to grow again.
+            prev_sampled = old.sampled && matches!(old.promotion, Promotion::Stitched(_));
             prev_compact_epoch = old.compact_epoch;
             prev_hot_hits = old.hot_hits;
             self.warm.release(old.ahead);
@@ -2104,7 +2145,7 @@ impl Store {
                 if !links::live(&self.entries, patch.source) {
                     continue;
                 }
-                if patch.fast_flags && effective_guards.checked {
+                if patch.fast_flags && (effective_guards.checked || count > TRACE as u64) {
                     let cold = patch.cold;
                     link(cache, &mut self.chunks, &mut patch, cold);
                 } else {

@@ -297,13 +297,12 @@ impl ModernClears {
                     h: size.height,
                 });
                 let mut matched = false;
-                for (slot, color) in draw.colors.iter().enumerate() {
+                for color in &draw.colors {
                     if color.view.same_view(view) {
                         if color.load != Load::Load {
                             return false;
                         }
                         matched = true;
-                        let _ = slot;
                     }
                 }
                 if !matched || !self.accept_area(draw, clear_area) {
@@ -375,6 +374,56 @@ pub(super) fn modern_draw_batchable(render: &super::modern::Render) -> bool {
         })
 }
 
+/// Tracks aggregate depth write/sample access across every draw in a merged
+/// modern render pass so a pass never mixes a depth writer with any draw that
+/// samples the same depth image, regardless of draw order.
+pub(super) struct ModernDepthBatch {
+    depth_id: Option<u64>,
+    any_writer: bool,
+    any_reader: bool,
+}
+
+impl ModernDepthBatch {
+    pub(super) fn new(first: &super::modern::Render) -> Self {
+        match &first.draw.depth {
+            Some(depth) => {
+                let id = depth.view.image().id();
+                Self {
+                    depth_id: Some(id),
+                    any_writer: !depth.read_only,
+                    any_reader: first.reads_image(id),
+                }
+            }
+            None => Self {
+                depth_id: None,
+                any_writer: false,
+                any_reader: false,
+            },
+        }
+    }
+
+    pub(super) fn accept(&mut self, next: &super::modern::Render) -> bool {
+        let Some(depth_id) = self.depth_id else {
+            return next.draw.depth.is_none();
+        };
+        let Some(depth) = &next.draw.depth else {
+            return false;
+        };
+        let writer = self.any_writer || !depth.read_only;
+        let reader = self.any_reader || next.reads_image(depth_id);
+        if writer && reader {
+            return false;
+        }
+        self.any_writer = writer;
+        self.any_reader = reader;
+        true
+    }
+
+    pub(super) fn depth_read_only(&self) -> Option<bool> {
+        self.depth_id.map(|_| !self.any_writer)
+    }
+}
+
 pub(super) fn modern_draws_compatible(
     first: &super::modern::Render,
     first_pipeline: &adv_gpu::RenderPipeline,
@@ -396,10 +445,7 @@ pub(super) fn modern_draws_compatible(
         && match (&draw.depth, &other.depth) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                let read_only_ok = a.read_only == b.read_only
-                    || (cfg!(target_vendor = "apple")
-                        && !first.reads_image(a.view.image().id())
-                        && !next.reads_image(b.view.image().id()));
+                let read_only_ok = a.read_only == b.read_only || cfg!(target_vendor = "apple");
                 read_only_ok
                     && a.depth == b.depth
                     && a.stencil == b.stencil
@@ -421,13 +467,14 @@ pub(super) fn modern_run(commands: &[super::stream::Command]) -> usize {
     if !modern_draw_batchable(first) {
         return 1;
     }
+    let mut depth_batch = ModernDepthBatch::new(first);
     1 + commands[1..]
         .iter()
         .take_while(|cmd| {
             let DrawModern(render, next) = cmd else {
                 return false;
             };
-            modern_draws_compatible(first, pipeline, render, next)
+            modern_draws_compatible(first, pipeline, render, next) && depth_batch.accept(render)
         })
         .count()
 }

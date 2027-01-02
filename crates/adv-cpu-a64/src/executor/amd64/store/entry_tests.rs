@@ -1235,3 +1235,101 @@ fn push_pop_narrow_test_and_zero_idiom_cut_hot_arm64_words() {
         assert_eq!(e.state, reference.state);
     }
 }
+
+// spec: A64-AMD64-2
+#[test]
+fn mid_guard_does_not_bypass_check_across_inlined_return() {
+    use super::super::ssa_run_tests::{G, executor};
+    use adv_cpu_core::amd64::Permissions;
+
+    // Caller: call callee; mov edx, [r8+4]; int3
+    // Callee: test eax, eax; jz skip; mov ecx, [r8]; skip: ret
+    // When eax == 0, the taken branch skips `mov ecx, [r8]` and returns
+    // inline to `mov edx, [r8+4]`. If `prove_mid` stops propagating bypass
+    // across `ret`, `[r8+4]` would drop its aperture check and fail on a
+    // sparse address outside the aperture.
+    let callee = G + 0x40;
+    let rel = (callee - (G + 5)) as i32;
+    let mut caller = vec![0xe8];
+    caller.extend_from_slice(&rel.to_le_bytes());
+    caller.extend_from_slice(&[
+        0x41, 0x8b, 0x50, 0x04, // mov edx, [r8+4]
+        0xcc, // int3
+    ]);
+    let callee_code = [
+        0x85, 0xc0, // test eax, eax
+        0x74, 0x03, // jz +3 (to ret)
+        0x41, 0x8b, 0x08, // mov ecx, [r8]
+        0xc3, // ret
+    ];
+
+    let mut e = executor(&caller);
+    e.memory.write(callee, &callee_code).unwrap();
+    let sparse = 0x0000_0080_0000_0000u64; // well outside the 2 MiB test aperture
+    let rw = Permissions {
+        read: true,
+        write: true,
+        execute: false,
+    };
+    e.memory.map_zeroed(sparse, 0x1000, rw).unwrap();
+    e.memory
+        .write(sparse, &0x1122_3344u32.to_le_bytes())
+        .unwrap();
+    e.memory
+        .write(sparse + 4, &0x5566_7788u32.to_le_bytes())
+        .unwrap();
+
+    // First verify the stitched trace executes cleanly when eax == 0 and r8
+    // points to sparse memory outside the aperture.
+    e.state.rip = G;
+    e.state.regs[0] = 0; // eax == 0 -> skips [r8], hits inlined ret -> [r8+4]
+    e.state.regs[8] = sparse;
+    assert_eq!(e.dispatch(64), None);
+    assert_eq!(e.state.regs[2], 0x5566_7788);
+    assert_eq!(e.state.rip, G + 9);
+
+    // Also verify eax != 0 reads both [r8] and [r8+4] from sparse memory.
+    e.state.rip = G;
+    e.state.regs[0] = 1;
+    e.state.regs[1] = 0;
+    e.state.regs[2] = 0;
+    e.state.regs[8] = sparse;
+    assert_eq!(e.dispatch(64), None);
+    assert_eq!(e.state.regs[1], 0x1122_3344);
+    assert_eq!(e.state.regs[2], 0x5566_7788);
+}
+
+// spec: A64-AMD64-1, A64-CTL-1
+#[test]
+fn hot_compaction_filling_phase_does_not_spuriously_rotate_epoch() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    let mut e = executor(&[0x83, 0xc0, 1, 0xcc]);
+    e.state.rip = G;
+    assert_eq!(e.dispatch(2), None);
+    {
+        let cache = e.code.native.cache.as_mut().unwrap();
+        let pad = vec![a::NOP; HOT_COLD_ARENA / 2];
+        assert!(cache.append(&pad).is_some());
+    }
+
+    let epoch1 = e.code.native.compact_epoch;
+    // Simulate filling phase: budget is NOT full yet, so cold observations
+    // must NOT accumulate toward post-fill rotation.
+    e.code.native.compacted_bytes = 0;
+    e.code.native.cold_sample_hits = 0;
+    e.code.native.hot_sample_hits = 0;
+    for _ in 0..(HEAT_SAMPLE_STRIDE as usize * 2) {
+        e.state.rip = G;
+        e.state.regs[0] = 0;
+        assert_eq!(e.dispatch(2), None);
+    }
+    assert_eq!(
+        e.code.native.compact_epoch, epoch1,
+        "filling phase must not trigger a spurious epoch rotation"
+    );
+    assert_eq!(
+        e.code.native.cold_sample_hits, 0,
+        "cold rotation samples must not accumulate while budget is still filling"
+    );
+}

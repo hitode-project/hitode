@@ -664,22 +664,22 @@ impl WorkerHandle {
     }
 
     pub(super) fn admit_cmd(&self, bytes: usize, nonblocking: bool) -> Result<(), Error> {
-        let within_budget = || {
-            let cmds = self.shared.queued_cmds.load(Ordering::Acquire);
-            let queued_bytes = self.shared.queued_bytes.load(Ordering::Acquire);
+        let within_budget = |order: Ordering| {
+            let cmds = self.shared.queued_cmds.load(order);
+            let queued_bytes = self.shared.queued_bytes.load(order);
             cmds < MAX_QUEUED_CMDS
                 && (queued_bytes == 0 || queued_bytes.saturating_add(bytes) <= MAX_QUEUED_BYTES)
         };
-        if within_budget() {
+        if within_budget(Ordering::Acquire) {
             return Ok(());
         }
         self.flush_batch();
-        if within_budget() {
+        if within_budget(Ordering::Acquire) {
             return Ok(());
         }
         if nonblocking {
             self.shared.cmd_backpressure.store(true, Ordering::SeqCst);
-            if within_budget() {
+            if within_budget(Ordering::SeqCst) {
                 self.shared.cmd_backpressure.store(false, Ordering::Relaxed);
                 return Ok(());
             }
@@ -690,7 +690,7 @@ impl WorkerHandle {
         }
         let mut q = self.shared.queue.lock().unwrap();
         q.space_waiters += 1;
-        while !q.closed && !within_budget() {
+        while !q.closed && !within_budget(Ordering::Acquire) {
             q = self.shared.space_cv.wait(q).unwrap();
         }
         q.space_waiters -= 1;

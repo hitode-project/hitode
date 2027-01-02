@@ -1723,11 +1723,10 @@ impl Display {
             },
             ..Default::default()
         };
-        let mut encoder = planned
-            .stages
-            .iter()
-            .any(|s| !stage_target(s).1.rects.is_empty())
-            .then(|| queue.encoder("display frame"));
+        // Acquire the encoder lazily so fallible preparation (such as creating
+        // a retained snapshot image or query set) leaves any staged guest
+        // encoder untouched on error.
+        let mut encoder: Option<adv_gpu::Encoder> = None;
         let mut timed = vec![];
         let mut reads_base = false;
         let mut new_retained = match (&frame.base, &self.retained) {
@@ -1914,26 +1913,24 @@ impl Display {
                 };
             for (area, load, pass_tiles) in pass_slices {
                 let has_ts = queries_active && statistics.passes < TIMED_PASSES;
-                let mut pass =
-                    encoder
-                        .as_mut()
-                        .unwrap()
-                        .render_pass_no_occlusion(&adv_gpu::RenderPassDesc {
-                            colors: [adv_gpu::encode::ColorAttachment {
-                                view: destination.view(),
-                                load,
-                                store: adv_gpu::encode::Store::Store,
-                                resolve: None,
-                            }]
-                            .into_iter()
-                            .collect(),
-                            depth_stencil: None,
-                            area,
-                            timestamps: has_ts
-                                .then(|| self.queries.as_ref().map(|q| (q, statistics.passes * 2)))
-                                .flatten(),
-                            label: "display target",
-                        });
+                let mut pass = encoder
+                    .get_or_insert_with(|| queue.encoder("display frame"))
+                    .render_pass_no_occlusion(&adv_gpu::RenderPassDesc {
+                        colors: [adv_gpu::encode::ColorAttachment {
+                            view: destination.view(),
+                            load,
+                            store: adv_gpu::encode::Store::Store,
+                            resolve: None,
+                        }]
+                        .into_iter()
+                        .collect(),
+                        depth_stencil: None,
+                        area,
+                        timestamps: has_ts
+                            .then(|| self.queries.as_ref().map(|q| (q, statistics.passes * 2)))
+                            .flatten(),
+                        label: "display target",
+                    });
                 match stage {
                     Stage::Ingest { .. } if !matches!(frame.base, Base::Software { .. }) => {
                         self.compose(&mut pass, &destination, &frame.base, &[], pass_tiles)?;
@@ -2059,7 +2056,10 @@ impl Display {
                 let has_ts = queries_active && statistics.passes < TIMED_PASSES;
                 let u = self.upscaled.as_ref().unwrap();
                 let upscaled = u.upscaling.encode(
-                    (encoder.as_mut().unwrap(), &mut self.ring),
+                    (
+                        encoder.get_or_insert_with(|| queue.encoder("display frame")),
+                        &mut self.ring,
+                    ),
                     Some(damage.as_deref().unwrap_or(&tiles.rects)),
                     input,
                     has_ts

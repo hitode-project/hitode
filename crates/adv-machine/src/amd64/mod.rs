@@ -8,7 +8,11 @@ pub use adv_cpu::amd64::{
 mod watch;
 use adv_cpu::{GuestVa, amd64::Access};
 use rustc_hash::FxHashMap;
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::Range,
+    sync::{Arc, atomic::AtomicU32},
+    time::Duration,
+};
 pub use vm::{END as USER_END, GRANULE, PAGE, Placement, RW, RX, SharedRegion64, Vm64};
 
 pub const RSP: usize = 4;
@@ -512,6 +516,14 @@ impl<C: Cpu64> Machine64<C> {
 
     pub fn set_execution_budget(&mut self, budget: Option<Duration>) {
         self.cpu.set_execution_budget(budget);
+    }
+
+    pub fn set_host_interrupt_flag(&mut self, interrupt: Arc<AtomicU32>) {
+        self.cpu.set_host_interrupt_flag(interrupt);
+    }
+
+    pub fn set_host_interrupts(&mut self, enabled: bool) {
+        self.cpu.set_host_interrupts(enabled);
     }
 
     pub fn set_stack_bounds(&mut self, bounds: Range<u64>) {

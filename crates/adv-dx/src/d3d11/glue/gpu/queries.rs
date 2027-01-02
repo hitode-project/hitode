@@ -10,6 +10,7 @@ pub(super) enum SharedCompletion {
     Channel(RefCell<Option<std::sync::mpsc::Receiver<()>>>),
     Present {
         seq: u64,
+        token: std::cell::Cell<Option<u64>>,
         done: std::cell::Cell<bool>,
     },
 }
@@ -22,6 +23,7 @@ impl SharedCompletion {
     pub(super) fn present(seq: u64) -> Self {
         Self::Present {
             seq,
+            token: std::cell::Cell::new(None),
             done: std::cell::Cell::new(false),
         }
     }
@@ -42,11 +44,24 @@ impl SharedCompletion {
                     Err(TryRecvError::Disconnected) => Err(Error::Device),
                 }
             }
-            Self::Present { seq, done } => {
+            Self::Present { seq, token, done } => {
                 if done.get() {
                     return Ok(true);
                 }
-                if gpu.present_completed(*seq)? {
+                let resolved = match token.get() {
+                    Some(tok) => tok,
+                    None => match gpu.present_token(*seq)? {
+                        Some(tok) => {
+                            token.set(Some(tok));
+                            tok
+                        }
+                        None => {
+                            gpu.check()?;
+                            return Ok(false);
+                        }
+                    },
+                };
+                if gpu.token_completed(resolved)? {
                     done.set(true);
                     Ok(true)
                 } else {

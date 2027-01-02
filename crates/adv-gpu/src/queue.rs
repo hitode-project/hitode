@@ -254,10 +254,23 @@ impl Device {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Token(pub u64);
 
+/// Outcome of a staged guest encoder handed off across a presenter call.
+pub enum StagedOutcome {
+    /// Presenter did not consume the staged encoder; caller still owns it.
+    StillStaged(Encoder),
+    /// Presenter consumed and submitted the staged encoder as `Token`.
+    Submitted(Token),
+    /// Presenter consumed the staged encoder but dropped it without submitting.
+    ConsumedWithoutSubmit,
+    /// No encoder was staged and no submission occurred.
+    None,
+}
+
 /// The device's only queue, owned by the GPU owner thread.
 pub struct Queue {
     pub(crate) inner: crate::imp::Queue,
     pub(crate) last_submitted: Token,
+    pub(crate) staged_consumed: bool,
 }
 
 impl Queue {
@@ -265,6 +278,7 @@ impl Queue {
         Self {
             inner,
             last_submitted: Token(0),
+            staged_consumed: false,
         }
     }
     pub fn device(&self) -> &Device {
@@ -273,11 +287,29 @@ impl Queue {
     /// Stage an open encoder so the next [`Queue::encoder`] call appends to
     /// the same command buffer instead of starting a second submission.
     pub fn stage_encoder(&mut self, encoder: Encoder) {
+        self.staged_consumed = false;
         self.inner.stage_encoder(encoder);
     }
     /// Reclaim a staged encoder if no subsequent caller consumed it.
     pub fn take_staged_encoder(&mut self) -> Option<Encoder> {
+        self.staged_consumed = false;
         self.inner.take_staged_encoder()
+    }
+    /// Inspect what happened to a staged encoder after a presenter hand-off.
+    pub fn take_staged_outcome(&mut self, prev_token: Token) -> StagedOutcome {
+        if let Some(encoder) = self.inner.take_staged_encoder() {
+            self.staged_consumed = false;
+            return StagedOutcome::StillStaged(encoder);
+        }
+        let consumed = std::mem::take(&mut self.staged_consumed);
+        if self.last_submitted > prev_token {
+            return StagedOutcome::Submitted(self.last_submitted);
+        }
+        if consumed {
+            StagedOutcome::ConsumedWithoutSubmit
+        } else {
+            StagedOutcome::None
+        }
     }
     /// Token assigned to the most recent submission on this queue.
     pub fn last_submitted_token(&self) -> Token {
@@ -286,6 +318,7 @@ impl Queue {
     /// Begin the next encoder. Only one is open at a time.
     pub fn encoder(&mut self, label: &'static str) -> Encoder {
         if let Some(encoder) = self.inner.take_staged_encoder() {
+            self.staged_consumed = true;
             return encoder;
         }
         self.inner.encoder(label)
@@ -295,6 +328,7 @@ impl Queue {
     pub fn submit(&mut self, encoder: Encoder) -> Result<Token> {
         let token = self.inner.submit(encoder)?;
         self.last_submitted = token;
+        self.staged_consumed = false;
         Ok(token)
     }
     /// The latest completed token. Retires ring spans and a bounded budget of

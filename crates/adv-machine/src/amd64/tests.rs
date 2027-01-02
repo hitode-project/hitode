@@ -630,3 +630,44 @@ fn reschedule_stop_is_distinct_from_budget_exceeded() {
         assert!(m.state.regs[1] > 9_000);
     }
 }
+
+#[test]
+fn host_interrupt_breaks_out_of_compute_only_amd64_loop() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    let mut m = Machine64::new(4);
+    let flag = Arc::new(AtomicU32::new(0));
+    m.set_host_interrupt_flag(flag.clone());
+    m.set_host_interrupts(true);
+    m.set_execution_budget(Some(Duration::from_secs(10)));
+
+    let code = m.vm.allocate(Placement::BottomUp, PAGE).unwrap();
+    // dec rcx; jne head; int3
+    m.vm.memory
+        .write(code.0, &[0x48, 0xff, 0xc9, 0x75, 0xfb, 0xcc])
+        .unwrap();
+    m.vm.protect(code, PAGE, RX).unwrap();
+    m.state.rip = code.0;
+    m.state.regs[1] = 100_000_000;
+
+    let signaler = flag.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        signaler.fetch_or(adv_sync::pending::INTERRUPT, Ordering::Release);
+    });
+    let started = std::time::Instant::now();
+    let stop = m.run_until_exit();
+    let elapsed = started.elapsed();
+    handle.join().unwrap();
+    assert!(
+        matches!(stop, Stop64::Backend(Exit64::Interrupted { .. })),
+        "expected Interrupted from compute-only loop, got {stop:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "interrupt took too long: {elapsed:?}"
+    );
+}

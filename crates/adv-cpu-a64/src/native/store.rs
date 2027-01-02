@@ -2009,7 +2009,7 @@ impl<R> CodeStore<R> {
             && hot_bytes > 0
             && cold_bytes > 0
             && total_bytes <= HOT_COLD_ARENA
-            && !has_cross_split_tbz(&work.words[..work.hot_end], cold_bytes);
+            && !has_cross_split_tbz(&work.words[..work.hot_end], &work.words[work.hot_end..]);
         let split_cold = arena == ArenaKind::Cold
             && unit.tables.is_empty()
             && hot_bytes > 0

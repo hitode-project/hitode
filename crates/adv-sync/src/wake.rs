@@ -2,6 +2,40 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg(unix)]
+fn write_wake_byte(fd: i32) -> bool {
+    let byte = 1u8;
+    loop {
+        let rc = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+        if rc > 0 {
+            return true;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // A full non-blocking pipe already retains unread wake bytes.
+            Some(libc::EAGAIN) => return true,
+            #[cfg(not(target_os = "linux"))]
+            Some(err) if err == libc::EWOULDBLOCK => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn drain_wake_pipe(fd: i32) {
+    let mut bytes = [0u8; 256];
+    loop {
+        let rc = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if rc == bytes.len() as isize {
+            continue;
+        }
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod os {
     use super::*;
@@ -57,10 +91,12 @@ mod os {
                         Ordering::Acquire,
                     ) {
                         Ok(_) => {
-                            unsafe {
-                                libc::write(self.write, [1u8].as_ptr().cast(), 1);
-                            }
-                            self.state.store(READY, Ordering::Release);
+                            let next = if write_wake_byte(self.write) {
+                                READY
+                            } else {
+                                EMPTY
+                            };
+                            self.state.store(next, Ordering::Release);
                             return;
                         }
                         Err(actual) => state = actual,
@@ -79,12 +115,7 @@ mod os {
             }
         }
         fn drain_pipe(&self) {
-            let mut bytes = [0u8; 256];
-            unsafe {
-                while libc::read(self.read, bytes.as_mut_ptr().cast(), bytes.len())
-                    == bytes.len() as isize
-                {}
-            }
+            drain_wake_pipe(self.read);
             if self
                 .state
                 .compare_exchange(DRAINING, EMPTY, Ordering::SeqCst, Ordering::Acquire)
@@ -93,10 +124,12 @@ mod os {
                 // A producer signaled during draining (`DRAINING_PENDING`).
                 // Restore the pipe byte so `as_raw_fd()` and the next `wait`
                 // observe it.
-                unsafe {
-                    libc::write(self.write, [1u8].as_ptr().cast(), 1);
-                }
-                self.state.store(READY, Ordering::Release);
+                let next = if write_wake_byte(self.write) {
+                    READY
+                } else {
+                    EMPTY
+                };
+                self.state.store(next, Ordering::Release);
             }
         }
         fn try_drain(&self, wait_for_writer: bool) -> bool {
@@ -225,7 +258,7 @@ mod os {
     // Frame-paced and short interactive waits use a critical oneshot kqueue
     // timer so macOS timer coalescing does not add 0.5-2 ms jitter; longer
     // outer-slice sleeps use coalesced `kevent` timespec timeouts.
-    const CRITICAL_LIMIT: Duration = Duration::from_millis(50);
+    const CRITICAL_LIMIT: Duration = Duration::from_millis(100);
     // Avoid re-arming a second hardware timer interrupt when a critical timer
     // wakes a few microseconds before `Instant::now()` reaches `limit`.
     const EARLY_TIMER_SPIN_LIMIT: Duration = Duration::from_micros(50);
@@ -270,10 +303,12 @@ mod os {
                         Ordering::Acquire,
                     ) {
                         Ok(_) => {
-                            unsafe {
-                                libc::write(self.write, [1u8].as_ptr().cast(), 1);
-                            }
-                            self.state.store(PIPE_SIGNALED, Ordering::Release);
+                            let next = if write_wake_byte(self.write) {
+                                PIPE_SIGNALED
+                            } else {
+                                PIPE_EMPTY
+                            };
+                            self.state.store(next, Ordering::Release);
                             return;
                         }
                         Err(actual) => state = actual,
@@ -293,12 +328,7 @@ mod os {
         }
 
         fn drain_pipe(&self) {
-            let mut bytes = [0u8; 256];
-            unsafe {
-                while libc::read(self.read, bytes.as_mut_ptr().cast(), bytes.len())
-                    == bytes.len() as isize
-                {}
-            }
+            drain_wake_pipe(self.read);
             if self
                 .state
                 .compare_exchange(
@@ -309,10 +339,12 @@ mod os {
                 )
                 .is_err()
             {
-                unsafe {
-                    libc::write(self.write, [1u8].as_ptr().cast(), 1);
-                }
-                self.state.store(PIPE_SIGNALED, Ordering::Release);
+                let next = if write_wake_byte(self.write) {
+                    PIPE_SIGNALED
+                } else {
+                    PIPE_EMPTY
+                };
+                self.state.store(next, Ordering::Release);
             }
         }
 
@@ -414,15 +446,20 @@ mod os {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            unsafe {
-                libc::kevent(
-                    self.queue,
-                    &trigger,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                );
+            loop {
+                let rc = unsafe {
+                    libc::kevent(
+                        self.queue,
+                        &trigger,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return;
+                }
             }
         }
 
@@ -435,21 +472,37 @@ mod os {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            unsafe {
-                libc::kevent(
-                    self.queue,
-                    &delete,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                );
+            loop {
+                let rc = unsafe {
+                    libc::kevent(
+                        self.queue,
+                        &delete,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return;
+                }
             }
         }
 
         pub fn raw(&self) -> i32 {
             if let Some(pipe) = self.pipe.get() {
                 return pipe.read;
+            }
+            struct PipeInitGuard<'a> {
+                state: &'a AtomicU32,
+                armed: bool,
+            }
+            impl Drop for PipeInitGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.state.fetch_and(!PIPE_INIT, Ordering::Release);
+                    }
+                }
             }
             let mut cur = self.state.load(Ordering::Acquire);
             let (was_signaled, was_sleeping) = loop {
@@ -471,6 +524,10 @@ mod os {
                     Err(actual) => cur = actual,
                 }
             };
+            let mut guard = PipeInitGuard {
+                state: &self.state,
+                armed: true,
+            };
             let pipe = Pipe::new().expect("wake pipe");
             let read_fd = pipe.read;
             let event = libc::kevent {
@@ -481,21 +538,32 @@ mod os {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            let rc = unsafe {
-                libc::kevent(
-                    self.queue,
-                    &event,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            assert!(rc >= 0, "register wake pipe on kqueue");
+            loop {
+                let rc = unsafe {
+                    libc::kevent(
+                        self.queue,
+                        &event,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if rc >= 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    panic!(
+                        "register wake pipe on kqueue: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
             if was_signaled {
                 pipe.signal();
             }
             let _ = self.pipe.set(pipe);
+            guard.armed = false;
             self.state.store(PIPE_READY, Ordering::Release);
             if was_sleeping {
                 self.trigger_user();
@@ -558,10 +626,13 @@ mod os {
                     return self.pipe.get().unwrap().try_drain(wait_for_writer);
                 }
                 match cur & STATE_MASK {
+                    // Use SeqCst so coalesced producers whose SeqCst fence
+                    // preceded their observation of `SIGNALED` establish a
+                    // happens-before edge to the consumer's post-drain reads.
                     SIGNALED => match self.state.compare_exchange_weak(
                         cur,
                         EMPTY,
-                        Ordering::AcqRel,
+                        Ordering::SeqCst,
                         Ordering::Acquire,
                     ) {
                         Ok(_) => return true,
@@ -594,7 +665,7 @@ mod os {
                     SIGNALED => match self.state.compare_exchange_weak(
                         cur,
                         EMPTY,
-                        Ordering::AcqRel,
+                        Ordering::SeqCst,
                         Ordering::Acquire,
                     ) {
                         Ok(_) => return None,
@@ -856,7 +927,9 @@ impl WakeEvent {
     }
     /// Submillisecond deadlines on Apple (kevent) and Linux/Android (ppoll).
     /// Other Unix hosts round up to poll's milliseconds.
-    /// No spinning, timer-resolution changes or guest-clock advancement.
+    /// No timer-resolution changes or guest-clock advancement; Apple hosts use
+    /// a bounded `<= 50 µs` tail spin only when a critical timer wakes slightly
+    /// before the requested deadline.
     pub fn wait(&self, timeout: Option<Duration>) -> std::io::Result<bool> {
         self.handle.wait(timeout)
     }

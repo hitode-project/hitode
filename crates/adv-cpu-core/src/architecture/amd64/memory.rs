@@ -1818,9 +1818,14 @@ impl GuestAddressSpace {
                 #[cfg(unix)]
                 if let Bytes::Alias(ptr) = page.bytes {
                     let start = unsafe { ptr.as_ptr().add(offset) };
+                    let ap_rem = self.aperture.as_ref().map_or(n, |w| {
+                        let ap_off = (at - w.guest.0) as usize % CHUNK;
+                        CHUNK - ap_off
+                    });
+                    let max_run = ((chunk_last - at) as usize + 1).min(ap_rem);
                     let mut run = n;
                     let mut next_idx = idx + 1;
-                    let mut rem = (chunk_last - at) as usize + 1 - n;
+                    let mut rem = max_run - n;
                     while rem > 0 {
                         let next_n = rem.min(PAGE_SIZE);
                         if let Some(next_page) = leaf[next_idx].as_ref()
@@ -1834,8 +1839,9 @@ impl GuestAddressSpace {
                             break;
                         }
                     }
-                    // SAFETY: every page in the coalesced run is a live Alias inside
-                    // the same contiguous NativeChunk allocation.
+                    // SAFETY: every page in the coalesced run stays within one
+                    // aperture-relative `CHUNK`, so it belongs to a single live
+                    // contiguous `NativeChunk` allocation.
                     unsafe {
                         std::ptr::copy_nonoverlapping(start, out.as_mut_ptr().add(pos), run);
                     }
@@ -1969,9 +1975,14 @@ impl GuestAddressSpace {
                     && let Bytes::Alias(ptr) = page.bytes
                 {
                     let start = unsafe { ptr.as_ptr().add(offset) };
+                    let ap_rem = self.aperture.as_ref().map_or(n, |w| {
+                        let ap_off = (at - w.guest.0) as usize % CHUNK;
+                        CHUNK - ap_off
+                    });
+                    let max_run = ((chunk_last - at) as usize + 1).min(ap_rem);
                     let mut run = n;
                     let mut next_idx = idx + 1;
-                    let mut rem = (chunk_last - at) as usize + 1 - n;
+                    let mut rem = max_run - n;
                     while rem > 0 {
                         let next_n = rem.min(PAGE_SIZE);
                         if let Some(next_page) = leaf[next_idx].as_ref()
@@ -1986,8 +1997,9 @@ impl GuestAddressSpace {
                             break;
                         }
                     }
-                    // SAFETY: every page in the coalesced run is a live Alias inside
-                    // the same contiguous NativeChunk allocation, exclusively owned here.
+                    // SAFETY: every page in the coalesced run stays within one
+                    // aperture-relative `CHUNK`, so it belongs to a single live
+                    // contiguous `NativeChunk` allocation, exclusively owned here.
                     unsafe {
                         std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos), start, run);
                     }
@@ -2245,6 +2257,13 @@ impl GuestAddressSpace {
         }
         #[cfg(unix)]
         if let Bytes::Alias(first_ptr) = first_page.bytes {
+            let same_ap_chunk = self.aperture.as_ref().is_some_and(|w| {
+                address >= w.guest.0
+                    && (address - w.guest.0) / CHUNK as u64 == (last - w.guest.0) / CHUNK as u64
+            });
+            if !same_ap_chunk {
+                return None;
+            }
             let base_ptr = first_ptr.as_ptr() as usize;
             for idx in (first_idx + 1)..=last_idx {
                 let page = leaf[idx].as_ref()?;
@@ -2258,8 +2277,9 @@ impl GuestAddressSpace {
                     return None;
                 }
             }
-            // SAFETY: every page in `first_idx..=last_idx` is a live readable
-            // contiguous Alias inside the same NativeChunk allocation.
+            // SAFETY: every page in `first_idx..=last_idx` lies within a single
+            // aperture-relative `CHUNK`, so it is one live contiguous `NativeChunk`
+            // allocation.
             return Some(unsafe {
                 std::slice::from_raw_parts(first_ptr.as_ptr().add(offset), len)
             });
@@ -2306,6 +2326,13 @@ impl GuestAddressSpace {
                 return None;
             }
             if let Bytes::Alias(first_ptr) = first_page.bytes {
+                let same_ap_chunk = self.aperture.as_ref().is_some_and(|w| {
+                    address >= w.guest.0
+                        && (address - w.guest.0) / CHUNK as u64 == (last - w.guest.0) / CHUNK as u64
+                });
+                if !same_ap_chunk {
+                    return None;
+                }
                 let base_ptr = first_ptr.as_ptr() as usize;
                 for idx in (first_idx + 1)..=last_idx {
                     let page = leaf[idx].as_ref()?;
@@ -2320,7 +2347,8 @@ impl GuestAddressSpace {
                     }
                 }
                 // SAFETY: exclusive `&mut self` owns every page in `first_idx..=last_idx`,
-                // all are unwatched writable contiguous Alias pages in one NativeChunk.
+                // all are unwatched writable Alias pages within one aperture-relative
+                // `CHUNK`, hence one contiguous `NativeChunk` allocation.
                 return Some(unsafe {
                     std::slice::from_raw_parts_mut(first_ptr.as_ptr().add(offset), len)
                 });
@@ -2953,6 +2981,19 @@ mod tests {
         let len = 2 * CHUNK as u64;
         m.map_zeroed(offset, len, RW).unwrap();
         let middle = offset + CHUNK as u64;
+        // Zero-copy borrows must never span two distinct aperture-relative
+        // `NativeChunk` allocations, even when both sit in the same guest leaf.
+        assert!(m.shared_bytes(middle - 2, 4).is_none());
+        assert!(m.writable_bytes(middle - 2, 4).is_none());
+        assert!(m.shared_bytes(middle - PAGE, PAGE_SIZE).is_some());
+        assert!(m.writable_bytes(middle, PAGE_SIZE).is_some());
+        // Multi-page bulk write & read crossing the aperture chunk boundary
+        // split cleanly across the two allocations.
+        let cross_in = vec![0x5au8; PAGE_SIZE + 16];
+        m.write(middle - 8, &cross_in).unwrap();
+        let mut cross_out = vec![0u8; PAGE_SIZE + 16];
+        m.read(middle - 8, &mut cross_out).unwrap();
+        assert_eq!(cross_out, cross_in);
         m.write(middle - 2, &[1, 2, 3, 4]).unwrap();
         assert!(m.try_copy_direct(middle - 1, middle - 2, PAGE_SIZE));
         let mut result = [0; 4];

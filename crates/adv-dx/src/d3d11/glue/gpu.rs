@@ -43,7 +43,7 @@ use std::{
 pub(super) struct Execution {
     gpu: Gpu,
     pub(super) wake: Option<adv_sync::WakeEvent>,
-    events: Vec<(u32, std::sync::mpsc::Receiver<()>)>,
+    events: Vec<(u32, Rc<queries::SharedCompletion>)>,
     present_waits: Vec<PresentWait>,
     map_waits: Vec<Rc<MapWait>>,
     pub(super) recording: Recording,
@@ -150,14 +150,15 @@ impl Execution {
 
     pub(super) fn completed_events(&mut self) -> Vec<u32> {
         let mut ready = Vec::new();
+        let gpu = &self.gpu;
         self.events
-            .retain(|(event, completion)| match completion.try_recv() {
-                Ok(()) => {
+            .retain(|(event, completion)| match completion.poll(gpu) {
+                Ok(true) => {
                     ready.push(*event);
                     false
                 }
-                Err(TryRecvError::Empty) => true,
-                Err(TryRecvError::Disconnected) => false,
+                Ok(false) => true,
+                Err(_) => false,
             });
         ready
     }
@@ -420,23 +421,19 @@ impl Execution {
         Ok(())
     }
 
-    fn attach_present_completion(&mut self, present_seq: u64) {
-        let completion = Rc::new(queries::SharedCompletion::present(present_seq));
+    fn attach_completion(&mut self, completion: Rc<queries::SharedCompletion>) {
         self.note_gpu_submitted(Some(completion.clone()));
         self.mark_queries_queued();
-        let gpu = &self.gpu;
-        self.deferred_queries.retain(|_, state| {
-            !matches!(
-                state,
-                queries::DeferredQuery::Submitted(done)
-                    if matches!(done.poll(gpu), Ok(true))
-            )
-        });
+        self.prune_completed_queries();
         for state in self.deferred_queries.values_mut() {
             if matches!(state, queries::DeferredQuery::Queued) {
                 *state = queries::DeferredQuery::Submitted(completion.clone());
             }
         }
+    }
+
+    fn attach_present_completion(&mut self, present_seq: u64) {
+        self.attach_completion(Rc::new(queries::SharedCompletion::present(present_seq)));
     }
 
     fn submit_queued_queries(&mut self) -> Result<(), Error> {
@@ -510,8 +507,10 @@ pub(super) fn enqueue_event(ext: &mut Ext, event: u32) -> Result<(), Error> {
     let execution = execution(ext)?;
     execution.recording.submit(&mut execution.gpu)?;
     execution.mark_queries_queued();
-    let completion = execution.gpu.completion_with_wake(execution.wake.clone())?;
-    execution.note_gpu_submitted(None);
+    let completion = Rc::new(queries::SharedCompletion::new(
+        execution.gpu.completion_with_wake(execution.wake.clone())?,
+    ));
+    execution.attach_completion(completion.clone());
     execution.events.push((event, completion));
     Ok(())
 }
@@ -1750,6 +1749,12 @@ impl Location {
         let wake = readback.as_ref().and_then(|_| execution.wake.clone());
         let completion = execution.gpu.completion_with_wake(wake)?;
         execution.note_gpu_submitted(None);
+        if execution.has_queued_queries() {
+            // Attach a shared completion to already-queued deferred queries
+            // (reuses `last_submitted` on the GPU owner with no extra submit).
+            let shared = Rc::new(queries::SharedCompletion::new(execution.gpu.completion()?));
+            execution.attach_completion(shared);
+        }
         self.pending(env, Some(completion), readback);
         Ok(())
     }
@@ -2348,6 +2353,7 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
         if let Backing::Constant(existing) = &backing
             && let Some(old) = existing.bytes()
             && extent[0] <= MAX_RENAMED_DEFAULT_BUFFER
+            && u64::from(size[0]).saturating_mul(2) >= u64::from(extent[0])
         {
             let padded = extent[0].next_multiple_of(4);
             let start = origin[0] as usize;
@@ -2383,6 +2389,7 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
     if let (Backing::Constant(existing), Resource::Buffer(_)) = (&backing, destination.resource) {
         if let Some(old) = existing.bytes()
             && extent[0] <= MAX_RENAMED_DEFAULT_BUFFER
+            && u64::from(size[0]).saturating_mul(2) >= u64::from(extent[0])
         {
             let padded = extent[0].next_multiple_of(4);
             let start = origin[0] as usize;

@@ -576,6 +576,7 @@ impl Native {
         self.plans.clear_overlays();
         self.compacted_bytes = 0;
         self.compacted_eips.clear();
+        self.compact_stalled_used = None;
         self.hot_samples = [(0, 0); 64];
         self.forget_dynamic();
     }
@@ -586,6 +587,7 @@ impl Native {
         if self.code.grow_chunk() {
             self.compacted_bytes = 0;
             self.compacted_eips.clear();
+            self.compact_stalled_used = None;
             return true;
         }
         if self.runtime.owner != 0 {
@@ -829,21 +831,33 @@ impl Native {
         true
     }
 
+    /// Cap on cumulative 32-bit hot-section bytes compacted into `ArenaKind::Hot`
+    /// per chunk/domain (<= 1 MiB = 64 × 16 KiB iTLB pages).
+    const COMPACT_BUDGET_32: usize = 1 << 20;
+
     /// Compacts a hot 32-bit Tier-1 seed and up to 5 direct already-translated
     /// callees in DFS trace order into `ArenaKind::Hot` under one write batch
     /// and one icache sync (strictly bounded by 1 MiB = 64 × 16 KiB iTLB pages).
-    pub(super) fn compact_tier1_hot(&mut self, memory: &mut Memory, seed: u32, observed: Key) {
-        const COMPACT_BUDGET_32: usize = 1 << 20;
+    /// Returns `true` when `seed` itself was compacted into `ArenaKind::Hot`.
+    pub(super) fn compact_tier1_hot(
+        &mut self,
+        memory: &mut Memory,
+        seed: u32,
+        observed: Key,
+    ) -> bool {
         const COMPACT_BURST: usize = 6;
         const COMPACT_DEPTH: u8 = 3;
-        if self.compacted_bytes >= COMPACT_BUDGET_32 {
-            return;
+        if self.compacted_bytes >= Self::COMPACT_BUDGET_32
+            || self.compact_stalled_used == Some(self.code.cache.used())
+        {
+            return false;
         }
         let _w = crate::cache::write_batch();
         let mut dfs: Vec<(u32, u8)> = vec![(seed, 0)];
         let mut placed = 0usize;
+        let mut seed_placed = false;
         while let Some((eip, depth)) = dfs.pop() {
-            if placed >= COMPACT_BURST || self.compacted_bytes >= COMPACT_BUDGET_32 {
+            if placed >= COMPACT_BURST || self.compacted_bytes >= Self::COMPACT_BUDGET_32 {
                 break;
             }
             if self.compacted_eips.contains(&eip)
@@ -861,11 +875,18 @@ impl Native {
             self.code.points.clear();
             let Some((new, hot_bytes)) = self.emit_in_arena(memory, eip, observed, ArenaKind::Hot)
             else {
+                self.compact_stalled_used = Some(self.code.cache.used());
                 break;
             };
             self.compacted_eips.insert(eip);
-            self.compacted_bytes += hot_bytes;
+            self.compacted_bytes = self
+                .compacted_bytes
+                .saturating_add(hot_bytes)
+                .min(Self::COMPACT_BUDGET_32);
             placed += 1;
+            if eip == seed {
+                seed_placed = true;
+            }
             self.repoint_tier1(eip, new.unit);
             let points = std::mem::take(&mut self.code.points);
             let mut children = [0u32; 2];
@@ -895,14 +916,15 @@ impl Native {
         if placed != 0 {
             self.code.sync();
         }
+        seed_placed
     }
 
     fn sample_hot_tier1(&mut self, memory: &mut Memory, entry_eip: u32, cpu: &CpuState) {
-        const COMPACT_BUDGET_32: usize = 1 << 20;
         const HEAT_THRESHOLD: u8 = 3;
         self.hot_sample_ticks = self.hot_sample_ticks.wrapping_add(1);
         if (self.hot_sample_ticks & 7) != 0
-            || self.compacted_bytes >= COMPACT_BUDGET_32
+            || self.compacted_bytes >= Self::COMPACT_BUDGET_32
+            || self.compact_stalled_used == Some(self.code.cache.used())
             || self.code.cache.used() <= 2 * HOT_COLD_ARENA
         {
             return;
@@ -2007,9 +2029,14 @@ impl Native {
             self.diagnostics.promotions += 1;
             crate::jit_map::optimized(eip, format_args!("promoted\t-\t-"));
             let key = Key::read(cpu, facts::ALL);
-            if self.code.cache.used() > 2 * HOT_COLD_ARENA && self.compacted_bytes < (1 << 20) {
+            if self.code.cache.used() > 2 * HOT_COLD_ARENA
+                && self.compacted_bytes < Self::COMPACT_BUDGET_32
+                && self.compact_stalled_used != Some(self.code.cache.used())
+            {
                 self.compacted_eips.remove(&eip);
-                self.compact_tier1_hot(memory, eip, key);
+                if !self.compact_tier1_hot(memory, eip, key) {
+                    self.replace_unit(memory, eip, key);
+                }
             } else {
                 self.replace_unit(memory, eip, key);
             }

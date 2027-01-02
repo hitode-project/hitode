@@ -610,6 +610,7 @@ impl Host {
             main.suspend_start(&mut host)?;
         }
         host.services.proves_polls = true;
+        machine.set_host_interrupt_flag(wake.interrupt_flag());
         let mut session = Session64 {
             fronts,
             workers,

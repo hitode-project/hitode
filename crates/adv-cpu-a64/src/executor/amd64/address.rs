@@ -698,8 +698,13 @@ pub(super) fn prove_mid(
             if writes[k - 1] & (1 << reg) != 0 {
                 break;
             }
+            // A stitched trace can continue past a matched `RET` straight into
+            // the caller; never let a bypassed branch cross a `RET` boundary.
+            if matches!(insns[k].mnemonic(), M::Ret) {
+                break;
+            }
             if bypass[k] {
-                if !matches!(insns[k].mnemonic(), M::Jmp | M::Ret) && k + 1 < insns.len() {
+                if insns[k].mnemonic() != M::Jmp && k + 1 < insns.len() {
                     bypass[k + 1] = true;
                 }
                 if let Some(to) = branch_target[k] {
@@ -715,7 +720,7 @@ pub(super) fn prove_mid(
             if !k_elided && base_only(&insns[k]) == Some(reg) {
                 covered.push(k);
             }
-            if matches!(insns[k].mnemonic(), M::Jmp | M::Ret) {
+            if matches!(insns[k].mnemonic(), M::Jmp) {
                 break;
             }
         }

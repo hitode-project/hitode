@@ -785,7 +785,7 @@ impl Session64 {
     /// Check whether any peer thread is runnable now or has a finite wait
     /// deadline, returning either an immediate yield, the earliest peer
     /// wake `Instant`, or `None` when no peer can wake before the slice ends.
-    fn peer_wake_at(&self, now: Instant) -> PeerWake {
+    fn peer_wake_at(&mut self, now: Instant) -> PeerWake {
         if self.threads.len() <= 1 {
             return PeerWake::None;
         }
@@ -798,12 +798,19 @@ impl Session64 {
             if slot.runnable(busy) {
                 return PeerWake::ReadyNow;
             }
-            let deadline = slot.wait().and_then(|wait| match wait {
-                Wait::Until(t) | Wait::ClockPoll(t) => Some(*t),
-                Wait::Object { deadline, .. } | Wait::Objects { deadline, .. } => *deadline,
-                Wait::Yield => None,
-            });
-            earliest = earliest.into_iter().chain(deadline).min();
+            if let Some(wait) = slot.wait() {
+                if matches!(wait, Wait::Object { .. } | Wait::Objects { .. })
+                    && self.host.services.is_wait_ready(id as u32, wait)
+                {
+                    return PeerWake::ReadyNow;
+                }
+                let deadline = match wait {
+                    Wait::Until(t) | Wait::ClockPoll(t) => Some(*t),
+                    Wait::Object { deadline, .. } | Wait::Objects { deadline, .. } => *deadline,
+                    Wait::Yield => None,
+                };
+                earliest = earliest.into_iter().chain(deadline).min();
+            }
         }
         let Some(until) = earliest else {
             return PeerWake::None;
@@ -819,19 +826,25 @@ impl Session64 {
     }
 
     /// Next time the running thread should yield for scheduling: 1 ms quantum
-    /// when a peer is runnable (or in virtual time), else the earliest peer,
-    /// audio, or server deadline clamped to `deadline` so single-runnable-thread
-    /// work is not chopped every millisecond.
-    fn turn_deadline(&self, now: Instant, deadline: Option<Instant>, quantum: Duration) -> Instant {
-        if self.host.services.clock.is_virtual() {
+    /// when a peer is runnable, async file I/O is in flight, or in virtual
+    /// time; otherwise bounded to `MAX_SINGLE_TURN` (4 ms) and clamped to the
+    /// earliest peer, audio, server, or outer deadline so `KUSER_SHARED_DATA`
+    /// stays fresh (WINE-TIME-1) while avoiding unnecessary 1 ms churn.
+    fn turn_deadline(
+        &mut self,
+        now: Instant,
+        deadline: Option<Instant>,
+        quantum: Duration,
+    ) -> Instant {
+        const MAX_SINGLE_TURN: Duration = Duration::from_millis(4);
+        if self.host.services.clock.is_virtual() || self.workers.files.busy() {
             return now + quantum;
         }
+        let max_turn = now + MAX_SINGLE_TURN;
         let mut limit = match self.peer_wake_at(now) {
             PeerWake::ReadyNow => return now + quantum,
-            PeerWake::At(at) => at,
-            PeerWake::None | PeerWake::Unchecked => {
-                deadline.unwrap_or(now + Duration::from_millis(16))
-            }
+            PeerWake::At(at) => at.min(max_turn),
+            PeerWake::None | PeerWake::Unchecked => max_turn,
         };
         if let Some(end) = deadline {
             limit = limit.min(end);
@@ -1049,6 +1062,11 @@ impl Session64 {
                         }
                         _ => unreachable!(),
                     };
+                    let cont_before = (
+                        self.host.services.objects.generation(),
+                        adv_nt::ntsync::completions(),
+                        self.shared.driver.borrow().generation,
+                    );
                     let outcome = nt(&mut self.host, id as u32).run(
                         &mut self.process,
                         &mut self.machine.vm,
@@ -1078,6 +1096,16 @@ impl Session64 {
                             let wait_deadline = wait.deadline();
                             slot.state = State64::Waiting(wait, then, allow_time_skip);
                             clock_dirty = true;
+                            let cont_changed = (
+                                self.host.services.objects.generation(),
+                                adv_nt::ntsync::completions(),
+                                self.shared.driver.borrow().generation,
+                            ) != cont_before;
+                            if cont_changed {
+                                // Continuation modified shared wait state; rescan
+                                // earlier waiters before deciding to idle (PROC-MACH-10).
+                                continue 'select;
+                            }
                             if immediate {
                                 next = Some(self.host.services.clock.now_us());
                             } else {
@@ -1339,6 +1367,7 @@ impl Session64 {
                     self.machine.state.regs[0] = status::NOT_SUPPORTED.into();
                 }
             }
+            let turn_started = now;
             let (stop, flushed) =
                 if let State64::Boundary(stop, flushed) = self.threads[self.current].state {
                     self.threads[self.current].state = State64::Ready;
@@ -1367,10 +1396,12 @@ impl Session64 {
                         reentry = true;
                         self.machine
                             .set_execution_budget(Some(limit.saturating_duration_since(now)));
+                        self.machine.set_host_interrupts(self.interruptible);
                         let before = self.machine.charged_instructions();
                         let stop = self.process.execute(&mut self.machine, refresh);
                         let retired = self.machine.charged_instructions() - before;
                         self.threads[self.current].poller.ran(retired);
+                        self.machine.set_host_interrupts(false);
                         self.machine.set_execution_budget(budget);
                         let stop = stop.map_err(|s| format!("shared mapping: {s:#x}"))?;
                         let stop = match stop {
@@ -1380,6 +1411,14 @@ impl Session64 {
                                     continue;
                                 };
                                 stop
+                            }
+                            Stop64::Backend(adv_machine::amd64::Exit64::Interrupted { .. }) => {
+                                if self.family_slice || self.yields() {
+                                    self.reschedule = true;
+                                    self.frame_boundary(self.current, true)?;
+                                    return Ok(FrameExit64::Paused);
+                                }
+                                break Stop64::Budget;
                             }
                             other => other,
                         };
@@ -1454,7 +1493,6 @@ impl Session64 {
                 continue;
             }
             let running = self.current;
-            let turn_started = now;
             let completed_before = self.host.services.completed_frames;
             let has_pacer = self.host.services.has_frame_pacer();
             let call = self.call(stop);
@@ -1531,7 +1569,11 @@ impl Session64 {
                 Stop64::HostCall(id) if self.handle_thunk(id)? => {
                     schedule = std::mem::take(&mut self.reschedule);
                 }
-                Stop64::Budget | Stop64::Reschedule => schedule = true,
+                Stop64::Budget
+                | Stop64::Reschedule
+                | Stop64::Backend(adv_machine::amd64::Exit64::Interrupted { .. }) => {
+                    schedule = true
+                }
                 Stop64::Syscall(number) => {
                     let action = amd64::syscall(
                         &mut self.machine,

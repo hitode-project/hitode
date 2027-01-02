@@ -817,6 +817,7 @@ impl Mixed {
                 )
             });
             let ntsync_comp_before = adv_nt::ntsync::completions();
+            let wake_gen_before = factory.wake.generation();
             let end = if single_process {
                 until.unwrap_or_else(|| now + Duration::from_millis(100))
             } else if !other_ready {
@@ -851,6 +852,7 @@ impl Mixed {
                 });
             let sync_changed = server_gen_after != server_gen_before
                 || adv_nt::ntsync::completions() != ntsync_comp_before;
+            let wake_changed = factory.wake.generation() != wake_gen_before;
             if matches!(result, Ok((Stop::Exited(_), _))) {
                 run.with_services(|_, ext| project::stopped(ext));
             }
@@ -942,7 +944,11 @@ impl Mixed {
                     !polling_peers.contains(pid) && deadline.is_none_or(|d| d > now_us)
                 });
             }
-            if sync_changed && !idle.is_empty() {
+            if wake_changed && !idle.is_empty() {
+                // An asynchronous GPU, audio, media, or file delivery may belong
+                // to an idle peer whose own service pump has not run yet.
+                idle.clear();
+            } else if sync_changed && !idle.is_empty() {
                 if self.root_live && idle.contains_key(&self.root) && root.deliver()? {
                     idle.remove(&self.root);
                 }

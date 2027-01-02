@@ -473,6 +473,21 @@ impl CodeCache {
         Some(arena.start / domain)
     }
 
+    /// Conservative byte-offset bounds `[lo, hi]` where the next
+    /// `ArenaKind::Hot` placement in the current branch domain may land.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn hot_arena_target_bounds(&self) -> (usize, usize) {
+        if let Some(arena) = self.hot_arena
+            && arena.end <= self.limit
+            && self.hot_arena_in_branch_domain(arena)
+        {
+            return (arena.hot, arena.end);
+        }
+        let lo = self.used;
+        let hi = ((self.used / CHUNK) + 2).saturating_mul(CHUNK);
+        (lo, hi)
+    }
+
     /// Closes the active `kind` sub-arena so the next split allocation opens a
     /// fresh sub-arena at the current cursor.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1052,20 +1067,29 @@ pub fn relocate_split_word(
     }
 }
 
-/// Returns `true` if any `tbz`/`tbnz` instruction in `hot` branches into
-/// `cold` (which limits split separation to `±32 KiB`).
+/// Returns `true` if any `tbz`/`tbnz` instruction crosses between `hot` and
+/// `cold` (in either direction), limiting split separation to `±32 KiB`.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn has_cross_split_tbz(hot: &[u32], cold_bytes: usize) -> bool {
-    if cold_bytes == 0 {
+pub fn has_cross_split_tbz(hot: &[u32], cold: &[u32]) -> bool {
+    if cold.is_empty() {
         return false;
     }
     let hot_bytes = hot.len() * 4;
-    let total_bytes = hot_bytes + cold_bytes;
+    let total_bytes = hot_bytes + cold.len() * 4;
     for (i, &word) in hot.iter().enumerate() {
         if (word & 0x7e00_0000) == 0x3600_0000 {
             let disp_bytes = sign_extend((word >> 5) & 0x3fff, 14) as isize * 4;
             let target = (i * 4) as isize + disp_bytes;
             if target >= hot_bytes as isize && target <= total_bytes as isize {
+                return true;
+            }
+        }
+    }
+    for (i, &word) in cold.iter().enumerate() {
+        if (word & 0x7e00_0000) == 0x3600_0000 {
+            let disp_bytes = sign_extend((word >> 5) & 0x3fff, 14) as isize * 4;
+            let target = (hot_bytes + i * 4) as isize + disp_bytes;
+            if target >= 0 && target < hot_bytes as isize {
                 return true;
             }
         }
