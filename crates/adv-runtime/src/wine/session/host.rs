@@ -645,6 +645,7 @@ impl Host {
             round: Default::default(),
             image_observer,
             text: Default::default(),
+            audio_pump_us: None,
             processes_spawned: 1,
         };
         if graphics || frames.is_some() {

@@ -122,6 +122,9 @@ struct Entry {
     /// Index into the kernels of the chunk containing the Tier 1 body.
     kernel: Option<usize>,
     count: u64,
+    /// Guest IP of the final instruction (used to preserve loop-discovery
+    /// `latch` metadata if this entry is compacted into `ArenaKind::Hot`).
+    tail_ip: u64,
     can_discover: bool,
     checked: bool,
     sampled: bool,
@@ -172,8 +175,12 @@ impl Redirects {
             return;
         }
         let mut restored_pcs: Vec<(usize, Original)> = Vec::new();
+        let mut seen_pcs: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
         let mut inspect_bucket = |pcs: &[usize]| {
             for &pc in pcs {
+                if !seen_pcs.insert(pc) {
+                    continue;
+                }
                 let Some(&orig) = self.originals.get(&pc) else {
                     continue;
                 };
@@ -182,9 +189,7 @@ impl Redirects {
                 {
                     continue;
                 }
-                if memory.directly_accessible(orig.addr, orig.width as usize, orig.write)
-                    && !restored_pcs.iter().any(|&(seen, _)| seen == pc)
-                {
+                if memory.directly_accessible(orig.addr, orig.width as usize, orig.write) {
                     restored_pcs.push((pc, orig));
                 }
             }
@@ -815,7 +820,9 @@ impl Store {
                     Promotion::Compacting(_, runs) => runs,
                     _ => unreachable!(),
                 };
-                entry.promotion = if previous.is_empty() {
+                entry.promotion = if !entry.back.is_empty() {
+                    Promotion::Discover
+                } else if previous.is_empty() {
                     Promotion::None
                 } else {
                     Promotion::Stitched(previous)
@@ -922,7 +929,8 @@ impl Store {
     }
 
     /// Repoints an identical Tier-1 entry whose code was compacted into
-    /// `ArenaKind::Hot`, preserving `fast_flags` direct callers and `entry.region`.
+    /// `ArenaKind::Hot`, preserving `fast_flags` direct callers, loop-discovery
+    /// `latch` metadata, and `entry.region`.
     fn compact_relink(&mut self, rip: u64, root: usize, start: usize, links: Vec<tier1::Link>) {
         let entry = self.entries.get_mut(&rip).unwrap();
         let cache = self.cache.as_mut().unwrap();
@@ -930,6 +938,9 @@ impl Store {
         entry.root = root;
         entry.body = body;
         let origin = (rip, entry.born);
+        let latch = entry.tail_ip;
+        let stitched = matches!(entry.promotion, Promotion::Stitched(_));
+        let discovering = matches!(entry.promotion, Promotion::Discover);
         if !matches!(entry.promotion, Promotion::MonoSha256) {
             self.ibt.update(rip, body);
         }
@@ -939,12 +950,21 @@ impl Store {
                 link(cache, &mut self.chunks, &mut patch, body);
             }
         }
-        let entry = self.entries.get_mut(&rip).unwrap();
-        for patch in std::mem::take(&mut entry.back) {
-            self.edges.enter(cache, &mut self.chunks, rip, patch, body);
+        if !discovering {
+            let entry = self.entries.get_mut(&rip).unwrap();
+            for patch in std::mem::take(&mut entry.back) {
+                self.edges.enter(cache, &mut self.chunks, rip, patch, body);
+            }
         }
         for l in &links {
-            let patch = Patch::new(l, root, origin);
+            let mut patch = Patch::new(l, root, origin);
+            if !stitched
+                && !l.call
+                && l.target < rip
+                && latch.wrapping_sub(l.target) < 15 * LOOP_LIMIT as u64
+            {
+                patch.latch = Some(latch);
+            }
             self.edges
                 .connect(cache, &mut self.chunks, &mut self.entries, patch, l.target);
         }
@@ -1327,8 +1347,9 @@ impl Store {
             }
             return;
         }
-        // Collect up to 2 direct linked targets to sweep the hot working set
-        // into `ArenaKind::Hot` alongside `rip`.
+        // Collect up to 2 direct unconditional (or observed-hot) targets to
+        // sweep the hot working set into `ArenaKind::Hot` alongside `rip`
+        // without wasting compaction budget on untaken cold Jcc arms.
         let mut sweep_targets = [0u64; 2];
         let mut sweep_len = 0usize;
         if can_compact {
@@ -1336,10 +1357,15 @@ impl Store {
                 if sweep_len == sweep_targets.len() {
                     break;
                 }
-                if insn.is_call_near() || insn.is_jmp_short_or_near() || insn.is_jcc_short_or_near()
-                {
+                let unconditional = insn.is_call_near() || insn.is_jmp_short_or_near();
+                if unconditional || insn.is_jcc_short_or_near() {
                     let to = insn.near_branch_target();
-                    if to != rip && !sweep_targets[..sweep_len].contains(&to) {
+                    let observed_hot = unconditional
+                        || self
+                            .entries
+                            .get(&to)
+                            .is_some_and(|e| self.counters[e.counter] > 0);
+                    if to != rip && observed_hot && !sweep_targets[..sweep_len].contains(&to) {
                         sweep_targets[sweep_len] = to;
                         sweep_len += 1;
                     }
@@ -1595,7 +1621,9 @@ impl Store {
         }
         let mut back = Vec::new();
         let mut born = cache.emitted();
+        let mut replacing = false;
         if let Some(old) = self.entries.get_mut(&rip) {
+            replacing = true;
             born = old.born;
             self.warm.release(old.ahead);
             // External latches still own live patches after a checked rebuild.
@@ -1642,6 +1670,7 @@ impl Store {
                 promotion,
                 kernel,
                 count,
+                tail_ip: latch,
                 can_discover,
                 checked,
                 sampled: false,
@@ -1650,6 +1679,23 @@ impl Store {
                 ahead: 0,
             },
         );
+        if replacing && !waiting {
+            // Relink existing live callers to the checked body, and redirect
+            // any fast-flag shortcuts back to their settlement stubs so a
+            // checked rebuild can never observe deferred caller flags.
+            let mut list = self.edges.linked.take(rip);
+            while let Some(mut patch) = self.edges.linked.pop(&mut list) {
+                if !links::live(&self.entries, patch.source) {
+                    continue;
+                }
+                if patch.fast_flags {
+                    let cold = patch.cold;
+                    link(cache, &mut self.chunks, &mut patch, cold);
+                } else {
+                    self.edges.enter(cache, &mut self.chunks, rip, patch, body);
+                }
+            }
+        }
         if !waiting {
             self.ibt.insert(rip, body);
         }
@@ -1820,23 +1866,15 @@ impl Store {
         self.sync(memory);
         self.drain();
         let rip = state.rip;
+        let fuel = limit
+            .unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE) - self.sample_offset);
         let Some(entry) = self.entries.get_mut(&rip) else {
             // Tier 0 already watches the bytes of known host boundaries.
             if tier0.boundary(rip, memory) {
                 return Run::Interpret;
             }
-            let fuel =
-                limit.unwrap_or(u64::from(crate::policy::amd64::SERIAL_SLICE) - self.sample_offset);
             return self.serial(memory, state, fuel, limit.is_none());
         };
-        let optimized_loop =
-            entry.region.is_some() && !matches!(entry.promotion, Promotion::Stitched(_));
-        let default_slice = if optimized_loop {
-            crate::policy::worker::COMPUTATION_SLICE
-        } else {
-            crate::policy::amd64::SERIAL_SLICE
-        };
-        let fuel = limit.unwrap_or(u64::from(default_slice) - self.sample_offset);
         if entry.ahead != 0 {
             self.warm.release(std::mem::take(&mut entry.ahead));
         }
@@ -1924,8 +1962,8 @@ impl Store {
                     let cache = self.cache.as_mut().unwrap();
                     for patch in &mut entry.back {
                         let to = match relink {
-                            Relink::Form(offset) => region.root + offset,
-                            Relink::Cold => patch.cold,
+                            Relink::Form(offset) if !patch.fast_flags => region.root + offset,
+                            _ => patch.cold,
                         };
                         link(cache, &mut self.chunks, patch, to);
                     }
@@ -2144,18 +2182,6 @@ impl Store {
             };
         }
         if result == abi::GUARD {
-            // A serial chain running with `SERIAL_SLICE` can branch directly into
-            // a joined Tier-2 loop whose `address::prove` fuel guard bounds it to
-            // `COMPUTATION_SLICE`. Let the next dispatch enter the loop head with
-            // `COMPUTATION_SLICE` instead of permanently deoptimizing it.
-            if remaining < fuel
-                && remaining > u64::from(crate::policy::worker::COMPUTATION_SLICE)
-                && self.entries.get(&state.rip).is_some_and(|e| {
-                    e.region.is_some() && !matches!(e.promotion, Promotion::Stitched(_))
-                })
-            {
-                return Run::Complete;
-            }
             let retry = remaining == fuel
                 || self.entries[&state.rip].fast_flag_entry
                     && remaining >= self.entries[&state.rip].count;

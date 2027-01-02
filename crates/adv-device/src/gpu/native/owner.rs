@@ -549,7 +549,8 @@ impl State {
                     end_scan = scan;
                 }
                 Command::ModernTransfer(transfer)
-                    if pending_transfers.len() < MAX_PENDING_TRANSFERS
+                    if hoisted_transfers.len() + pending_transfers.len()
+                        < MAX_PENDING_TRANSFERS
                         && is_hoistable(transfer)
                         && transfer_safe(transfer, &first.draw, &self.chunks, &draw_locations) =>
                 {

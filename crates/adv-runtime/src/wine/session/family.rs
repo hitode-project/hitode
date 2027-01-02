@@ -762,6 +762,7 @@ impl Mixed {
                 .min_by_key(|id| (*id <= self.cursor, *id))
                 .unwrap();
             self.cursor = id;
+            let single_process = self.members.len() + usize::from(self.root_live) <= 1;
             let mut child = self.members.remove(&id);
             let (mut run, parked_root) = match &mut child {
                 Some(member) => (
@@ -787,7 +788,6 @@ impl Mixed {
                     project::view(ext).top != 0,
                 )
             });
-            let single_process = self.members.len() + usize::from(self.root_live) <= 1;
             let end = if single_process {
                 until.unwrap_or_else(|| now + Duration::from_millis(100))
             } else {

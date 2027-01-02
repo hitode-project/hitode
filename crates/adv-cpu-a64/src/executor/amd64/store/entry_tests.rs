@@ -800,12 +800,13 @@ fn mapping_change_on_unrelated_page_keeps_pending_fault_counts() {
 fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
     use super::super::ssa_run_tests::{G, executor};
 
-    // Three linked blocks across pages:
-    //   caller (G):        add eax, 1; jmp mid    (fast_flags jump: mid starts with add eax, 2)
-    //   mid    (G+0x1000): add eax, 2; call leaf; int3
-    //   leaf   (G+0x2000): add eax, 4; ret 0      (ret imm16 prevents extend() from inlining leaf)
-    let mid = G + 0x1000;
-    let leaf = G + 0x2000;
+    // Three linked blocks on the same page so `caller` emits a genuine
+    // `fast_flags` shortcut into `mid` (whose prefix kills all status flags):
+    //   caller (G):      add eax, 1; jmp mid
+    //   mid    (G+0x40): add eax, 2; call leaf; int3
+    //   leaf   (G+0x80): add eax, 4; ret 0  (ret imm16 prevents extend() from inlining leaf)
+    let mid = G + 0x40;
+    let leaf = G + 0x80;
     let mut caller_code = vec![0x83, 0xc0, 1, 0xe9]; // add eax, 1; jmp rel32
     caller_code.extend((mid.wrapping_sub(G + 8) as i32).to_le_bytes());
     let mut e = executor(&caller_code);
@@ -817,8 +818,10 @@ fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
         .write(leaf, &[0x83, 0xc0, 4, 0xc2, 0, 0]) // add eax, 4; ret 0
         .unwrap();
 
-    // Place all three units in the Cold sub-arena first.
+    // Place all three units in the Cold sub-arena first with fuel >= TRACE so
+    // the `fast_flags` jump executes natively.
     let saved_sp = e.state.regs[4];
+    let enough_fuel = u64::from(crate::policy::amd64::TRACE as u32) + 8;
     e.state.rip = leaf;
     assert_eq!(e.dispatch(1), None);
     e.state.rip = mid;
@@ -829,7 +832,7 @@ fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
     e.state.rip = G;
     e.state.regs[0] = 0;
     e.state.regs[4] = saved_sp;
-    assert_eq!(e.dispatch(6), None);
+    assert_eq!(e.dispatch(enough_fuel), None);
     assert_eq!((e.state.rip, e.state.regs[0]), (mid + 8, 7));
 
     let cold_mid_root = e.code.native.entries[&mid].root;
@@ -878,33 +881,49 @@ fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
         "compacted hot units should pack densely together"
     );
 
-    // Caller's linked branch (including fast_flags!) must point directly to
-    // `mid`'s compacted body, and IBT must reflect the new body.
+    // Caller's linked branches (both the hot `fast_flags` shortcut and the
+    // settled cold-stub branch) must point directly to `mid`'s compacted body,
+    // and IBT must reflect the new body.
     let mid_body = e.code.native.entries[&mid].body;
     assert_eq!(e.code.native.ibt.lookup(mid), mid_body);
-    let patch = e
+    let caller_patches: Vec<_> = e
         .code
         .native
         .edges
         .linked
         .of(mid)
         .into_iter()
-        .find(|p| p.source.0 == G)
-        .expect("caller still linked to mid");
+        .filter(|p| p.source.0 == G)
+        .collect();
+    let fast_patch = caller_patches
+        .iter()
+        .copied()
+        .find(|p| p.fast_flags)
+        .expect("same-page caller into flag-killing mid must emit a fast_flags shortcut");
+    let settled_patch = caller_patches
+        .iter()
+        .copied()
+        .find(|p| !p.fast_flags)
+        .expect("same-page caller must also link its settled exit to mid");
     let cache = e.code.native.cache.as_ref().unwrap();
-    assert_eq!(
-        cache.word(patch.at),
-        a::b((mid_body as isize - patch.at as isize) as i32)
-    );
+    for patch in [fast_patch, settled_patch] {
+        assert_eq!(
+            cache.word(patch.at),
+            a::b((mid_body as isize - patch.at as isize) as i32)
+        );
+    }
 
-    // Full chain executes natively through compacted bodies with exact state.
+    // Full chain executes natively through compacted bodies with exact state
+    // and fuel >= TRACE (taking the fast_flags shortcut).
     e.state.rip = G;
     e.state.regs[0] = 10;
     e.state.regs[4] = saved_sp;
-    assert_eq!(e.dispatch(6), None);
+    assert_eq!(e.dispatch(enough_fuel), None);
     assert_eq!((e.state.rip, e.state.regs[0]), (mid + 8, 17));
 
-    // Checked rebuild on a compacted entry preserves `born` and updates `checked`.
+    // Checked rebuild on a compacted entry preserves `born`, updates `checked`,
+    // redirects `fast_flags` callers to their settlement stub, and relinks
+    // ordinary callers to the checked body.
     let mid_born = e.code.native.entries[&mid].born;
     e.state.rip = mid;
     assert!(
@@ -915,6 +934,17 @@ fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
     );
     assert_eq!(e.code.native.entries[&mid].born, mid_born);
     assert!(e.code.native.entries[&mid].checked);
+    let checked_body = e.code.native.entries[&mid].body;
+    assert_ne!(checked_body, mid_body);
+    let cache = e.code.native.cache.as_ref().unwrap();
+    assert_eq!(
+        cache.word(fast_patch.at),
+        a::b((fast_patch.cold as isize - fast_patch.at as isize) as i32)
+    );
+    assert_eq!(
+        cache.word(settled_patch.at),
+        a::b((checked_body as isize - settled_patch.at as isize) as i32)
+    );
 
     // Guest code invalidation cleanly retires the compacted `leaf` entry and
     // re-executes the modified code.

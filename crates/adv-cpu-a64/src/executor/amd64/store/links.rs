@@ -127,13 +127,18 @@ impl Edges {
             && entry.count <= TRACE as u64
             && entry.can_discover
             && entry.region.is_none()
-            && matches!(entry.promotion, Promotion::None | Promotion::Discover)
+            && matches!(
+                entry.promotion,
+                Promotion::None | Promotion::Discover | Promotion::Compacting(..)
+            )
         {
             // The head retains a patch into the source until installation.
             // Retiring that source must retire the head as well.
             self.dependents.push(patch.source.0, (target, entry.born));
             entry.back.push(patch);
-            entry.promotion = Promotion::Discover;
+            if !matches!(entry.promotion, Promotion::Compacting(..)) {
+                entry.promotion = Promotion::Discover;
+            }
         } else {
             self.enter(cache, chunks, target, patch, entry.body);
         }

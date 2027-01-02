@@ -88,11 +88,6 @@ const KUSER_COALESCE: Duration = Duration::from_micros(250);
 /// virtual clocks, or when a scheduled audio notification deadline is due.
 const AUDIO_PUMP_COALESCE_US: u64 = 500;
 
-#[derive(Clone, Copy)]
-struct AudioPumpState {
-    last_us: u64,
-}
-
 /// Cached peer-readiness check for `Stop64::Reschedule` inside `run_frame`.
 #[derive(Clone, Copy)]
 enum PeerWake {
@@ -828,46 +823,29 @@ impl Session64 {
             }
             let before = self.stirred();
             let is_virtual = self.host.services.clock.is_virtual();
-            let mut now_us = self.host.services.clock.now_us();
+            let pump_now = self.host.services.clock.now_us();
             let audio_due = is_virtual
                 || self
                     .host
                     .ext
                     .try_get::<SoundDeadline>()
                     .and_then(|d| d.0)
-                    .is_some_and(|at| at <= now_us)
+                    .is_some_and(|at| at <= pump_now)
                 || self
-                    .host
-                    .ext
-                    .try_get::<AudioPumpState>()
-                    .is_none_or(|state| {
-                        now_us.saturating_sub(state.last_us) >= AUDIO_PUMP_COALESCE_US
-                    });
+                    .audio_pump_us
+                    .is_none_or(|last| pump_now.saturating_sub(last) >= AUDIO_PUMP_COALESCE_US);
             let mut pumped_audio = false;
             if audio_due {
-                serve64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
-                self.host.ext.insert(AudioPumpState { last_us: now_us });
+                let _ = serve_audio64(
+                    &mut self.machine.vm,
+                    &mut self.host,
+                    self.current as u32,
+                    pump_now,
+                )?;
+                self.audio_pump_us = Some(pump_now);
                 pumped_audio = true;
-            } else {
-                let _ = adv_drv::media::pump(&mut self.host.ext, |event| {
-                    self.host.services.set_event(event)
-                });
-                #[cfg(feature = "gpu")]
-                {
-                    let _ = adv_dx::d3d11::pump64(
-                        &mut self.machine.vm,
-                        &mut self.host.services,
-                        &mut self.host.ext,
-                        self.current as u32,
-                    )?;
-                    let _ = adv_dx::d3d9::pump64(
-                        &mut self.machine.vm,
-                        &mut self.host.services,
-                        &mut self.host.ext,
-                        self.current as u32,
-                    )?;
-                }
             }
+            let _ = serve_non_audio64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
             server::run(&mut nt(&mut self.host, self.current as u32));
             self.signals()?;
             if matches!(self.threads[self.current].state, State64::Stopping(_)) {
@@ -875,11 +853,8 @@ impl Session64 {
             }
             let polling = self.polling_until(before != self.stirred());
             let busy = self.workers.files.busy();
-            if is_virtual {
-                now_us = self.host.services.clock.now_us();
-            }
+            let now_us = self.host.services.clock.now_us();
             self.host.services.expire_timers_at(now_us);
-            let mut clock_dirty = false;
             let mut next = None;
             for delta in 1..=self.threads.len() {
                 let id = (self.current + delta) % self.threads.len();
@@ -1008,9 +983,7 @@ impl Session64 {
                         } => {
                             self.host.services.settle_wait(&mut wait);
                             slot.state = State64::Waiting(wait, then, allow_time_skip);
-                            let now = self.host.services.clock.now_us();
-                            clock_dirty = true;
-                            next = Some(now);
+                            next = Some(self.host.services.clock.now_us());
                             continue;
                         }
                         ServiceOutcome::ExitThread(_) => {
@@ -1026,24 +999,20 @@ impl Session64 {
                 return Ok(true);
             }
             if !pumped_audio {
-                let now = if clock_dirty {
-                    self.host.services.clock.now_us()
-                } else {
-                    now_us
-                };
-                let before_pump = self.stirred();
-                let progress = serve64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
-                self.host.ext.insert(AudioPumpState { last_us: now });
-                if progress || before_pump != self.stirred() {
+                let now = self.host.services.clock.now_us();
+                let released = serve_audio64(
+                    &mut self.machine.vm,
+                    &mut self.host,
+                    self.current as u32,
+                    now,
+                )?;
+                self.audio_pump_us = Some(now);
+                if released {
                     continue 'select;
                 }
             }
             next = with_notices_ext(&self.host.ext, next);
-            let now = if clock_dirty {
-                self.host.services.clock.now_us()
-            } else {
-                now_us
-            };
+            let now = self.host.services.clock.now_us();
             let server = self
                 .shared
                 .driver

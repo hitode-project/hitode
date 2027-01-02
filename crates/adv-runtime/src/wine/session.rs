@@ -236,6 +236,7 @@ pub struct Session64 {
     round: polling64::Round,
     image_observer: Option<ImageObserver64>,
     text: probes64::Text,
+    audio_pump_us: Option<u64>,
     pub processes_spawned: u32,
     root: Option<Box<NativeRoot>>,
 }
@@ -1549,20 +1550,13 @@ fn with_notices_ext(ext: &adv_machine::Ext, deadline: Option<u64>) -> Option<u64
     }
 }
 
-/// Take finished host work for a pure 64-bit process.
-fn serve64(
+/// Pump non-audio host work (media + GPU queues) for a pure 64-bit process.
+fn serve_non_audio64(
     vm: &mut adv_machine::amd64::Vm64,
     host: &mut Host64,
     context: u32,
 ) -> Result<bool, String> {
-    let now = host.services.clock.now_us();
-    host.ext.get::<adv_device::AudioControl>().sync_clock(now);
     let media = adv_drv::media::pump(&mut host.ext, |event| host.services.set_event(event));
-    let dsound = adv_dx::dsound::pump64(vm, &mut host.services, &mut host.ext, context)?;
-    let midi = adv_drv::audio::midi::native_pump_services(&host.services, &mut host.ext)?;
-    let xaudio = adv_dx::xaudio2::pump64(&mut host.services, &mut host.ext)?;
-    let notices = dsound.into_iter().chain(midi).chain(xaudio).min();
-    host.ext.insert(SoundDeadline(notices));
     #[cfg(feature = "gpu")]
     {
         let modern = adv_dx::d3d11::pump64(vm, &mut host.services, &mut host.ext, context)?;
@@ -1574,6 +1568,33 @@ fn serve64(
         let _ = (vm, context);
         Ok(media)
     }
+}
+
+/// Pump audio devices (DSound, MIDI, XAudio2) for a pure 64-bit process.
+/// Returns true if any audio notification signaled an event or waitable object.
+fn serve_audio64(
+    vm: &mut adv_machine::amd64::Vm64,
+    host: &mut Host64,
+    context: u32,
+    now: u64,
+) -> Result<bool, String> {
+    let before = (
+        host.services.poll_generation(),
+        host.services.released_waits(),
+        adv_nt::ntsync::changes(),
+    );
+    host.ext.get::<adv_device::AudioControl>().sync_clock(now);
+    let dsound = adv_dx::dsound::pump64(vm, &mut host.services, &mut host.ext, context)?;
+    let midi = adv_drv::audio::midi::native_pump_services(&host.services, &mut host.ext)?;
+    let xaudio = adv_dx::xaudio2::pump64(&mut host.services, &mut host.ext)?;
+    let notices = dsound.into_iter().chain(midi).chain(xaudio).min();
+    host.ext.insert(SoundDeadline(notices));
+    let after = (
+        host.services.poll_generation(),
+        host.services.released_waits(),
+        adv_nt::ntsync::changes(),
+    );
+    Ok(after != before)
 }
 
 /// Take finished host work; true when it made progress, such as a
