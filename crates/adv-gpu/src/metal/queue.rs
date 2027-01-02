@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::sync::atomic::AtomicUsize;
 
 pub(crate) struct Queue {
     device: crate::Device,
@@ -10,6 +11,7 @@ pub(crate) struct Queue {
     next: u64,
     bindings: Option<Box<encode::Bindings>>,
     vertex_bindings: Option<Box<encode::Bindings>>,
+    staged: Option<crate::Encoder>,
     visibility_pool: VecDeque<(u64, Object<dyn MTLBuffer>)>,
     // The public queue has one submitting owner.
     _not_sync: PhantomData<Cell<()>>,
@@ -57,33 +59,44 @@ impl Device {
                 default_depth,
                 pipelines: Mutex::new(pipeline::Pipelines::default()),
                 resolve_pool: Mutex::new(encode::ResolveScratchPool::default()),
-                occlusion_queries: AtomicBool::new(false),
             })),
         };
-        let queue = crate::Queue {
-            inner: Queue {
-                device: device.clone(),
-                raw: queue,
-                completions: Arc::new(Completions {
-                    event: event.clone(),
-                    waiting: Mutex::default(),
-                    main: Mutex::default(),
-                }),
-                event,
-                next: 1,
-                bindings: None,
-                vertex_bindings: None,
-                visibility_pool: VecDeque::new(),
-                _not_sync: PhantomData,
-            },
-        };
+        let queue = crate::Queue::new(Queue {
+            device: device.clone(),
+            raw: queue,
+            completions: Arc::new(Completions {
+                event: event.clone(),
+                waiting: Mutex::default(),
+                waiting_len: AtomicUsize::new(0),
+                main: Mutex::default(),
+                main_len: AtomicUsize::new(0),
+            }),
+            event,
+            next: 1,
+            bindings: None,
+            vertex_bindings: None,
+            staged: None,
+            visibility_pool: VecDeque::new(),
+            _not_sync: PhantomData,
+        });
         Ok((device, queue))
+    }
+
+    pub(crate) fn completed_token(&self) -> u64 {
+        self.0.event.signaledValue()
     }
 }
 
 impl Queue {
     pub(crate) fn device(&self) -> &crate::Device {
         &self.device
+    }
+    pub(crate) fn stage_encoder(&mut self, encoder: crate::Encoder) {
+        debug_assert!(self.staged.is_none(), "staged encoder already present");
+        self.staged = Some(encoder);
+    }
+    pub(crate) fn take_staged_encoder(&mut self) -> Option<crate::Encoder> {
+        self.staged.take()
     }
     pub(crate) fn encoder(&mut self, label: &'static str) -> crate::Encoder {
         // commandBuffer retains every referenced Metal resource until completion.
@@ -95,15 +108,9 @@ impl Queue {
         let bindings = self.bindings.take().unwrap_or_else(encode::Bindings::new);
         let vertex_bindings = self.vertex_bindings.take();
         let visibility = if self
-            .device
-            .inner
-            .0
-            .occlusion_queries
-            .load(Ordering::Acquire)
-            && self
-                .visibility_pool
-                .front()
-                .is_some_and(|(token, _)| *token <= self.event.signaledValue())
+            .visibility_pool
+            .front()
+            .is_some_and(|(token, _)| *token <= self.event.signaledValue())
         {
             self.visibility_pool.pop_front().map(|(_, buf)| buf)
         } else {
@@ -152,50 +159,62 @@ impl Queue {
         // Timestamp resolves go to a buffer queued right behind this one and
         // encoded once it completes (see `encode::Resolve`); that buffer
         // signals the token, so completion still implies the results.
-        let follow = (!resolves.is_empty()).then(|| {
+        let lost = self.device.inner.0.lost.clone();
+        let event = self.event.clone();
+        let completions = self.completions.clone();
+        if resolves.is_empty() {
+            let block = block2::RcBlock::new(
+                move |command: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    if let Some(error) = unsafe { command.as_ref() }.error() {
+                        // Faulted work cannot signal its encoded event. Publish the loss
+                        // before waking shared-event waiters so they return DeviceLost.
+                        if matches!(error.code(), 1..=4 | 11) {
+                            let _ = lost.set(format!("Metal command failed: {error}"));
+                        }
+                        event.setSignaledValue(event.signaledValue().max(token.0));
+                    }
+                    completions.run();
+                },
+            );
+            unsafe {
+                command.addCompletedHandler(block2::RcBlock::as_ptr(&block));
+                command.encodeSignalEvent_value(ProtocolObject::from_ref(&*self.event), token.0);
+            }
+        } else {
             command.enqueue();
             let follow = self
                 .raw
                 .commandBuffer()
                 .expect("Metal command buffer allocation");
             follow.enqueue();
-            follow
-        });
-        let pending = Mutex::new(follow.clone().map(|follow| (follow, resolves)));
-        let lost = self.device.inner.0.lost.clone();
-        let event = self.event.clone();
-        let completions = self.completions.clone();
-        let block = block2::RcBlock::new(
-            move |command: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                let error = unsafe { command.as_ref() }.error();
-                if let Some(error) = &error {
-                    // Faulted work cannot signal its encoded event. Publish the loss
-                    // before waking shared-event waiters so they return DeviceLost.
-                    if matches!(error.code(), 1..=4 | 11) {
-                        let _ = lost.set(format!("Metal command failed: {error}"));
+            let pending = Mutex::new(Some((follow, resolves)));
+            let block = block2::RcBlock::new(
+                move |command: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    let error = unsafe { command.as_ref() }.error();
+                    if let Some(error) = &error {
+                        if matches!(error.code(), 1..=4 | 11) {
+                            let _ = lost.set(format!("Metal command failed: {error}"));
+                        }
+                        event.setSignaledValue(event.signaledValue().max(token.0));
                     }
-                    event.setSignaledValue(event.signaledValue().max(token.0));
-                }
-                completions.run();
-                let Some((follow, resolves)) = pending.lock().unwrap().take() else {
-                    return;
-                };
-                if error.is_none() {
-                    resolve(&follow, &resolves);
-                }
-                follow.encodeSignalEvent_value(ProtocolObject::from_ref(&*event), token.0);
-                let completions = completions.clone();
-                let block = block2::RcBlock::new(
-                    move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| completions.run(),
-                );
-                unsafe { follow.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
-                follow.commit();
-            },
-        );
-        unsafe {
-            command.addCompletedHandler(block2::RcBlock::as_ptr(&block));
-            if follow.is_none() {
-                command.encodeSignalEvent_value(ProtocolObject::from_ref(&*self.event), token.0);
+                    completions.run();
+                    let Some((follow, resolves)) = pending.lock().unwrap().take() else {
+                        return;
+                    };
+                    if error.is_none() {
+                        resolve(&follow, &resolves);
+                    }
+                    follow.encodeSignalEvent_value(ProtocolObject::from_ref(&*event), token.0);
+                    let completions = completions.clone();
+                    let block = block2::RcBlock::new(
+                        move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| completions.run(),
+                    );
+                    unsafe { follow.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+                    follow.commit();
+                },
+            );
+            unsafe {
+                command.addCompletedHandler(block2::RcBlock::as_ptr(&block));
             }
         }
         command.commit();
@@ -316,17 +335,14 @@ impl Device {
             QueryKind::PipelineStatistics => {
                 return Err(Error::Unavailable("pipeline statistics queries".into()));
             }
-            QueryKind::Occlusion => {
-                self.0.occlusion_queries.store(true, Ordering::Release);
-                QueryData::Occlusion(
-                    self.new_buffer(
-                        count as usize * 8,
-                        MTLResourceOptions::StorageModePrivate
-                            | MTLResourceOptions::HazardTrackingModeTracked,
-                    )
-                    .ok_or(Error::OutOfMemory(None))?,
+            QueryKind::Occlusion => QueryData::Occlusion(
+                self.new_buffer(
+                    count as usize * 8,
+                    MTLResourceOptions::StorageModePrivate
+                        | MTLResourceOptions::HazardTrackingModeTracked,
                 )
-            }
+                .ok_or(Error::OutOfMemory(None))?,
+            ),
             QueryKind::Timestamp => {
                 if !self.caps().features.contains(Features::TIMESTAMPS) {
                     return Err(Error::Invalid(
@@ -409,8 +425,10 @@ type Callback = Box<dyn FnOnce() + Send>;
 struct Completions {
     event: Object<dyn MTLSharedEvent>,
     waiting: Mutex<Vec<(u64, Callback)>>,
+    waiting_len: AtomicUsize,
     /// Callbacks for the main dispatch queue, in registration order.
     main: Mutex<VecDeque<(u64, Callback)>>,
+    main_len: AtomicUsize,
 }
 // SAFETY: MTLSharedEvent is a thread-safe Metal object.
 unsafe impl Send for Completions {}
@@ -418,23 +436,38 @@ unsafe impl Sync for Completions {}
 impl Completions {
     fn add(&self, token: Token, callback: Callback) {
         let mut waiting = self.waiting.lock().unwrap();
-        // The event is signaled before `run` takes the lock, so a token still
-        // pending here has its `run` ahead of it.
+        // Publish non-empty count before checking `signaledValue` (SeqCst) so
+        // `run()` cannot observe zero after the event was signaled unless we
+        // observe the signaled value here and execute inline.
+        self.waiting_len.fetch_add(1, Ordering::SeqCst);
         if self.event.signaledValue() < token.0 {
             waiting.push((token.0, callback));
         } else {
+            self.waiting_len.fetch_sub(1, Ordering::SeqCst);
             drop(waiting);
             callback();
         }
     }
     fn run(&self) {
-        self.run_main();
+        let has_main = self.main_len.load(Ordering::SeqCst) != 0;
+        let has_waiting = self.waiting_len.load(Ordering::SeqCst) != 0;
+        if !has_main && !has_waiting {
+            return;
+        }
+        let completed = self.event.signaledValue();
+        if has_main {
+            self.run_main_at(completed);
+        }
+        if !has_waiting {
+            return;
+        }
         let ready: Vec<_> = {
             let mut waiting = self.waiting.lock().unwrap();
-            let completed = self.event.signaledValue();
-            waiting
+            let ready = waiting
                 .extract_if(.., |(token, _)| *token <= completed)
-                .collect()
+                .collect();
+            self.waiting_len.store(waiting.len(), Ordering::SeqCst);
+            ready
         };
         for (_, callback) in ready {
             callback();
@@ -444,11 +477,17 @@ impl Completions {
     /// and a later callback never passes an earlier one, so layer commits stay
     /// in order.
     fn run_main(&self) {
+        if self.main_len.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        self.run_main_at(self.event.signaledValue());
+    }
+    fn run_main_at(&self, completed: u64) {
         let mut main = self.main.lock().unwrap();
-        let completed = self.event.signaledValue();
         while let Some((_, callback)) = main.pop_front_if(|(token, _)| *token <= completed) {
             dispatch2::DispatchQueue::main().exec_async(callback);
         }
+        self.main_len.store(main.len(), Ordering::SeqCst);
     }
 }
 
@@ -457,7 +496,11 @@ impl Completions {
 pub(crate) struct MainNotifier(Arc<Completions>);
 impl MainNotifier {
     pub(crate) fn on_complete(&self, token: Token, callback: Callback) {
-        self.0.main.lock().unwrap().push_back((token.0, callback));
+        {
+            let mut main = self.0.main.lock().unwrap();
+            main.push_back((token.0, callback));
+            self.0.main_len.store(main.len(), Ordering::SeqCst);
+        }
         self.0.run_main();
     }
 }

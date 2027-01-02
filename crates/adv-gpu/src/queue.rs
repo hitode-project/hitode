@@ -222,6 +222,18 @@ impl Device {
     pub fn lost(&self) -> Option<String> {
         self.inner.lost()
     }
+    /// Latest GPU-completed submission token when readable lock-free without
+    /// polling the queue (e.g. Metal's `MTLSharedEvent::signaledValue`).
+    pub fn completed_token(&self) -> Option<Token> {
+        #[cfg(target_vendor = "apple")]
+        {
+            Some(Token(self.inner.completed_token()))
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            None
+        }
+    }
     /// Guards a background shader or pipeline build with a persistent crash
     /// sentinel when `cache_dir` is configured, blocking repeats after a
     /// driver compiler crash on this adapter and driver version.
@@ -245,20 +257,45 @@ pub struct Token(pub u64);
 /// The device's only queue, owned by the GPU owner thread.
 pub struct Queue {
     pub(crate) inner: crate::imp::Queue,
+    pub(crate) last_submitted: Token,
 }
 
 impl Queue {
+    pub(crate) fn new(inner: crate::imp::Queue) -> Self {
+        Self {
+            inner,
+            last_submitted: Token(0),
+        }
+    }
     pub fn device(&self) -> &Device {
         self.inner.device()
     }
+    /// Stage an open encoder so the next [`Queue::encoder`] call appends to
+    /// the same command buffer instead of starting a second submission.
+    pub fn stage_encoder(&mut self, encoder: Encoder) {
+        self.inner.stage_encoder(encoder);
+    }
+    /// Reclaim a staged encoder if no subsequent caller consumed it.
+    pub fn take_staged_encoder(&mut self) -> Option<Encoder> {
+        self.inner.take_staged_encoder()
+    }
+    /// Token assigned to the most recent submission on this queue.
+    pub fn last_submitted_token(&self) -> Token {
+        self.last_submitted
+    }
     /// Begin the next encoder. Only one is open at a time.
     pub fn encoder(&mut self, label: &'static str) -> Encoder {
+        if let Some(encoder) = self.inner.take_staged_encoder() {
+            return encoder;
+        }
         self.inner.encoder(label)
     }
     /// Submit, returning the token that completes when the GPU finishes it.
     /// Never blocks on the GPU.
     pub fn submit(&mut self, encoder: Encoder) -> Result<Token> {
-        self.inner.submit(encoder)
+        let token = self.inner.submit(encoder)?;
+        self.last_submitted = token;
+        Ok(token)
     }
     /// The latest completed token. Retires ring spans and a bounded budget of
     /// deferred destructions up to it. Never blocks.

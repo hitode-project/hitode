@@ -379,6 +379,7 @@ pub(super) enum WorkerItem {
         base_video: Option<(u32, u32)>,
         damage: Region,
         serial: u64,
+        present_seq: u64,
         video: Arc<[crate::frame::VideoPlane]>,
         windows: Arc<[crate::frame::WindowLayer]>,
     },
@@ -556,6 +557,8 @@ pub(super) struct WorkerHandle {
     pub(super) publication: std::cell::Cell<Option<u64>>,
     batch: RefCell<Vec<WorkerItemEntry>>,
     next_facade: AtomicU64,
+    next_present_seq: std::cell::Cell<u64>,
+    last_present_seq: std::cell::Cell<u64>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -578,8 +581,21 @@ impl WorkerHandle {
             publication: std::cell::Cell::new(None),
             batch: RefCell::new(Vec::with_capacity(WORKER_BATCH)),
             next_facade: AtomicU64::new(1),
+            next_present_seq: std::cell::Cell::new(1),
+            last_present_seq: std::cell::Cell::new(0),
             join: Some(join),
         })
+    }
+
+    pub(super) fn next_present_seq(&self) -> u64 {
+        let seq = self.next_present_seq.get();
+        self.next_present_seq.set(seq + 1);
+        self.last_present_seq.set(seq);
+        seq
+    }
+
+    pub(super) fn last_present_seq(&self) -> u64 {
+        self.last_present_seq.get()
     }
 
     pub(super) fn shared(&self) -> Arc<WorkerShared> {
@@ -1298,6 +1314,7 @@ impl WorkerState {
                 base_video,
                 damage,
                 serial,
+                present_seq,
                 video,
                 windows,
             } => {
@@ -1308,6 +1325,7 @@ impl WorkerState {
                     base_video,
                     damage,
                     serial,
+                    present_seq,
                     video,
                     windows,
                 });
@@ -2923,11 +2941,13 @@ impl Gpu {
         video: std::sync::Arc<[crate::frame::VideoPlane]>,
         windows: std::sync::Arc<[crate::frame::WindowLayer]>,
     ) {
+        let present_seq = self.execution.worker.next_present_seq();
         self.execution.worker.push_present(WorkerItem::PresentSwap {
             image: image.clone(),
             base_video: self.base_video.take(),
             damage,
             serial,
+            present_seq,
             video,
             windows,
         });

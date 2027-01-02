@@ -15,7 +15,7 @@ use objc2_foundation::{NSRange, NSString, ns_string};
 use objc2_metal::*;
 use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -58,8 +58,6 @@ struct DeviceState {
     default_depth: Object<dyn MTLDepthStencilState>,
     pipelines: Mutex<pipeline::Pipelines>,
     resolve_pool: Mutex<encode::ResolveScratchPool>,
-    /// True once any `QueryKind::Occlusion` set has been created on this device.
-    occlusion_queries: AtomicBool,
 }
 
 /// Apply a static debug label without allocating an autoreleased `NSString`

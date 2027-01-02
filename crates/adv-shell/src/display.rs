@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -61,6 +61,8 @@ pub(crate) struct Shared {
     pub(crate) damage_hud: display::DamageHud,
     /// Display refreshes the UI's frame clock counted.
     refreshes: AtomicU64,
+    /// True when the display holds a deferred or held frame waiting on a refresh.
+    needs_refresh: AtomicBool,
     feedback: Mutex<FeedbackQueue>,
     wake: WakeEvent,
 }
@@ -206,8 +208,10 @@ impl Ui {
     /// Drop free display buffers (memory pressure, background).
     /// One display refresh passed: a held frame may attach now.
     pub fn refreshed(&self) {
-        self.shared.refreshes.fetch_add(1, Ordering::Relaxed);
-        self.shared.settings.lock().unwrap().poke();
+        self.shared.refreshes.fetch_add(1, Ordering::SeqCst);
+        if self.shared.needs_refresh.load(Ordering::SeqCst) {
+            self.shared.settings.lock().unwrap().poke();
+        }
     }
     pub fn trim(&mut self) {
         let mut m = self.shared.settings.lock().unwrap();
@@ -424,6 +428,7 @@ pub(crate) fn channel_with_cache(
             wake: None,
         }),
         refreshes: AtomicU64::new(0),
+        needs_refresh: AtomicBool::new(false),
         feedback: Mutex::new(FeedbackQueue::default()),
         wake,
     });
@@ -830,11 +835,25 @@ impl frame::Presenter for Presenter {
         // The slot returns to the guest once its last reader completes.
         frame.on_read = slot
             .map(|slot| Box::new(move |token| slot.ingested(token)) as Box<dyn FnOnce(_) + Send>);
-        self.display
-            .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
+        let refresh = self.shared.refreshes.load(Ordering::SeqCst);
+        self.display.refreshed(refresh);
         if let Err(e) = self.display.present(queue, frame) {
             self.shared
                 .send(Err(format!("display present: {}", e.error)));
+        }
+        let needs = self.display.needs_refresh();
+        self.shared.needs_refresh.store(needs, Ordering::SeqCst);
+        if needs {
+            let latest = self.shared.refreshes.load(Ordering::SeqCst);
+            if latest != refresh {
+                self.display.refreshed(latest);
+                if let Err(e) = self.display.service(queue) {
+                    self.shared.send(Err(format!("display service: {e}")));
+                }
+                self.shared
+                    .needs_refresh
+                    .store(self.display.needs_refresh(), Ordering::SeqCst);
+            }
         }
         self.feedback();
     }
@@ -847,20 +866,34 @@ impl frame::Presenter for Presenter {
                 self.display.set_waker(Arc::new(move || w.poke()));
             }
         }
+        let refresh = self.shared.refreshes.load(Ordering::SeqCst);
         let result = if wake.is_some() {
             self.update(queue)
         } else {
             Ok(())
         }
         .and_then(|()| {
-            self.display
-                .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
+            self.display.refreshed(refresh);
             self.display
                 .service(queue)
                 .map_err(|e| format!("display service: {e}"))
         });
         if let Err(e) = result {
             self.shared.send(Err(e));
+        }
+        let needs = self.display.needs_refresh();
+        self.shared.needs_refresh.store(needs, Ordering::SeqCst);
+        if needs {
+            let latest = self.shared.refreshes.load(Ordering::SeqCst);
+            if latest != refresh {
+                self.display.refreshed(latest);
+                if let Err(e) = self.display.service(queue) {
+                    self.shared.send(Err(format!("display service: {e}")));
+                }
+                self.shared
+                    .needs_refresh
+                    .store(self.display.needs_refresh(), Ordering::SeqCst);
+            }
         }
         for reply in wake.map_or_else(Vec::new, |w| w.captures()) {
             self.display.capture(
@@ -908,6 +941,7 @@ mod tests {
                 wake: None,
             }),
             refreshes: AtomicU64::new(0),
+            needs_refresh: AtomicBool::new(false),
             feedback: Mutex::new(FeedbackQueue::default()),
             wake: WakeEvent::new().unwrap(),
         })

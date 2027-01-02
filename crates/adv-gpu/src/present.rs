@@ -465,6 +465,7 @@ impl Queue {
             self.inner
                 .submit_present(encoder, &buffers.collect::<Vec<_>>())?
         };
+        self.last_submitted = token;
         let mut fence = fence.map(|inner| Fence { inner });
         let last = images.len().saturating_sub(1);
         for (n, image) in images.iter_mut().enumerate() {

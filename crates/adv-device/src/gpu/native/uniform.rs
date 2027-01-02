@@ -16,13 +16,45 @@ use std::{
 };
 
 pub(super) const PAGE_BYTES: u64 = 8 << 20;
+const MAX_IDLE_BYTES: u64 = 32 << 20;
 
 struct Block {
     buffer: Buffer,
     offset: u64,
 }
 
-type Free = Mutex<[Vec<Block>; u32::BITS as usize + 1]>;
+struct FreePool {
+    classes: [Vec<Block>; u32::BITS as usize + 1],
+    idle_bytes: u64,
+}
+
+impl FreePool {
+    fn new() -> Self {
+        Self {
+            classes: std::array::from_fn(|_| Vec::new()),
+            idle_bytes: 0,
+        }
+    }
+
+    fn pop(&mut self, class: usize) -> Option<Block> {
+        let block = self.classes[class].pop()?;
+        let bytes = 1u64.checked_shl(class as u32).unwrap_or(u64::MAX);
+        self.idle_bytes = self.idle_bytes.saturating_sub(bytes);
+        Some(block)
+    }
+
+    fn release(&mut self, class: usize, block: Block) {
+        let bytes = 1u64.checked_shl(class as u32).unwrap_or(u64::MAX);
+        if self.idle_bytes.saturating_add(bytes) <= MAX_IDLE_BYTES {
+            self.idle_bytes += bytes;
+            self.classes[class].push(block);
+        }
+        // Dropping `block` when over budget releases its `Buffer` ref so
+        // excess upload pages reclaim once all leases on them complete.
+    }
+}
+
+type Free = Mutex<FreePool>;
 
 pub(super) struct Pool {
     free: Arc<Free>,
@@ -32,7 +64,7 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn new(buffer: Buffer, offset: u64) -> Self {
         Self {
-            free: Arc::new(Mutex::new(std::array::from_fn(|_| Vec::new()))),
+            free: Arc::new(Mutex::new(FreePool::new())),
             page: std::cell::RefCell::new(Block { buffer, offset }),
         }
     }
@@ -50,7 +82,7 @@ impl Pool {
             .max(16);
         let size_class = u64::from(size.max(align)).next_power_of_two();
         let class = size_class.trailing_zeros() as usize;
-        let block = self.free.lock().unwrap()[class].pop();
+        let block = self.free.lock().unwrap().pop(class);
         let block = match block {
             Some(block) => block,
             None => {
@@ -98,7 +130,9 @@ struct Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.free.lock().unwrap()[self.class].push(self.block.take().unwrap());
+        if let Some(block) = self.block.take() {
+            self.free.lock().unwrap().release(self.class, block);
+        }
     }
 }
 
@@ -276,5 +310,36 @@ impl Gpu {
             range: block.offset..end,
             allocation: Arc::new(allocation),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_pool_bounds_retained_idle_bytes() {
+        let gpu = super::super::resources::tests::executor();
+        let mut live = Vec::new();
+        // Allocate more than MAX_IDLE_BYTES concurrently so every block is fresh.
+        let count = (MAX_IDLE_BYTES / (1 << 20)) as usize + 8;
+        for _ in 0..count {
+            live.push(
+                gpu.uniform_window(1 << 20, |out| {
+                    out[0] = 1;
+                    Ok::<_, Error>(())
+                })
+                .unwrap(),
+            );
+        }
+        drop(live);
+        let free = gpu.execution.uniforms.free.lock().unwrap();
+        assert!(
+            free.idle_bytes <= MAX_IDLE_BYTES,
+            "idle bytes {} exceeded cap {}",
+            free.idle_bytes,
+            MAX_IDLE_BYTES
+        );
+        assert_eq!(free.idle_bytes, MAX_IDLE_BYTES);
     }
 }

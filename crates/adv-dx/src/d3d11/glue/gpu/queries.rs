@@ -6,29 +6,53 @@ use adv_gpu::queue::QueryKind;
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
-pub(super) struct SharedCompletion {
-    receiver: RefCell<Option<std::sync::mpsc::Receiver<()>>>,
+pub(super) enum SharedCompletion {
+    Channel(RefCell<Option<std::sync::mpsc::Receiver<()>>>),
+    Present {
+        seq: u64,
+        done: std::cell::Cell<bool>,
+    },
 }
 
 impl SharedCompletion {
     pub(super) fn new(receiver: std::sync::mpsc::Receiver<()>) -> Self {
-        Self {
-            receiver: RefCell::new(Some(receiver)),
+        Self::Channel(RefCell::new(Some(receiver)))
+    }
+
+    pub(super) fn present(seq: u64) -> Self {
+        Self::Present {
+            seq,
+            done: std::cell::Cell::new(false),
         }
     }
 
-    pub(super) fn poll(&self) -> Result<bool, Error> {
-        let mut guard = self.receiver.borrow_mut();
-        let Some(rx) = guard.as_ref() else {
-            return Ok(true);
-        };
-        match rx.try_recv() {
-            Ok(()) => {
-                *guard = None;
-                Ok(true)
+    pub(super) fn poll(&self, gpu: &Gpu) -> Result<bool, Error> {
+        match self {
+            Self::Channel(receiver) => {
+                let mut guard = receiver.borrow_mut();
+                let Some(rx) = guard.as_ref() else {
+                    return Ok(true);
+                };
+                match rx.try_recv() {
+                    Ok(()) => {
+                        *guard = None;
+                        Ok(true)
+                    }
+                    Err(TryRecvError::Empty) => Ok(false),
+                    Err(TryRecvError::Disconnected) => Err(Error::Device),
+                }
             }
-            Err(TryRecvError::Empty) => Ok(false),
-            Err(TryRecvError::Disconnected) => Err(Error::Device),
+            Self::Present { seq, done } => {
+                if done.get() {
+                    return Ok(true);
+                }
+                if gpu.present_completed(*seq)? {
+                    done.set(true);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
         }
     }
 }
@@ -395,7 +419,7 @@ pub(in crate::d3d11::glue) fn get_data_args(
             Some(DeferredQuery::Submitted(_)) | None => (),
         }
         if let Some(DeferredQuery::Submitted(completion)) = exec.deferred_queries.get(&id) {
-            if !completion.poll()? {
+            if !completion.poll(&exec.gpu)? {
                 return Ok((1, None));
             }
             exec.deferred_queries.remove(&id);

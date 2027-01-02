@@ -363,6 +363,31 @@ impl Gpu {
     pub fn count_readback(&self, bytes: u64) {
         self.stream.0.borrow().count_readback(bytes);
     }
+    /// Sequence number assigned to the most recently queued `PresentSwap`.
+    pub fn last_present_seq(&self) -> u64 {
+        self.execution.worker.last_present_seq()
+    }
+    /// Whether the GPU submission carrying `present_seq` has completed.
+    pub fn present_completed(&self, seq: u64) -> Result<bool, Error> {
+        self.check()?;
+        let gate = self.stream.0.borrow();
+        if gate.consumer_closed() {
+            return Err(Error::Device("GPU owner stopped".into()));
+        }
+        let Some(token) = gate.present_token(seq) else {
+            return Ok(false);
+        };
+        if let Some(completed) = self.device.completed_token() {
+            return Ok(completed.0 >= token);
+        }
+        if gate.completed() >= token {
+            return Ok(true);
+        }
+        if let Some(wake) = &self.execution.owner.wake {
+            wake.poke();
+        }
+        Ok(false)
+    }
     /// Device loss or per-facade worker error, as reported by `"adv-gfx-worker"` or `"GPU owner"`.
     pub fn check(&self) -> Result<(), Error> {
         if let Some(failure) = self.execution.owner.failure.get() {

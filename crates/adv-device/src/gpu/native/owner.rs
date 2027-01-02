@@ -124,6 +124,7 @@ struct State {
     predicate_pipeline: Option<adv_gpu::ComputePipeline>,
     expansion: super::expand::Ring,
     uniforms: Vec<super::UniformWindow>,
+    uniform_retire: VecDeque<(Token, Vec<super::UniformWindow>)>,
     timestamp_pipeline: Option<adv_gpu::ComputePipeline>,
     depths: Vec<std::sync::Weak<backing::DepthBuffer>>,
     run: Run,
@@ -220,6 +221,7 @@ impl State {
             predicate_pipeline: None,
             expansion: super::expand::Ring::default(),
             uniforms: Vec::new(),
+            uniform_retire: VecDeque::new(),
             timestamp_pipeline: None,
             depths: Vec::new(),
             run: Run::default(),
@@ -243,6 +245,7 @@ impl State {
         &mut self,
         image: &Image,
     ) -> adv_gpu::Result<(adv_gpu::Image, adv_gpu::ImageView, u32)> {
+        let mut serviced = false;
         let mut blocked = false;
         loop {
             if blocked {
@@ -259,6 +262,13 @@ impl State {
             );
             match result {
                 Err(adv_gpu::Error::Busy) => {
+                    // Drain freshly released compositor surfaces before
+                    // splitting the current command buffer or sleeping.
+                    if !serviced {
+                        serviced = true;
+                        self.presenter.service(&mut self.queue, Some(&self.wake));
+                        continue;
+                    }
                     if blocked && !self.wake.wait() {
                         return Err(adv_gpu::Error::DeviceLost(
                             "execution closed during swap acquisition".into(),
@@ -283,6 +293,13 @@ impl State {
             .is_some_and(|(token, _)| *token <= completed)
         {
             self.uploads.pop_front();
+        }
+        while self
+            .uniform_retire
+            .front()
+            .is_some_and(|(token, _)| *token <= completed)
+        {
+            self.uniform_retire.pop_front();
         }
         if completed > self.completed {
             self.completed = completed;
@@ -416,7 +433,10 @@ impl State {
             )
         };
         let first_cmd = &self.chunks[chunk].commands[at];
-        if !matches!(first_cmd, Command::DrawModern(..)) && !is_clear(first_cmd) {
+        let starts_modern = matches!(first_cmd, Command::DrawModern(..))
+            || is_clear(first_cmd)
+            || matches!(first_cmd, Command::ModernTransfer(t) if is_hoistable(t));
+        if !starts_modern {
             return false;
         }
         while let Some(next) = consumer.try_next() {
@@ -431,15 +451,12 @@ impl State {
         };
         let mut scan = step_next(&self.chunks, self.cursor);
         let mut leading_ops = smallvec::SmallVec::<[(usize, usize); 16]>::new();
-        let mut any_leading_clear = false;
         while scan.0 < self.chunks.len() {
             let cmd = &self.chunks[scan.0].commands[scan.1];
             if is_clear(cmd) && leading_ops.len() < MAX_PENDING_TRANSFERS {
-                any_leading_clear = true;
                 leading_ops.push(scan);
                 scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
-            } else if any_leading_clear
-                && leading_ops.len() < MAX_PENDING_TRANSFERS
+            } else if leading_ops.len() < MAX_PENDING_TRANSFERS
                 && let Command::ModernTransfer(transfer) = cmd
                 && is_hoistable(transfer)
             {
@@ -572,6 +589,7 @@ impl State {
             match &self.chunks[scan.0].commands[scan.1] {
                 Command::DrawModern(render, next_pipeline) => {
                     if !pass::modern_draws_compatible(first, first_pipeline, render, next_pipeline)
+                        || !clears.covers_draw(&render.draw)
                     {
                         break;
                     }
@@ -747,7 +765,7 @@ impl State {
                 self.modern_passes.push((0, true));
                 let size = view.size();
                 drop(
-                    encoder.render_pass(&RenderPassDesc {
+                    encoder.render_pass_no_occlusion(&RenderPassDesc {
                         colors: [ColorAttachment {
                             view: &view,
                             load: Load::Clear(value),
@@ -777,7 +795,7 @@ impl State {
                 #[cfg(test)]
                 self.modern_passes.push((0, true));
                 let size = view.size();
-                drop(encoder.render_pass(&RenderPassDesc {
+                drop(encoder.render_pass_no_occlusion(&RenderPassDesc {
                     colors: Default::default(),
                     depth_stencil: Some(DepthAttachment {
                         view: &view,
@@ -1049,6 +1067,7 @@ impl State {
                 base_video,
                 damage,
                 serial,
+                present_seq,
                 video,
                 windows,
             } => {
@@ -1062,29 +1081,75 @@ impl State {
                     SwapImage::Presentable(image) => Some(image),
                     _ => None,
                 };
-                let ready = self.submit(presentable)?;
-                if let Storage::Swap(backing) = &image.storage {
-                    backing
-                        .owner
-                        .lock()
-                        .unwrap()
-                        .presented(&swap, &damage, serial);
-                }
-                self.presenter.present(
-                    &mut self.queue,
-                    Frame {
-                        serial,
-                        base: Base::Gpu {
-                            image: swap,
-                            base_video,
-                            damage,
-                            ready,
+                if presentable.is_some() {
+                    let ready = self.submit(presentable)?;
+                    self.wake.record_present_token(present_seq, ready);
+                    if let Storage::Swap(backing) = &image.storage {
+                        backing
+                            .owner
+                            .lock()
+                            .unwrap()
+                            .presented(&swap, &damage, serial);
+                    }
+                    self.presenter.present(
+                        &mut self.queue,
+                        Frame {
+                            serial,
+                            base: Base::Gpu {
+                                image: swap,
+                                base_video,
+                                damage,
+                                ready,
+                            },
+                            video,
+                            windows,
+                            published_at: Instant::now(),
                         },
-                        video,
-                        windows,
-                        published_at: Instant::now(),
-                    },
-                );
+                    );
+                } else {
+                    // Private swap images are sampled by display stages on the same
+                    // queue. Stage the open encoder so display passes submit in the
+                    // same command buffer (1 submit per frame instead of 2).
+                    if let Some(encoder) = self.encoder.take() {
+                        self.queue.stage_encoder(encoder);
+                    }
+                    if let Storage::Swap(backing) = &image.storage {
+                        backing
+                            .owner
+                            .lock()
+                            .unwrap()
+                            .presented(&swap, &damage, serial);
+                    }
+                    let prev_token = self.queue.last_submitted_token();
+                    self.presenter.present(
+                        &mut self.queue,
+                        Frame {
+                            serial,
+                            base: Base::Gpu {
+                                image: swap,
+                                base_video,
+                                damage,
+                                ready: Token(0),
+                            },
+                            video,
+                            windows,
+                            published_at: Instant::now(),
+                        },
+                    );
+                    let ready = if let Some(encoder) = self.queue.take_staged_encoder() {
+                        self.encoder = Some(encoder);
+                        self.submit(None)?
+                    } else {
+                        let submitted = self.queue.last_submitted_token();
+                        if submitted > prev_token {
+                            self.finish_submit(submitted);
+                            submitted
+                        } else {
+                            self.submit(None)?
+                        }
+                    };
+                    self.wake.record_present_token(present_seq, ready);
+                }
                 self.end_frame();
                 if let Some(worker) = &self.worker {
                     worker.retire_frame();
@@ -1097,9 +1162,13 @@ impl State {
                 serial,
             } => {
                 self.expansion.begin_frame();
-                if self.encoder.is_some() {
-                    self.submit(None)?;
-                }
+                let had_encoder = if let Some(encoder) = self.encoder.take() {
+                    self.queue.stage_encoder(encoder);
+                    true
+                } else {
+                    false
+                };
+                let prev_token = self.queue.last_submitted_token();
                 self.presenter.present(
                     &mut self.queue,
                     Frame {
@@ -1110,6 +1179,17 @@ impl State {
                         published_at: Instant::now(),
                     },
                 );
+                if let Some(encoder) = self.queue.take_staged_encoder() {
+                    self.encoder = Some(encoder);
+                    self.submit(None)?;
+                } else if had_encoder {
+                    let submitted = self.queue.last_submitted_token();
+                    if submitted > prev_token {
+                        self.finish_submit(submitted);
+                    } else {
+                        self.submit(None)?;
+                    }
+                }
                 self.end_frame();
                 if let Some(worker) = &self.worker {
                     worker.retire_frame();
@@ -1267,6 +1347,19 @@ impl State {
                 .is_some_and(|depth| depth.owner.lock().unwrap().end_frame())
         });
     }
+    fn finish_submit(&mut self, token: Token) {
+        self.last_submitted = token;
+        #[cfg(feature = "graphics-counters")]
+        self.wake.submitted();
+        for (pending, _) in self.uploads.iter_mut().rev().take(self.pending_uploads) {
+            *pending = token;
+        }
+        self.pending_uploads = 0;
+        if !self.uniforms.is_empty() {
+            let windows = std::mem::take(&mut self.uniforms);
+            self.uniform_retire.push_back((token, windows));
+        }
+    }
     fn submit(&mut self, image: Option<&mut adv_gpu::PresentImage>) -> adv_gpu::Result<Token> {
         let encoder = self
             .encoder
@@ -1277,18 +1370,7 @@ impl State {
         } else {
             self.queue.submit(encoder)?
         };
-        self.last_submitted = token;
-        #[cfg(feature = "graphics-counters")]
-        self.wake.submitted();
-        for (pending, _) in self.uploads.iter_mut().rev().take(self.pending_uploads) {
-            *pending = token;
-        }
-        self.pending_uploads = 0;
-        if !self.uniforms.is_empty() {
-            let windows = std::mem::take(&mut self.uniforms);
-            self.queue
-                .on_complete(token, Box::new(move || drop(windows)));
-        }
+        self.finish_submit(token);
         Ok(token)
     }
     fn render(&mut self, run: &Run) -> adv_gpu::Result<()> {
@@ -1371,7 +1453,11 @@ impl State {
                     .as_ref()
                     .is_some_and(|d| d.desc().usage.contains(adv_gpu::resource::Usage::TRANSIENT)),
             });
-            let mut pass = self.encoder.as_mut().unwrap().render_pass(&desc);
+            let mut pass = self
+                .encoder
+                .as_mut()
+                .unwrap()
+                .render_pass_no_occlusion(&desc);
             let mut viewport = None;
             let mut scissor = None;
             let mut stencil = None;
@@ -1766,6 +1852,7 @@ pub(super) mod tests {
             base_video: None,
             damage,
             serial,
+            present_seq: 0,
             video: Arc::from([]),
             windows: Arc::from([]),
         }
@@ -3255,6 +3342,7 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) color:vec4<f32
         let red = make_upload([1.0, 0.0, 0.0, 1.0]);
         let green = make_upload([0.0, 1.0, 0.0, 1.0]);
         let blue = make_upload([0.0, 0.0, 1.0, 1.0]);
+        let cyan = make_upload([0.0, 1.0, 1.0, 1.0]);
         let ubo_a = make_ubo();
         let ubo_b = make_ubo();
 
@@ -3322,13 +3410,116 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) color:vec4<f32
         )));
         h.producer.push(Command::DrawModern(
             make_draw(&ubo_a, rect(2, 0, 2, 4)),
-            pipeline,
+            pipeline.clone(),
         ));
         h.producer.flush_chunk();
         h.drain();
         assert_eq!(h.state.modern_passes, vec![(1, false), (1, false)]);
-        let pixels = h.read(&fixed(target_img));
+        let pixels = h.read(&fixed(target_img.clone()));
         assert_eq!(&pixels[0..4], &[0, 0, 255, 255]); // Draw1 still saw red
         assert_eq!(&pixels[8..12], &[255, 0, 0, 255]); // Draw2 saw blue
+
+        // 3) Leading transfer WITHOUT a leading clear followed by 2 compatible draws
+        //    must hoist the transfer and batch both draws into one pass.
+        h.state.modern_passes.clear();
+        h.producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::CopyBuffer {
+                source: modern::BufferRange {
+                    buffer: cyan,
+                    range: 0..16,
+                },
+                destination: ubo_a.clone(),
+                offset: 0,
+            },
+        )));
+        h.producer.push(Command::DrawModern(
+            make_draw(&ubo_a, rect(0, 0, 2, 4)),
+            pipeline.clone(),
+        ));
+        h.producer.push(Command::DrawModern(
+            make_draw(&ubo_b, rect(2, 0, 2, 4)),
+            pipeline.clone(),
+        ));
+        h.producer.flush_chunk();
+        h.drain();
+        assert_eq!(h.state.modern_passes, vec![(2, false)]);
+        let pixels = h.read(&fixed(target_img.clone()));
+        assert_eq!(&pixels[0..4], &[255, 255, 0, 255]); // cyan in BGRA
+        assert_eq!(&pixels[8..12], &[0, 255, 0, 255]); // green in BGRA
+
+        // 4) Partial clear fuses into a following draw whose scissor fits inside it,
+        //    preserving pixels outside the partial clear area.
+        h.state.modern_passes.clear();
+        h.producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::ClearColor {
+                view: target_img.view().clone(),
+                value: [1.0, 1.0, 1.0, 1.0],
+                area: Some(rect(0, 0, 2, 4)),
+            },
+        )));
+        h.producer.push(Command::DrawModern(
+            make_draw(&ubo_a, rect(0, 0, 1, 4)),
+            pipeline,
+        ));
+        h.producer.flush_chunk();
+        h.drain();
+        assert_eq!(h.state.modern_passes, vec![(1, true)]);
+        let pixels = h.read(&fixed(target_img));
+        assert_eq!(&pixels[0..4], &[255, 255, 0, 255]); // x=0 drawn cyan
+        assert_eq!(&pixels[4..8], &[255, 255, 255, 255]); // x=1 cleared white
+        assert_eq!(&pixels[8..12], &[0, 255, 0, 255]); // x=2 preserved green
+    }
+
+    #[test]
+    fn private_swap_present_merges_display_pass_into_single_submission() {
+        struct ComposingPresenter {
+            submissions: Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl Presenter for ComposingPresenter {
+            fn presentable(&self, _: u32, _: u32) -> bool {
+                false
+            }
+            fn present(&mut self, queue: &mut Queue, _frame: Frame) {
+                let encoder = queue.encoder("display stage");
+                let _ = queue.submit(encoder).unwrap();
+                self.submissions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            fn service(&mut self, _: &mut Queue, _: Option<&Waker>) {}
+        }
+
+        let (device, queue) = open();
+        let submissions = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut h = Harness::new(device, queue);
+        h.state.presenter = Box::new(ComposingPresenter {
+            submissions: submissions.clone(),
+        });
+        let swap = Image {
+            storage: Storage::Swap(Arc::new(backing::Swap::new((4, 4)))),
+            alpha: AlphaMode::Stored,
+        };
+        let gate = h.producer.gate();
+        let before = h.state.queue.last_submitted_token();
+        h.producer.push(color(&swap));
+        h.producer
+            .push(clear(rect(0, 0, 4, 4), [0.25, 0.5, 0.75, 1.0]));
+        h.producer.push(Command::PresentSwap {
+            image: swap,
+            base_video: None,
+            damage: crate::frame::Region::whole((4, 4)),
+            serial: 1,
+            present_seq: 1,
+            video: Arc::from([]),
+            windows: Arc::from([]),
+        });
+        h.drain();
+        let after = h.state.queue.last_submitted_token();
+        assert_eq!(submissions.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "guest rendering and display stage must share one submission"
+        );
+        assert_eq!(gate.present_token(1), Some(after.0));
     }
 }

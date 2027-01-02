@@ -329,8 +329,9 @@ impl Compositor for LayerCompositor {
         // WindowServer provides no push notification when an IOSurface leaves
         // scanout. When multiple committed surfaces are still held (pool
         // pressure), recheck with fast adaptive backoff (1 ms -> 2 ms -> 4 ms);
-        // when only one surface is retiring in the triple-buffered pool, use a
-        // single 16 ms vsync-cadence recheck so steady 60 fps avoids timer churn.
+        // when only one surface is retiring in the triple-buffered pool, active
+        // frames already drain it in `Display::plan()`, so use a coarse 100 ms
+        // idle-reclaim timer to avoid redundant per-frame main-queue timers.
         let committed_in_use = self
             .retired
             .iter()
@@ -368,7 +369,7 @@ impl LayerCompositor {
             self.recheck_step = self.recheck_step.saturating_add(1).min(2);
             delay
         } else {
-            16_000_000
+            100_000_000
         };
         let shared = Arc::downgrade(&self.shared);
         // Adaptive 1 ms -> 2 ms -> 4 ms recheck catches scanout release quickly

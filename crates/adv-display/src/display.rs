@@ -1914,25 +1914,26 @@ impl Display {
                 };
             for (area, load, pass_tiles) in pass_slices {
                 let has_ts = queries_active && statistics.passes < TIMED_PASSES;
-                let mut pass = encoder
-                    .as_mut()
-                    .unwrap()
-                    .render_pass(&adv_gpu::RenderPassDesc {
-                        colors: [adv_gpu::encode::ColorAttachment {
-                            view: destination.view(),
-                            load,
-                            store: adv_gpu::encode::Store::Store,
-                            resolve: None,
-                        }]
-                        .into_iter()
-                        .collect(),
-                        depth_stencil: None,
-                        area,
-                        timestamps: has_ts
-                            .then(|| self.queries.as_ref().map(|q| (q, statistics.passes * 2)))
-                            .flatten(),
-                        label: "display target",
-                    });
+                let mut pass =
+                    encoder
+                        .as_mut()
+                        .unwrap()
+                        .render_pass_no_occlusion(&adv_gpu::RenderPassDesc {
+                            colors: [adv_gpu::encode::ColorAttachment {
+                                view: destination.view(),
+                                load,
+                                store: adv_gpu::encode::Store::Store,
+                                resolve: None,
+                            }]
+                            .into_iter()
+                            .collect(),
+                            depth_stencil: None,
+                            area,
+                            timestamps: has_ts
+                                .then(|| self.queries.as_ref().map(|q| (q, statistics.passes * 2)))
+                                .flatten(),
+                            label: "display target",
+                        });
                 match stage {
                     Stage::Ingest { .. } if !matches!(frame.base, Base::Software { .. }) => {
                         self.compose(&mut pass, &destination, &frame.base, &[], pass_tiles)?;

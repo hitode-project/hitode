@@ -219,8 +219,7 @@ impl Encoder {
         desc: &RenderPassDesc<'_>,
         slots: u8,
     ) -> crate::RenderPass<'e> {
-        let occlusion = self.device.0.occlusion_queries.load(Ordering::Acquire);
-        self.render_pass_with_occlusion(desc, slots, occlusion)
+        self.render_pass_with_occlusion(desc, slots, true)
     }
     pub(crate) fn render_pass_with_occlusion<'e>(
         &'e mut self,
@@ -228,7 +227,7 @@ impl Encoder {
         slots: u8,
         occlusion: bool,
     ) -> crate::RenderPass<'e> {
-        let needs_visibility = occlusion && self.device.0.occlusion_queries.load(Ordering::Acquire);
+        let needs_visibility = occlusion;
         let d = MTLRenderPassDescriptor::new();
         let mut size = desc
             .colors

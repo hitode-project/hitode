@@ -250,9 +250,37 @@ pub(super) struct ModernClears {
     pub colors: [Option<[f64; 4]>; adv_gpu::pipeline::MAX_COLOR_TARGETS],
     pub depth: Option<f32>,
     pub stencil: Option<u32>,
+    pub area: Option<Rect>,
 }
 
 impl ModernClears {
+    fn accept_area(&mut self, draw: &super::modern::ModernDraw, clear_area: Rect) -> bool {
+        if clear_area != draw.area {
+            let dense_slots = draw
+                .color_slots
+                .is_none_or(|slots| slots == ((1u16 << draw.colors.len()) - 1) as u8);
+            if !dense_slots
+                || !contains(draw.area, clear_area)
+                || !contains(clear_area, modern_scissor(draw.viewport, draw.scissor))
+            {
+                return false;
+            }
+        }
+        if let Some(existing) = self.area {
+            existing == clear_area
+        } else {
+            self.area = Some(clear_area);
+            true
+        }
+    }
+
+    pub(super) fn covers_draw(&self, draw: &super::modern::ModernDraw) -> bool {
+        self.area.is_none_or(|clear_area| {
+            clear_area == draw.area
+                || contains(clear_area, modern_scissor(draw.viewport, draw.scissor))
+        })
+    }
+
     pub(super) fn try_fuse(
         &mut self,
         draw: &super::modern::ModernDraw,
@@ -268,20 +296,25 @@ impl ModernClears {
                     w: size.width,
                     h: size.height,
                 });
-                if clear_area != draw.area {
-                    return false;
-                }
                 let mut matched = false;
                 for (slot, color) in draw.colors.iter().enumerate() {
                     if color.view.same_view(view) {
                         if color.load != Load::Load {
                             return false;
                         }
-                        self.colors[slot] = Some(*value);
                         matched = true;
+                        let _ = slot;
                     }
                 }
-                matched
+                if !matched || !self.accept_area(draw, clear_area) {
+                    return false;
+                }
+                for (slot, color) in draw.colors.iter().enumerate() {
+                    if color.view.same_view(view) {
+                        self.colors[slot] = Some(*value);
+                    }
+                }
+                true
             }
             ModernTransfer::ClearDepth {
                 view,
@@ -302,19 +335,19 @@ impl ModernClears {
                     w: size.width,
                     h: size.height,
                 });
-                if clear_area != draw.area {
+                if depth.is_some() && target.depth.0 != Load::Load {
+                    return false;
+                }
+                if stencil.is_some() && target.stencil.0 != Load::Load {
+                    return false;
+                }
+                if !self.accept_area(draw, clear_area) {
                     return false;
                 }
                 if let Some(value) = depth {
-                    if target.depth.0 != Load::Load {
-                        return false;
-                    }
                     self.depth = Some(*value);
                 }
                 if let Some(value) = stencil {
-                    if target.stencil.0 != Load::Load {
-                        return false;
-                    }
                     self.stencil = Some(*value);
                 }
                 true
@@ -452,7 +485,7 @@ pub(super) fn modern_attachments<'a>(
                 read_only: depth_read_only.unwrap_or(depth.read_only),
             }
         }),
-        area: draw.area,
+        area: clears.and_then(|c| c.area).unwrap_or(draw.area),
         timestamps: None,
         label: "guest modern pass",
     }

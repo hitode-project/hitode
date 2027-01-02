@@ -191,6 +191,7 @@ pub(crate) enum Command {
         base_video: Option<(u32, u32)>,
         damage: crate::frame::Region,
         serial: u64,
+        present_seq: u64,
         video: Arc<[crate::frame::VideoPlane]>,
         windows: Arc<[crate::frame::WindowLayer]>,
     },
@@ -227,6 +228,41 @@ struct State {
 }
 
 #[derive(Default)]
+struct PresentTokens {
+    ring: VecDeque<(u64, u64)>,
+    last_seq: u64,
+    evicted_max_token: u64,
+}
+
+impl PresentTokens {
+    fn record(&mut self, seq: u64, token: u64) {
+        if seq == 0 {
+            return;
+        }
+        self.last_seq = self.last_seq.max(seq);
+        if self.ring.len() == 16
+            && let Some((_, old_token)) = self.ring.pop_front()
+        {
+            self.evicted_max_token = self.evicted_max_token.max(old_token);
+        }
+        self.ring.push_back((seq, token));
+    }
+
+    fn token(&self, seq: u64) -> Option<u64> {
+        if seq == 0 {
+            return Some(0);
+        }
+        if seq > self.last_seq {
+            return None;
+        }
+        if let Some(&(_, token)) = self.ring.iter().find(|&&(s, _)| s == seq) {
+            return Some(token);
+        }
+        Some(self.evicted_max_token)
+    }
+}
+
+#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     work: Condvar,
@@ -235,6 +271,7 @@ struct Shared {
     retired: Condvar,
     completed: std::sync::atomic::AtomicU64,
     retired_epoch: std::sync::atomic::AtomicU64,
+    present_tokens: Mutex<PresentTokens>,
     #[cfg(feature = "graphics-counters")]
     traffic: Traffic,
     #[cfg(feature = "test-support")]
@@ -279,6 +316,14 @@ impl Waker {
             .traffic
             .submissions
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_present_token(&self, seq: u64, token: adv_gpu::Token) {
+        self.shared
+            .present_tokens
+            .lock()
+            .unwrap()
+            .record(seq, token.0);
     }
 
     pub fn poke(&self) {
@@ -694,6 +739,9 @@ impl Gate {
 
     pub fn completed(&self) -> u64 {
         self.0.completed.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn present_token(&self, seq: u64) -> Option<u64> {
+        self.0.present_tokens.lock().unwrap().token(seq)
     }
     pub fn retired_epoch(&self) -> u64 {
         self.0

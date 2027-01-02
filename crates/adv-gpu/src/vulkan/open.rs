@@ -1377,7 +1377,7 @@ impl Device {
                 inner: Device(context),
             };
             let queue = Queue::new(device.clone())?;
-            Ok((device, crate::Queue { inner: queue }))
+            Ok((device, crate::Queue::new(queue)))
         }
     }
 }

@@ -164,6 +164,15 @@ impl Encoder {
     pub fn render_pass<'e>(&'e mut self, desc: &RenderPassDesc<'_>) -> RenderPass<'e> {
         self.render_pass_slots(desc, crate::pipeline::dense_color_slots(desc.colors.len()))
     }
+    /// Begin a render pass that never issues occlusion queries, skipping Metal
+    /// visibility buffer attachment.
+    pub fn render_pass_no_occlusion<'e>(&'e mut self, desc: &RenderPassDesc<'_>) -> RenderPass<'e> {
+        let slots = crate::pipeline::dense_color_slots(desc.colors.len());
+        #[cfg(target_vendor = "apple")]
+        return self.inner.render_pass_with_occlusion(desc, slots, false);
+        #[cfg(not(target_vendor = "apple"))]
+        self.inner.render_pass(desc, slots, 0)
+    }
     /// Color attachments in ascending order of the set bits in `slots`.
     pub fn render_pass_slots<'e>(
         &'e mut self,
