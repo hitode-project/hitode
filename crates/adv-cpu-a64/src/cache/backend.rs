@@ -1,6 +1,22 @@
 //! Executable view ownership and platform preparation boundary.
 use std::ptr::NonNull;
 
+/// Classifies whether a pool mapping failure may succeed at a smaller tier or
+/// is fatal for the current preparation attempt (e.g. debugger absent/detached).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum MapError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl MapError {
+    pub(super) fn into_string(self) -> String {
+        match self {
+            Self::Retryable(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
 pub(super) struct Mapping {
     pub write: NonNull<u8>,
     pub exec: NonNull<u8>,
@@ -8,7 +24,7 @@ pub(super) struct Mapping {
 }
 
 impl Mapping {
-    pub fn new(len: usize) -> Result<Self, String> {
+    pub fn new(len: usize) -> Result<Self, MapError> {
         let (write, exec) = os::map(len)?;
         Ok(Self { write, exec, len })
     }
@@ -189,17 +205,20 @@ unsafe fn clean_and_invalidate(write: *const u8, exec: *const u8, ranges: &[(usi
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod os {
+    use super::MapError;
     use std::ptr::NonNull;
 
-    pub fn map(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), String> {
-        let backing = adv_cpu_core::dual_view::Backing::new(c"adv-a64-code", len)?;
+    pub fn map(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), MapError> {
+        let backing = adv_cpu_core::dual_view::Backing::new(c"adv-a64-code", len)
+            .map_err(MapError::Retryable)?;
         // SAFETY: independent views, released together by Mapping after all users.
-        let write = unsafe { backing.map(None, libc::PROT_READ | libc::PROT_WRITE)? };
+        let write = unsafe { backing.map(None, libc::PROT_READ | libc::PROT_WRITE) }
+            .map_err(MapError::Retryable)?;
         let exec = match unsafe { backing.map(None, libc::PROT_READ | libc::PROT_EXEC) } {
             Ok(exec) => exec,
             Err(error) => {
                 unsafe { libc::munmap(write.as_ptr().cast(), len) };
-                return Err(error);
+                return Err(MapError::Retryable(error));
             }
         };
         // The descriptor closes here; the two mappings keep the object.
@@ -228,6 +247,7 @@ mod os {
 
 #[cfg(target_os = "macos")]
 mod os {
+    use super::MapError;
     use std::ptr::NonNull;
 
     unsafe extern "C" {
@@ -235,7 +255,7 @@ mod os {
         fn sys_icache_invalidate(start: *mut libc::c_void, len: libc::size_t);
     }
 
-    pub fn map(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), String> {
+    pub fn map(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), MapError> {
         // SAFETY: a new private JIT mapping at an OS-chosen address.
         let address = unsafe {
             libc::mmap(
@@ -248,12 +268,13 @@ mod os {
             )
         };
         if address == libc::MAP_FAILED {
-            return Err(format!(
+            return Err(MapError::Retryable(format!(
                 "map JIT code cache: {}",
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
-        let view = NonNull::new(address.cast::<u8>()).ok_or("code cache at null")?;
+        let view = NonNull::new(address.cast::<u8>())
+            .ok_or_else(|| MapError::Retryable("code cache at null".into()))?;
         Ok((view, view))
     }
 
@@ -288,6 +309,68 @@ mod os {
     }
 }
 
+#[cfg(any(test, target_os = "ios"))]
+#[derive(Default)]
+struct VaHoles {
+    free_total: u64,
+    largest: u64,
+    second_largest: u64,
+}
+
+#[cfg(any(test, target_os = "ios"))]
+impl VaHoles {
+    fn record(&mut self, hole: u64) {
+        self.free_total = self.free_total.saturating_add(hole);
+        if hole > self.largest {
+            self.second_largest = self.largest;
+            self.largest = hole;
+        } else if hole > self.second_largest {
+            self.second_largest = hole;
+        }
+    }
+
+    /// Returns `(total_free_va, max_dual_view_va)`.
+    /// Two disjoint views of size `S` fit either side-by-side in the largest
+    /// hole (`largest / 2`) or split across the two largest holes.
+    fn finish(&self) -> (u64, u64) {
+        (self.free_total, (self.largest / 2).max(self.second_largest))
+    }
+}
+
+/// TXM marks executable pages at 16 KiB granularity.
+#[cfg(any(test, target_os = "ios"))]
+const IOS_PAGE: usize = 16 << 10;
+
+/// Interprets the `x0` value returned by `prepare_region(null, len)` on iOS.
+#[cfg(any(test, target_os = "ios"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedReply {
+    /// Page-aligned non-zero executable region address.
+    Ready,
+    /// Debugger stayed attached and explicitly rejected this size (`x0 == 0`
+    /// from `adv-jit-helper`/`jit_launch.py`, or a raw gdb error code like
+    /// `0xE09` written by StikDebug's `universal.js`, which is `< PAGE`).
+    Rejected,
+    /// Debugger detached; further `brk #0xf00d` calls must stop.
+    Detached,
+    /// Unaligned value `>= PAGE` (such as a busy debugger leaving the `brk`
+    /// instruction word in `x0`); brief retry at the same size is appropriate.
+    Busy,
+}
+
+#[cfg(any(test, target_os = "ios"))]
+fn classify_prepared_region(addr: usize, traced: bool) -> PreparedReply {
+    if addr != 0 && addr.is_multiple_of(IOS_PAGE) {
+        PreparedReply::Ready
+    } else if !traced {
+        PreparedReply::Detached
+    } else if addr < IOS_PAGE {
+        PreparedReply::Rejected
+    } else {
+        PreparedReply::Busy
+    }
+}
+
 /// iOS: the app cannot create executable memory on its own; a debugger
 /// grants it (IOS-JIT-1).
 ///
@@ -300,6 +383,7 @@ mod os {
 ///   read-write and makes a read-execute alias itself.
 #[cfg(target_os = "ios")]
 mod os {
+    use super::{IOS_PAGE as PAGE, MapError, PreparedReply, classify_prepared_region};
     use std::ptr::NonNull;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
@@ -312,6 +396,19 @@ mod os {
             flavor: u32,
             info: *mut i32,
             count: *mut u32,
+        ) -> libc::kern_return_t;
+        fn mach_vm_region(
+            task: libc::mach_port_t,
+            address: *mut u64,
+            size: *mut u64,
+            flavor: libc::c_int,
+            info: *mut i32,
+            count: *mut u32,
+            object_name: *mut libc::mach_port_t,
+        ) -> libc::kern_return_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
         ) -> libc::kern_return_t;
         fn csops(
             pid: libc::pid_t,
@@ -346,8 +443,7 @@ mod os {
     const P_TRACED: i32 = 0x800;
     const VM_FLAGS_ANYWHERE: libc::c_int = 1;
     const VM_INHERIT_NONE: libc::c_uint = 2;
-    /// TXM marks executable pages at this granularity.
-    const PAGE: usize = 16 << 10;
+    const KERN_INVALID_ADDRESS: libc::kern_return_t = 1;
     /// A debugger without a script detaches right after attaching; one that
     /// runs the script stays until told to detach.
     const SCRIPT_GRACE: Duration = Duration::from_millis(500);
@@ -432,21 +528,110 @@ mod os {
         text.split('.').next()?.parse().ok()
     }
 
+    /// Walks actual unmapped VA gaps in `[min, max)` via `mach_vm_region` rather
+    /// than subtracting `task_vm_info.virtual_size`. On iOS, `virtual_size`
+    /// includes large system reservations outside `max_address` (~385 GiB vs a
+    /// 63 GiB jumbo map), which caused `max - min - virtual_size` to saturate
+    /// to zero; walking the mappable range also yields the two largest
+    /// contiguous holes needed for dual-view placement.
+    fn free_va_in_range(min: u64, max: u64) -> super::VaHoles {
+        const VM_REGION_BASIC_INFO_64: libc::c_int = 9;
+        let mut holes = super::VaHoles::default();
+        if max <= min {
+            return holes;
+        }
+        let mut cursor = min;
+        while cursor < max {
+            let mut address = cursor;
+            let mut size = 0u64;
+            let mut info = [0i32; 9];
+            let mut count = info.len() as u32;
+            let mut object_name: libc::mach_port_t = 0;
+            // SAFETY: out-parameters for the VM region at or above `address`.
+            let result = unsafe {
+                mach_vm_region(
+                    task(),
+                    &mut address,
+                    &mut size,
+                    VM_REGION_BASIC_INFO_64,
+                    info.as_mut_ptr(),
+                    &mut count,
+                    &mut object_name,
+                )
+            };
+            if object_name != 0 {
+                // SAFETY: releases the port right returned by `mach_vm_region`.
+                unsafe { mach_port_deallocate(task(), object_name) };
+            }
+            if result == KERN_INVALID_ADDRESS || (result == 0 && address >= max) {
+                holes.record(max - cursor);
+                break;
+            }
+            if result != 0 {
+                // Stop without fabricating free VA on an unexpected Mach error.
+                break;
+            }
+            if address > cursor {
+                holes.record(address - cursor);
+            }
+            let end = address.saturating_add(size).min(max);
+            if end <= cursor {
+                if size == 0 {
+                    cursor = cursor.saturating_add(PAGE as u64);
+                    continue;
+                }
+                break;
+            }
+            cursor = end;
+        }
+        holes
+    }
+
     pub fn pool_snapshot() -> super::super::CodePoolSnapshot {
-        // TASK_VM_INFO revision 2 ends in min_address and max_address.
+        // TASK_VM_INFO revision 2 has min_address (info[19]) and max_address
+        // (info[20]); revision 4 adds limit_bytes_remaining (info[42]).
         const TASK_VM_INFO: u32 = 22;
-        let mut info = [0u64; 21];
-        let words = (info.len() * 2) as u32;
-        let mut count = words;
+        const REV2_WORDS: u32 = 42;
+        const REV4_WORDS: u32 = 86;
+        let mut info = [0u64; 43];
+        let mut count = REV4_WORDS;
         // SAFETY: count is the size of info in 32-bit words.
         let result =
             unsafe { task_info(task(), TASK_VM_INFO, info.as_mut_ptr().cast(), &mut count) };
-        let jumbo = result == 0 && count >= words && info[20] > 0x4_5800_0000;
-        let va = info[20].saturating_sub(info[19]).saturating_sub(info[0]);
+        let have_bounds = result == 0 && count >= REV2_WORDS && info[20] > info[19];
+        let jumbo = have_bounds && info[20] > 0x4_5800_0000;
+        let va = if have_bounds {
+            let holes = free_va_in_range(info[19], info[20]);
+            let (free_total, dual_view) = holes.finish();
+            log::info!(
+                "iOS code pool VM scan: min={:#x} max={:#x} virtual_size={:#x} free_va={} MiB largest={} MiB second={} MiB dual_view={} MiB jumbo={jumbo}",
+                info[19],
+                info[20],
+                info[0],
+                free_total >> 20,
+                holes.largest >> 20,
+                holes.second_largest >> 20,
+                dual_view >> 20,
+            );
+            Some((free_total, dual_view))
+        } else {
+            log::warn!(
+                "iOS code pool VM query failed (kr={result}, count={count}); using conservative VA cap"
+            );
+            None
+        };
         let txm = ios_major().is_none_or(|major| major >= 26);
         // SAFETY: query the current task's remaining physical memory allowance.
-        let memory = unsafe { os_proc_available_memory() } as u64;
-        super::super::CodePoolSnapshot::new(jumbo, txm, va, memory)
+        let mut memory = unsafe { os_proc_available_memory() } as u64;
+        if memory == 0 && result == 0 && count >= REV4_WORDS {
+            memory = info[42];
+        }
+        let available_memory = (memory != 0).then_some(memory);
+        log::info!(
+            "iOS code pool memory: avail={:?} MiB txm={txm}",
+            available_memory.map(|bytes| bytes >> 20),
+        );
+        super::super::CodePoolSnapshot::from_probe(jumbo, txm, va, available_memory)
     }
 
     /// Check the scriptless grace period once, whether the first operation
@@ -499,41 +684,69 @@ mod os {
         Ok(address)
     }
 
-    pub fn map(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), String> {
+    pub fn map(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), MapError> {
         if !debugged() {
-            return Err(
+            return Err(MapError::Fatal(
                 "JIT unavailable: no debugger is attached (launch through StikDebug)".into(),
-            );
+            ));
         }
         if len == 0 || !len.is_multiple_of(PAGE) {
-            return Err(format!(
+            return Err(MapError::Fatal(format!(
                 "code pool of {len} bytes is not whole 16 KiB pages"
-            ));
+            )));
         }
         if scripted() {
             prepared(len)
         } else if ios_major().is_some_and(|major| major < 26) {
             own(len)
         } else {
-            Err("JIT unavailable: iOS 26 needs StikDebug's universal.js script for Hitode".into())
+            Err(MapError::Fatal(
+                "JIT unavailable: iOS 26 needs StikDebug's universal.js script for Hitode".into(),
+            ))
         }
     }
 
     /// The script's debugger allocates the executable view.
-    fn prepared(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), String> {
-        // A busy debugger leaves the brk encoding in x0, which is never aligned.
-        let exec = (0..20)
-            // A failed preparation can detach while returning a null region.
-            .take_while(|_| traced())
-            .find_map(|attempt| {
-                if attempt > 0 {
-                    std::thread::sleep(Duration::from_millis(50));
+    fn prepared(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), MapError> {
+        let mut exec = None;
+        for attempt in 0..20 {
+            if !traced() {
+                return Err(MapError::Fatal(
+                    "the debugger did not prepare an executable region".into(),
+                ));
+            }
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // SAFETY: the script's debugger is attached and services the breakpoint.
+            let region = unsafe { prepare_region(std::ptr::null_mut(), len) };
+            match classify_prepared_region(region as usize, traced()) {
+                PreparedReply::Ready => {
+                    exec = NonNull::new(region);
+                    break;
                 }
-                // SAFETY: the script's debugger is attached and services the breakpoint.
-                let region = unsafe { prepare_region(std::ptr::null_mut(), len) };
-                NonNull::new(region).filter(|r| (r.as_ptr() as usize).is_multiple_of(PAGE))
-            })
-            .ok_or("the debugger did not prepare an executable region")?;
+                PreparedReply::Detached => {
+                    return Err(MapError::Fatal(
+                        "the debugger did not prepare an executable region".into(),
+                    ));
+                }
+                PreparedReply::Rejected => {
+                    return Err(MapError::Retryable(format!(
+                        "JIT allocation failed for {} MiB",
+                        len >> 20
+                    )));
+                }
+                PreparedReply::Busy => {}
+            }
+        }
+        let Some(exec) = exec else {
+            let err = "the debugger did not prepare an executable region".to_string();
+            return Err(if traced() {
+                MapError::Retryable(err)
+            } else {
+                MapError::Fatal(err)
+            });
+        };
         let write = alias(
             exec.as_ptr() as usize,
             len,
@@ -542,13 +755,15 @@ mod os {
         .inspect_err(|_| {
             // SAFETY: the prepared region is unused.
             unsafe { libc::munmap(exec.as_ptr().cast(), len) };
-        })?;
-        let write = NonNull::new(write as *mut u8).ok_or("code alias at null")?;
+        })
+        .map_err(MapError::Retryable)?;
+        let write = NonNull::new(write as *mut u8)
+            .ok_or_else(|| MapError::Retryable("code alias at null".into()))?;
         Ok((write, exec))
     }
 
     /// Before TXM, CS_DEBUGGED lets the app make its own read-execute alias.
-    fn own(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), String> {
+    fn own(len: usize) -> Result<(NonNull<u8>, NonNull<u8>), MapError> {
         // SAFETY: a new private anonymous mapping at an OS-chosen address.
         let write = unsafe {
             libc::mmap(
@@ -561,10 +776,10 @@ mod os {
             )
         };
         if write == libc::MAP_FAILED {
-            return Err(format!(
+            return Err(MapError::Retryable(format!(
                 "map JIT code pool: {}",
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
         let exec = alias(
             write as usize,
@@ -574,9 +789,12 @@ mod os {
         .inspect_err(|_| {
             // SAFETY: the mapping is unused.
             unsafe { libc::munmap(write, len) };
-        })?;
-        let write = NonNull::new(write.cast::<u8>()).ok_or("code pool at null")?;
-        let exec = NonNull::new(exec as *mut u8).ok_or("code alias at null")?;
+        })
+        .map_err(MapError::Retryable)?;
+        let write = NonNull::new(write.cast::<u8>())
+            .ok_or_else(|| MapError::Retryable("code pool at null".into()))?;
+        let exec = NonNull::new(exec as *mut u8)
+            .ok_or_else(|| MapError::Retryable("code alias at null".into()))?;
         Ok((write, exec))
     }
 
@@ -785,5 +1003,54 @@ mod tests {
             &mut ops,
         );
         assert_eq!(ops.0, vec![Op::DsbIsh, Op::Isb]);
+    }
+
+    // spec: IOS-JIT-1
+    #[test]
+    fn va_hole_summary_tracks_total_free_va_and_dual_view_fit() {
+        let mut single = VaHoles::default();
+        single.record(512 << 20);
+        assert_eq!(single.finish(), (512 << 20, 256 << 20));
+
+        let mut split = VaHoles::default();
+        for mib in [40u64, 150, 100, 30] {
+            split.record(mib << 20);
+        }
+        // Largest/2 = 75 MiB, second largest = 100 MiB -> two 100 MiB views fit.
+        assert_eq!(split.finish(), (320 << 20, 100 << 20));
+
+        let mut fragmented = VaHoles::default();
+        for _ in 0..16 {
+            fragmented.record(32 << 20);
+        }
+        // 512 MiB total free, but each hole is 32 MiB so dual-view cap is 32 MiB.
+        assert_eq!(fragmented.finish(), (512 << 20, 32 << 20));
+    }
+
+    // spec: IOS-JIT-1
+    #[test]
+    fn prepared_region_reply_distinguishes_ready_rejected_busy_and_detached() {
+        assert_eq!(
+            classify_prepared_region(0x1_0000_0000, true),
+            PreparedReply::Ready
+        );
+        // Debugger detached after failing or returning unaligned value.
+        assert_eq!(classify_prepared_region(0, false), PreparedReply::Detached);
+        assert_eq!(
+            classify_prepared_region(0x0e09, false),
+            PreparedReply::Detached
+        );
+        // Debugger stayed attached and returned 0 (adv-jit-helper/jit_launch.py)
+        // or a raw gdb error code like 0xE09 (StikDebug universal.js).
+        assert_eq!(classify_prepared_region(0, true), PreparedReply::Rejected);
+        assert_eq!(
+            classify_prepared_region(0x0e09, true),
+            PreparedReply::Rejected
+        );
+        // Busy debugger leaving an unaligned sentinel >= PAGE in x0.
+        assert_eq!(
+            classify_prepared_region(0xd43e_01a0, true),
+            PreparedReply::Busy
+        );
     }
 }

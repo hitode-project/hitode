@@ -137,7 +137,8 @@ impl CodeCache {
                 }
             }
             None if !strict_pool() => {
-                let mapping = backend::Mapping::new(fallback_len)?;
+                let mapping =
+                    backend::Mapping::new(fallback_len).map_err(backend::MapError::into_string)?;
                 (
                     mapping.write,
                     mapping.exec,
@@ -414,9 +415,17 @@ enum Storage {
 
 /// Strict hosts halve the request down to `MIN_LEASE` before giving up:
 /// a smaller cache only resets more often, while Tier 0 is far slower.
+/// When a strict pool itself is tiny (`<= 16 MiB`), cap the initial lease at
+/// `MIN_LEASE` so a second concurrent guest process (e.g. launcher + game)
+/// still gets JIT instead of falling back to Tier 0; a lone guest can still
+/// extend in place into the rest of the pool.
 const MIN_LEASE: usize = 4 << 20;
 fn lease(pool: &CodePool, len: usize, max_len: usize, strict: bool) -> Option<CodeLease> {
-    let mut want = len;
+    let mut want = if strict && pool.capacity() <= 2 * CHUNK {
+        len.min(MIN_LEASE)
+    } else {
+        len
+    };
     loop {
         if let Some(lease) = pool.lease_growing(want, max_len.min(DOMAIN)) {
             return Some(lease);
@@ -493,24 +502,68 @@ pub fn code_pool_snapshot() -> Option<CodePoolSnapshot> {
     POOL_SNAPSHOT.get().cloned()
 }
 
+/// Adaptive iOS code-pool tiers in MiB, all exact multiples of `CHUNK` (8 MiB),
+/// tried from largest to smallest within observed VA and TXM memory headroom.
+#[cfg(any(test, target_os = "ios"))]
+const IOS_POOL_TIERS_MIB: [usize; 10] = [512, 384, 256, 128, 96, 64, 48, 32, 16, 8];
+
+/// Conservative ceiling used when VA bounds or TXM process memory headroom
+/// cannot be observed (for example, `os_proc_available_memory()` returning 0
+/// in a non-app extension process).
+#[cfg(any(test, target_os = "ios"))]
+const UNKNOWN_HEADROOM_CAP: u64 = 32 << 20;
+
 #[cfg(any(test, target_os = "ios"))]
 impl CodePoolSnapshot {
+    #[cfg(test)]
     fn new(jumbo_va: bool, txm_mode: bool, available_va: u64, memory: u64) -> Self {
-        // Both aliases consume VA. Leave 4 GiB on jumbo maps for later views.
-        let va_cap = if jumbo_va {
-            available_va.saturating_sub(4 << 30) / 2
-        } else {
-            (available_va / 2).min(128 << 20)
+        Self::from_probe(
+            jumbo_va,
+            txm_mode,
+            Some((available_va, available_va / 2)),
+            (memory != 0).then_some(memory),
+        )
+    }
+
+    pub(crate) fn from_probe(
+        jumbo_va: bool,
+        txm_mode: bool,
+        va: Option<(u64, u64)>,
+        memory: Option<u64>,
+    ) -> Self {
+        // Both aliases consume VA. Limited maps cap at 128 MiB while leaving
+        // at least 128 MiB (or half of free VA when below 256 MiB) for the
+        // rest of the process. Jumbo maps scale above 128 MiB only while
+        // leaving 4 GiB VA free for later views, and never drop below the
+        // limited-map budget for the same free VA.
+        let va_cap = match va {
+            Some((available_va, dual_view_va)) => {
+                let limited_va_cap = (available_va.saturating_sub(128 << 20) / 2)
+                    .max(available_va / 4)
+                    .min(128 << 20);
+                let cap = if jumbo_va {
+                    (available_va.saturating_sub(4 << 30) / 2).max(limited_va_cap)
+                } else {
+                    limited_va_cap
+                };
+                cap.min(dual_view_va)
+            }
+            None => UNKNOWN_HEADROOM_CAP,
         };
         // TXM touches every page immediately. Spend at most a quarter of
-        // remaining memory and leave at least 512 MiB for the player.
-        let txm_cap = txm_mode.then(|| (memory / 4).min(memory.saturating_sub(512 << 20)));
+        // remaining memory and leave at least 128 MiB for the player; when
+        // available memory cannot be queried (e.g. an app extension process),
+        // fall back to a conservative cap instead of rejecting all tiers.
+        let txm_cap = txm_mode.then(|| match memory {
+            Some(memory) => (memory / 4).min(memory.saturating_sub(128 << 20)),
+            None => UNKNOWN_HEADROOM_CAP,
+        });
         Self {
             prepared_bytes: None,
             requested_mib: None,
             va_cap_bytes: va_cap as usize,
             txm_cap_bytes: txm_cap.map(|cap| cap as usize),
-            available_memory_bytes: Some(memory),
+            available_memory_bytes: memory,
             jumbo_va,
             txm_mode,
             error: None,
@@ -520,7 +573,7 @@ impl CodePoolSnapshot {
     fn prepare<T>(
         &mut self,
         requested: Result<Option<usize>, String>,
-        allocate: impl FnOnce(usize) -> Result<T, String>,
+        mut allocate: impl FnMut(usize) -> Result<T, backend::MapError>,
     ) -> Result<T, String> {
         let result = requested.and_then(|requested| {
             self.requested_mib = requested;
@@ -529,15 +582,35 @@ impl CodePoolSnapshot {
                 .va_cap_bytes
                 .min(self.txm_cap_bytes.unwrap_or(usize::MAX))
                 >> 20;
-            let mib = match requested {
-                Some(mib) => (mib != 0 && mib <= limit).then_some(mib),
-                None => [512, 384, 256, 128].into_iter().find(|&mib| mib <= limit),
+            if let Some(mib) = requested {
+                if mib == 0 || mib > limit {
+                    return Err("insufficient headroom for the iOS code pool".into());
+                }
+                let len = mib << 20;
+                let pool = allocate(len).map_err(backend::MapError::into_string)?;
+                self.prepared_bytes = Some(len);
+                return Ok(pool);
             }
-            .ok_or("insufficient headroom for the iOS code pool")?;
-            let len = mib << 20;
-            let pool = allocate(len)?;
-            self.prepared_bytes = Some(len);
-            Ok(pool)
+            let mut first_error: Option<String> = None;
+            for mib in IOS_POOL_TIERS_MIB.into_iter().filter(|&mib| mib <= limit) {
+                let len = mib << 20;
+                match allocate(len) {
+                    Ok(pool) => {
+                        self.prepared_bytes = Some(len);
+                        return Ok(pool);
+                    }
+                    Err(backend::MapError::Fatal(error)) => {
+                        return Err(error);
+                    }
+                    Err(backend::MapError::Retryable(error)) => {
+                        log::warn!(
+                            "iOS code pool {mib} MiB allocation failed ({error}), stepping down"
+                        );
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            Err(first_error.unwrap_or_else(|| "insufficient headroom for the iOS code pool".into()))
         });
         self.error = result.as_ref().err().cloned();
         result
@@ -555,8 +628,9 @@ fn requested_pool_mib() -> Result<Option<usize>, String> {
     }
 }
 
-fn create_pool(len: usize) -> Result<PreparedPool, String> {
-    let ranges = CodePool::new(len, page_size()?)?;
+fn create_pool(len: usize) -> Result<PreparedPool, backend::MapError> {
+    let page = page_size().map_err(backend::MapError::Fatal)?;
+    let ranges = CodePool::new(len, page).map_err(backend::MapError::Fatal)?;
     let mapping = backend::Mapping::new(len)?;
     Ok(PreparedPool { ranges, mapping })
 }
@@ -584,7 +658,7 @@ fn prepared_pool() -> Result<&'static PreparedPool, String> {
                 .unwrap_or(512)
                 .checked_mul(1 << 20)
                 .ok_or("A64 code pool size overflow")?;
-            create_pool(len)
+            create_pool(len).map_err(backend::MapError::into_string)
         }
     })
     .as_ref()
@@ -649,7 +723,7 @@ pub(crate) mod tests {
         let error = limited
             .prepare(Ok(Some(64)), |len| {
                 assert_eq!(len, 64 << 20);
-                Err::<(), _>("mapping failed".into())
+                Err::<(), _>(backend::MapError::Retryable("mapping failed".into()))
             })
             .unwrap_err();
         assert_eq!(limited.va_cap_bytes, 128 << 20);
@@ -670,15 +744,57 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(ios_pool_mib(true, false, unlimited, 0, None), Some(512));
-        for tier in [128, 256, 384, 512] {
+        for (tier, below) in [(512, 384), (384, 256), (256, 128)] {
             let va = (4096 + 2 * tier as u64) << 20;
-            let memory = (4 * tier as u64).max(tier as u64 + 512) << 20;
-            let below = (tier > 128).then_some(tier - 128);
+            let memory = (4 * tier as u64) << 20;
             assert_eq!(ios_pool_mib(true, true, va, memory, None), Some(tier));
-            assert_eq!(ios_pool_mib(true, true, va - 1, unlimited, None), below);
-            assert_eq!(ios_pool_mib(true, false, va - 1, 0, None), below);
-            assert_eq!(ios_pool_mib(true, true, unlimited, memory - 1, None), below);
+            assert_eq!(
+                ios_pool_mib(true, true, va - 1, unlimited, None),
+                Some(below)
+            );
+            assert_eq!(ios_pool_mib(true, false, va - 1, 0, None), Some(below));
+            assert_eq!(
+                ios_pool_mib(true, true, unlimited, memory - 1, None),
+                Some(below)
+            );
         }
+        // Jumbo maps below the 4 GiB extra reserve still keep the limited-map VA budget.
+        assert_eq!(ios_pool_mib(true, false, 2048 << 20, 0, None), Some(128));
+        assert_eq!(ios_pool_mib(true, false, 256 << 20, 0, None), Some(64));
+
+        // Low-memory TXM devices step down smoothly across smaller tiers while
+        // preserving at least 128 MiB of available process memory.
+        for (memory_mib, expected) in [
+            (600, Some(128)),
+            (512, Some(128)),
+            (400, Some(96)),
+            (320, Some(64)),
+            (256, Some(64)),
+            (200, Some(48)),
+            (160, Some(32)),
+            (144, Some(16)),
+            (136, Some(8)),
+            (135, None),
+            (128, None),
+        ] {
+            assert_eq!(
+                ios_pool_mib(true, true, unlimited, memory_mib << 20, None),
+                expected,
+                "txm memory={memory_mib} MiB"
+            );
+        }
+
+        // Unknown TXM memory (os_proc_available_memory() == 0, e.g. extension process)
+        // or failed task_info VA query falls back to the conservative 32 MiB cap.
+        let mut unknown_mem =
+            CodePoolSnapshot::from_probe(true, true, Some((unlimited, unlimited / 2)), None);
+        assert_eq!(unknown_mem.available_memory_bytes, None);
+        assert_eq!(unknown_mem.txm_cap_bytes, Some(32 << 20));
+        assert_eq!(unknown_mem.prepare(Ok(None), Ok).unwrap(), 32 << 20);
+
+        let mut unknown_va = CodePoolSnapshot::from_probe(false, false, None, Some(1024 << 20));
+        assert_eq!(unknown_va.va_cap_bytes, 32 << 20);
+        assert_eq!(unknown_va.prepare(Ok(None), Ok).unwrap(), 32 << 20);
     }
 
     // spec: IOS-JIT-1, A64-CTL-13
@@ -686,10 +802,34 @@ pub(crate) mod tests {
     fn ios_pool_limits_apply_to_configured_sizes_and_limited_maps() {
         let limited = |va, memory, requested| ios_pool_mib(false, true, va, memory, requested);
         for requested in [None, Some(128)] {
-            assert_eq!(limited(256 << 20, 640 << 20, requested), Some(128));
-            assert_eq!(limited((256 << 20) - 1, u64::MAX, requested), None);
-            assert_eq!(limited(u64::MAX, (640 << 20) - 1, requested), None);
+            assert_eq!(limited(384 << 20, 512 << 20, requested), Some(128));
         }
+        // Just below 384 MiB free VA or 512 MiB memory steps down cleanly in adaptive mode,
+        // while an explicit 128 MiB override is still rejected.
+        assert_eq!(limited((384 << 20) - 1, u64::MAX, None), Some(96));
+        assert_eq!(limited((384 << 20) - 1, u64::MAX, Some(128)), None);
+        assert_eq!(limited(u64::MAX, (512 << 20) - 1, None), Some(96));
+        assert_eq!(limited(u64::MAX, (512 << 20) - 1, Some(128)), None);
+
+        // Limited maps keep full 128 MiB at >= 384 MiB free VA and step down cleanly to 8 MiB.
+        for (va_mib, expected) in [
+            (512, Some(128)),
+            (384, Some(128)),
+            (320, Some(96)),
+            (256, Some(64)),
+            (192, Some(48)),
+            (128, Some(32)),
+            (64, Some(16)),
+            (32, Some(8)),
+            (31, None),
+        ] {
+            assert_eq!(
+                ios_pool_mib(false, false, va_mib << 20, 0, None),
+                expected,
+                "limited va={va_mib} MiB"
+            );
+        }
+
         for txm in [false, true] {
             for mib in [0, 129, usize::MAX] {
                 assert_eq!(
@@ -702,7 +842,7 @@ pub(crate) mod tests {
                 None
             );
         }
-        assert_eq!(limited(128 << 20, 576 << 20, Some(64)), Some(64));
+        assert_eq!(limited(256 << 20, 256 << 20, Some(64)), Some(64));
         assert_eq!(
             ios_pool_mib(true, true, u64::MAX, 768 << 20, Some(192)),
             Some(192)
@@ -712,6 +852,76 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(ios_pool_mib(true, false, u64::MAX, 0, Some(192)), Some(192));
+    }
+
+    // spec: IOS-JIT-1, A64-CTL-13
+    #[test]
+    fn ios_pool_respects_dual_view_contiguity_and_steps_down_on_mapping_failure() {
+        // Fragmented VA: 1 GiB free total, but largest dual-view fit is 40 MiB -> picks 32 MiB.
+        let mut fragmented = CodePoolSnapshot::from_probe(
+            false,
+            false,
+            Some((1024 << 20, 40 << 20)),
+            Some(1024 << 20),
+        );
+        assert_eq!(fragmented.va_cap_bytes, 40 << 20);
+        assert_eq!(fragmented.prepare(Ok(None), Ok).unwrap(), 32 << 20);
+        assert_eq!(fragmented.prepared_bytes, Some(32 << 20));
+        assert_eq!(fragmented.error, None);
+
+        // Adaptive allocation steps down if larger tiers fail to map or alias.
+        let mut stepped = CodePoolSnapshot::new(false, false, 1024 << 20, 1024 << 20);
+        let mut tried = Vec::new();
+        let allocated = stepped
+            .prepare(Ok(None), |len| {
+                tried.push(len >> 20);
+                if len > 64 << 20 {
+                    Err(backend::MapError::Retryable(
+                        "alias code region: kern_return 3".into(),
+                    ))
+                } else {
+                    Ok(len)
+                }
+            })
+            .unwrap();
+        assert_eq!(tried, vec![128, 96, 64]);
+        assert_eq!(allocated, 64 << 20);
+        assert_eq!(stepped.prepared_bytes, Some(64 << 20));
+        assert_eq!(stepped.error, None);
+
+        // If every retryable tier fails, preserve the first (highest-tier) error.
+        let mut exhausted = CodePoolSnapshot::new(false, false, 128 << 20, 1024 << 20);
+        let mut exhausted_tries = Vec::new();
+        let err = exhausted
+            .prepare(Ok(None), |len| {
+                let mib = len >> 20;
+                exhausted_tries.push(mib);
+                Err::<usize, _>(backend::MapError::Retryable(format!(
+                    "JIT allocation failed for {mib} MiB"
+                )))
+            })
+            .unwrap_err();
+        assert_eq!(exhausted_tries, vec![32, 16, 8]);
+        assert_eq!(err, "JIT allocation failed for 32 MiB");
+        assert_eq!(
+            exhausted.error.as_deref(),
+            Some("JIT allocation failed for 32 MiB")
+        );
+
+        // Fatal debugger failures stop immediately without stepping down.
+        let mut detached = CodePoolSnapshot::new(true, true, u64::MAX, 2048 << 20);
+        let mut detached_tries = Vec::new();
+        let error = detached
+            .prepare(Ok(None), |len| {
+                detached_tries.push(len >> 20);
+                Err::<usize, _>(backend::MapError::Fatal(
+                    "the debugger did not prepare an executable region".into(),
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(detached_tries, vec![512]);
+        assert_eq!(detached.prepared_bytes, None);
+        assert_eq!(detached.error, Some(error));
     }
 
     // spec: A64-CTL-2
@@ -739,11 +949,24 @@ pub(crate) mod tests {
     #[test]
     fn strict_pools_shrink_leases_before_giving_up() {
         let pool = CodePool::new(64 << 20, page_size().unwrap()).unwrap();
+        assert_eq!(pool.capacity(), 64 << 20);
         let _held = pool.lease(58 << 20).unwrap();
         assert!(lease(&pool, 8 << 20, MAX_LEN, false).is_none());
         let small = lease(&pool, 8 << 20, MAX_LEN, true).unwrap();
         assert_eq!(small.range().len(), MIN_LEASE);
         assert!(lease(&pool, 8 << 20, MAX_LEN, true).is_none());
+
+        // An 8 MiB strict pool caps initial leases to 4 MiB so two concurrent
+        // guests both run JIT, while a lone guest can still extend to 8 MiB.
+        let tiny = CodePool::new(8 << 20, page_size().unwrap()).unwrap();
+        let mut first = lease(&tiny, CHUNK, MAX_LEN, true).unwrap();
+        assert_eq!(first.range().len(), MIN_LEASE);
+        let second = lease(&tiny, CHUNK, MAX_LEN, true).unwrap();
+        assert_eq!(second.range().len(), MIN_LEASE);
+        assert!(lease(&tiny, CHUNK, MAX_LEN, true).is_none());
+        drop(second);
+        assert_eq!(first.extend(MIN_LEASE, MIN_LEASE), MIN_LEASE);
+        assert_eq!(first.range().len(), 8 << 20);
     }
 
     // spec: A64-CTL-1, A64-CTL-13

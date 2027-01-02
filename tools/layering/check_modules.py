@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 from bisect import bisect_right
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -602,7 +603,8 @@ def added_exceptions(previous: str, current=TRANSITIONAL) -> list[str]:
 
 
 def git(*args: str) -> str:
-    return subprocess.check_output(["git", *args], cwd=SRCDIR, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    return subprocess.check_output(["git", *args], cwd=SRCDIR, env=env, encoding="utf-8")
 
 
 def a64_sources(staged: bool) -> dict[str, str]:

@@ -60,3 +60,33 @@ class DebuggerTests(unittest.TestCase):
             self.debugger.detach()
         self.proxy.stdin.write.assert_called_with(jit.frame("D"))
         self.read.assert_not_called()
+
+    def test_serve_returns_zero_on_allocation_failure_for_step_down(self):
+        debugger = Mock()
+        debugger.packet.side_effect = [
+            "T05thread:1;",
+            jit.BRK_F00D.to_bytes(4, "little").hex(),
+            "E09",
+            "T05thread:1;",
+            jit.BRK_F00D.to_bytes(4, "little").hex(),
+            "100000000",
+            "T05thread:1;",
+            jit.BRK_F00D.to_bytes(4, "little").hex(),
+        ]
+        debugger.register.side_effect = [
+            0x1000, 1, 0, 2 * jit.PAGE,
+            0x1000, 1, 0, jit.PAGE,
+            0x2000, 0,
+        ]
+        jit.serve(debugger, touch=True, mask=(1 << 47) - 1)
+        debugger.prepare.assert_called_once_with(0x1_0000_0000, jit.PAGE)
+        self.assertEqual(
+            debugger.write.call_args_list,
+            [
+                call("1", jit.PC, 0x1004),
+                call("1", 0, 0),
+                call("1", jit.PC, 0x1004),
+                call("1", 0, 0x1_0000_0000),
+                call("1", jit.PC, 0x2004),
+            ],
+        )

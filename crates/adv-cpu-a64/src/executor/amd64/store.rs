@@ -894,11 +894,16 @@ impl Store {
             self.stitch(memory, &mut insns, fuel, Some(state));
         }
         if self.cache.is_none() {
-            self.cache = fault_recovery::install_amd64(fault::redirect)
+            match fault_recovery::install_amd64(fault::redirect)
                 .and_then(|()| CodeCache::with_limit(CHUNK, MAX_CACHE_LEN, CHUNK))
-                .ok();
-            self.unavailable = self.cache.is_none();
-            self.cache.as_ref()?;
+            {
+                Ok(cache) => self.cache = Some(cache),
+                Err(error) => {
+                    log::warn!("AMD64 native code cache unavailable, staying on Tier 0: {error}");
+                    self.unavailable = true;
+                    return None;
+                }
+            }
         }
         let reserved = warm.as_ref().map(|ready| ready.counter);
         let existing = self.entries.get(&rip).map(|e| e.counter);
