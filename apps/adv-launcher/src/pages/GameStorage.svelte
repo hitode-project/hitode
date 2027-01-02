@@ -48,7 +48,7 @@
   // The listed copy follows downloads and freed space.
   const gameFolder = $derived(game?.offline ? null
     : gameStorage.folders.find((folder) => folder.id === location?.copy?.id) ?? location?.copy);
-  const linkedFolders = $derived(gameStorage.folders.filter((folder) => gameStorage.linked(folder).length > 0));
+  const linkedFolders = $derived(gameStorage.folders.filter((folder) => gameStorage.associated(folder).length > 0));
   const linkedFiles = $derived(gameStorage.files.filter((file) => gameStorage.linkedFile(file).length > 0));
   const attachedFiles = $derived(game ? gameStorage.filesForGame(game.id) : []);
   const shots = $derived(game ? gameStorage.screenshotsOf(game.id) : null);
@@ -224,7 +224,7 @@
         {@const relocating = library.relocating === game.id}
         <button class="primary" disabled={busy || relocating} onclick={() => void run(async () => { if (preview) game.path = "~/Games/" + game.title; await library.relocate(game.id); })}>{game.offline === "unlinked" ? t("关联本机文件夹…") : t("重新定位…")}</button>
       {:else if location}
-        {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.linked(gameFolder).length)}</p>{/if}
+        {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.associated(gameFolder).length)}</p>{/if}
         {@render actions(location.displayPath, gameFolder, location.canReveal)}
         {#if gameFolder}<NetworkGame id={gameFolder.id} gameId={game.id} onchange={() => void gameStorage.refresh()} />{/if}
       {/if}
@@ -315,7 +315,7 @@
 
     <div class="folders">
       {#each linkedFolders as folder (folder.id)}
-        {@const linked = gameStorage.linked(folder)}
+        {@const linked = gameStorage.associated(folder)}
         {@const stack = linked.slice(0, 3)}
         {@const open = expanded === folder.id}
         <section class="folder" transition:unfold>
@@ -385,7 +385,7 @@
   {#if busy}<p role="status" class="sub">{t("正在处理…")}</p>{/if}
   {#if operation === "delete" && active}
     {@const folder = active}
-    {@const linked = gameStorage.linked(folder)}
+    {@const linked = gameStorage.associated(folder)}
     <p>{t("此文件夹里的存档和补丁也会一起删除。")}</p>
     {#if linked.some((item) => network.savesOf(item.id)?.trouble)}<p class="destructive">{t("有存档尚未同步到服务器。")}</p>{/if}
     {#if linked.length}<p>{t("这些游戏会保留在库中：{0}", linked.map((item) => item.title).join("、"))}</p>{/if}

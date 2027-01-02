@@ -16,6 +16,8 @@ Use the longest matching prefix. For example, `GFX-PASS` belongs to graphics fra
 | `GFX-BLT`, `GFX-DDRAW`, `GFX-D3D7` | [DirectDraw and Direct3D 7](graphics-directdraw.md) |
 | `GFX-PASS`, `GFX-REC`, `GFX-PACE`, `GFX-SWAP`, `GFX-QUERY` | [Graphics frames](graphics-frames.md) |
 | `GFX` | [Programmable graphics](graphics.md) |
+| `HOST-LIB`, `HOST-RUN`, `HOST-VNDB`, `HOST-UPDATE`, `HOST-NET` | [Host library and network games](host-library.md) |
+| `HOST-SAVE` | [Host persistence and saves](host-saves.md) |
 | `HOST` | [Host shells](host.md) |
 | `IOS` | [iOS player](ios.md) |
 | `MEDIA` | [Audio and video API contracts](media.md) |

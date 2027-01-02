@@ -6,6 +6,7 @@ import { removeRuntimeComponent } from "./host";
 import { t } from "./i18n.svelte";
 import { library } from "./library.svelte";
 import { storageSize } from "./storage";
+import { isAssociatedManagedCopy } from "./managed-copy";
 
 export interface GameCopy {
   id: string;
@@ -122,7 +123,7 @@ class GameStorage {
   }
 
   get orphanFolders() {
-    return this.folders.filter((folder) => this.linked(folder).length === 0);
+    return this.folders.filter((folder) => this.associated(folder).length === 0);
   }
 
   get orphanFiles() {
@@ -211,6 +212,11 @@ class GameStorage {
     return library.games.filter((game) => !game.offline && this.contains(folder, game.path));
   }
 
+  /** Online games in this copy, plus missing games still pointing to this copy's old iOS container path. */
+  associated(folder: GameCopy) {
+    return library.games.filter((game) => isAssociatedManagedCopy(folder.directory, game));
+  }
+
   linkedFile(file: ImportedFile) {
     return library.games.filter((game) => setupUsesFile(game.id, file.path));
   }
@@ -223,7 +229,7 @@ class GameStorage {
   async removableCopy(gameId: string): Promise<RemovableCopy | null> {
     const location = await this.location(gameId).catch(() => null);
     if (!location || location.kind !== "copy" || !location.copy) return null;
-    const sharedWith = this.linked(location.copy).filter((item) => item.id !== gameId).length;
+    const sharedWith = this.associated(location.copy).filter((item) => item.id !== gameId).length;
     return { copy: location.copy, sharedWith };
   }
 
