@@ -372,10 +372,14 @@ pub(super) fn prepare(
     let (command_line, start) = match &options.program {
         None => {
             let name = image.rsplit('\\').next().unwrap_or_default();
-            let command_line = if options.main_arguments.is_empty() {
-                name.to_owned()
-            } else {
+            // Without quotes, a program splits a name with a space in two and
+            // takes the rest for its first argument (WINE-SES-1).
+            let command_line = if !options.main_arguments.is_empty() {
                 format!("\"{name}\" {}", options.main_arguments)
+            } else if name.contains(char::is_whitespace) {
+                format!("\"{name}\"")
+            } else {
+                name.to_owned()
             };
             (command_line, directory.clone())
         }
@@ -699,6 +703,14 @@ mod tests {
                 format!(r#""Sample Title.exe" {main_arguments}"#),
                 r"C:\Program Files\Vendor\Game\".into()
             )
+        );
+        assert_eq!(
+            start(
+                Some(&installed.join("Sample Title.exe")),
+                &SessionOptions::default()
+            )
+            .1,
+            r#""Sample Title.exe""#
         );
         let into_custom = SessionOptions {
             install_dir: Some(root.join("custom")),
