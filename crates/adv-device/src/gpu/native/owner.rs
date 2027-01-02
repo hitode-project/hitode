@@ -1135,7 +1135,7 @@ impl State {
                     );
                     let ready = match self.queue.take_staged_outcome(prev_token) {
                         adv_gpu::queue::StagedOutcome::StillStaged(encoder) => {
-                            self.encoder = Some(encoder);
+                            self.encoder = Some(*encoder);
                             self.submit(None)?
                         }
                         adv_gpu::queue::StagedOutcome::Submitted(submitted) => {
@@ -1182,7 +1182,7 @@ impl State {
                 );
                 match self.queue.take_staged_outcome(prev_token) {
                     adv_gpu::queue::StagedOutcome::StillStaged(encoder) => {
-                        self.encoder = Some(encoder);
+                        self.encoder = Some(*encoder);
                         self.submit(None)?;
                     }
                     adv_gpu::queue::StagedOutcome::Submitted(submitted) => {

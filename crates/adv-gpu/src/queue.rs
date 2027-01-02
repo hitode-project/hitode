@@ -257,7 +257,7 @@ pub struct Token(pub u64);
 /// Outcome of a staged guest encoder handed off across a presenter call.
 pub enum StagedOutcome {
     /// Presenter did not consume the staged encoder; caller still owns it.
-    StillStaged(Encoder),
+    StillStaged(Box<Encoder>),
     /// Presenter consumed and submitted the staged encoder as `Token`.
     Submitted(Token),
     /// Presenter consumed the staged encoder but dropped it without submitting.
@@ -299,7 +299,7 @@ impl Queue {
     pub fn take_staged_outcome(&mut self, prev_token: Token) -> StagedOutcome {
         if let Some(encoder) = self.inner.take_staged_encoder() {
             self.staged_consumed = false;
-            return StagedOutcome::StillStaged(encoder);
+            return StagedOutcome::StillStaged(Box::new(encoder));
         }
         let consumed = std::mem::take(&mut self.staged_consumed);
         if self.last_submitted > prev_token {

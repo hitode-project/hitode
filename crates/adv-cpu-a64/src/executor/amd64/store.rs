@@ -1995,7 +1995,7 @@ impl Store {
         } else {
             ArenaKind::Cold
         };
-        let _batch = crate::cache::write_batch();
+        let batch = crate::cache::write_batch();
         let cache = self.cache.as_mut()?;
         let placed = match append(
             cache,
@@ -2007,7 +2007,7 @@ impl Store {
         ) {
             Ok(placed) => placed,
             Err(bytes) => {
-                drop(_batch);
+                batch.end();
                 self.free_counters.extend(reserved);
                 self.rollover(bytes);
                 if prefix && !self.entries.contains_key(&rip) {

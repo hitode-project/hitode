@@ -2005,12 +2005,14 @@ impl<R> CodeStore<R> {
         let hot_bytes = work.hot_end * 4;
         let cold_bytes = total_bytes.saturating_sub(hot_bytes);
         let split_hot = arena == ArenaKind::Hot
+            && !work.far_overflow
             && unit.tables.is_empty()
             && hot_bytes > 0
             && cold_bytes > 0
             && total_bytes <= HOT_COLD_ARENA
             && !has_cross_split_tbz(&work.words[..work.hot_end], &work.words[work.hot_end..]);
         let split_cold = arena == ArenaKind::Cold
+            && !work.far_overflow
             && unit.tables.is_empty()
             && hot_bytes > 0
             && cold_bytes > 0
