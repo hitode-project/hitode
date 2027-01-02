@@ -31,11 +31,11 @@ impl Stage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
-    Srv(Stage, usize),
-    Rtv(usize),
+    Srv(Stage, u8),
+    Rtv(u8),
     Dsv,
-    OmUav(usize),
-    CsUav(usize),
+    OmUav(u8),
+    CsUav(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,31 +45,31 @@ impl ViewSlot {
     const COUNT: usize = Stage::COUNT * SRVS + RENDER_TARGETS + 1 + 2 * UAVS;
 
     pub fn srv(stage: Stage, slot: usize) -> Option<Self> {
-        (slot < SRVS).then_some(Self(Slot::Srv(stage, slot)))
+        (slot < SRVS).then_some(Self(Slot::Srv(stage, slot as u8)))
     }
 
     pub fn rtv(slot: usize) -> Option<Self> {
-        (slot < RENDER_TARGETS).then_some(Self(Slot::Rtv(slot)))
+        (slot < RENDER_TARGETS).then_some(Self(Slot::Rtv(slot as u8)))
     }
 
     pub const DSV: Self = Self(Slot::Dsv);
 
     pub fn om_uav(slot: usize) -> Option<Self> {
-        (slot < UAVS).then_some(Self(Slot::OmUav(slot)))
+        (slot < UAVS).then_some(Self(Slot::OmUav(slot as u8)))
     }
 
     pub fn cs_uav(slot: usize) -> Option<Self> {
-        (slot < UAVS).then_some(Self(Slot::CsUav(slot)))
+        (slot < UAVS).then_some(Self(Slot::CsUav(slot as u8)))
     }
 
     fn index(self) -> usize {
         const OM: usize = Stage::COUNT * SRVS;
         match self.0 {
-            Slot::Srv(stage, slot) => stage as usize * SRVS + slot,
-            Slot::Rtv(slot) => OM + slot,
+            Slot::Srv(stage, slot) => stage as usize * SRVS + usize::from(slot),
+            Slot::Rtv(slot) => OM + usize::from(slot),
             Slot::Dsv => OM + RENDER_TARGETS,
-            Slot::OmUav(slot) => OM + RENDER_TARGETS + 1 + slot,
-            Slot::CsUav(slot) => OM + RENDER_TARGETS + 1 + UAVS + slot,
+            Slot::OmUav(slot) => OM + RENDER_TARGETS + 1 + usize::from(slot),
+            Slot::CsUav(slot) => OM + RENDER_TARGETS + 1 + UAVS + usize::from(slot),
         }
     }
 
@@ -131,6 +131,17 @@ pub struct ShaderStage {
     uavs: [Option<BoundView>; UAVS],
 }
 
+impl ShaderStage {
+    pub fn srvs(&self) -> &[Option<BoundView>; SRVS] {
+        &self.srvs
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn uavs(&self) -> &[Option<BoundView>; UAVS] {
+        &self.uavs
+    }
+}
+
 impl Default for ShaderStage {
     fn default() -> Self {
         Self {
@@ -164,6 +175,13 @@ pub struct OutputMerger {
     pub sample_mask: u32,
     pub depth_stencil: u32,
     pub stencil_reference: u32,
+}
+
+impl OutputMerger {
+    #[cfg(feature = "gpu")]
+    pub fn uavs(&self) -> &[Option<BoundView>; UAVS] {
+        &self.uavs
+    }
 }
 
 impl Default for OutputMerger {
@@ -247,24 +265,27 @@ impl Snapshot {
 
     pub fn view(&self, slot: ViewSlot) -> Option<&BoundView> {
         match slot.0 {
-            Slot::Srv(stage, slot) => self.stages[stage as usize].srvs[slot].as_ref(),
-            Slot::Rtv(slot) => self.om.targets[slot].as_ref(),
+            Slot::Srv(stage, slot) => self.stages[stage as usize].srvs[usize::from(slot)].as_ref(),
+            Slot::Rtv(slot) => self.om.targets[usize::from(slot)].as_ref(),
             Slot::Dsv => self.om.depth.as_ref(),
-            Slot::OmUav(slot) => self.om.uavs[slot].as_ref(),
-            Slot::CsUav(slot) => self.stages[Stage::Compute as usize].uavs[slot].as_ref(),
+            Slot::OmUav(slot) => self.om.uavs[usize::from(slot)].as_ref(),
+            Slot::CsUav(slot) => {
+                self.stages[Stage::Compute as usize].uavs[usize::from(slot)].as_ref()
+            }
         }
     }
 
     fn replace_view(&mut self, slot: ViewSlot, new: Option<BoundView>) -> Option<BoundView> {
         let item = match slot.0 {
             Slot::Srv(stage, slot) => {
-                &mut Arc::make_mut(&mut self.stages[stage as usize]).srvs[slot]
+                &mut Arc::make_mut(&mut self.stages[stage as usize]).srvs[usize::from(slot)]
             }
-            Slot::Rtv(slot) => &mut Arc::make_mut(&mut self.om).targets[slot],
+            Slot::Rtv(slot) => &mut Arc::make_mut(&mut self.om).targets[usize::from(slot)],
             Slot::Dsv => &mut Arc::make_mut(&mut self.om).depth,
-            Slot::OmUav(slot) => &mut Arc::make_mut(&mut self.om).uavs[slot],
+            Slot::OmUav(slot) => &mut Arc::make_mut(&mut self.om).uavs[usize::from(slot)],
             Slot::CsUav(slot) => {
-                &mut Arc::make_mut(&mut self.stages[Stage::Compute as usize]).uavs[slot]
+                &mut Arc::make_mut(&mut self.stages[Stage::Compute as usize]).uavs
+                    [usize::from(slot)]
             }
         };
         std::mem::replace(item, new)

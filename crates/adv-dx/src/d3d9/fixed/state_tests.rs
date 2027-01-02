@@ -1617,7 +1617,7 @@ mod fixed_completion {
                     e,
                     "IDirect3DSurface9",
                     resources::IID_SURFACE,
-                    Payload::Resource(Resource::new_depth(
+                    Payload::Resource(Box::new(Resource::new_depth(
                         owner,
                         adv_abi::types::D3DSURFACE_DESC {
                             Format: 80,
@@ -1628,7 +1628,7 @@ mod fixed_completion {
                             ..Default::default()
                         },
                         depth,
-                    )),
+                    ))),
                 )
             })
             .unwrap();

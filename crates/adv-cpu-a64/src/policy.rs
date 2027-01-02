@@ -60,7 +60,7 @@ pub(crate) mod tier1 {
 pub(crate) mod amd64 {
     /// The most guest instructions that a cold unit decodes on one path. An
     /// entry with exactly this many was cut short and can hide a longer loop.
-    pub const TRACE: usize = 32;
+    pub const TRACE: usize = 64;
     /// Arrivals before a loop goes to the optimizer, or before a withdrawn
     /// link is offered again.
     pub const HOT: u8 = 8;
@@ -86,6 +86,9 @@ pub(crate) mod amd64 {
     pub const MAX_LANES: usize = 8;
     /// Loops queued, compiling or waiting for the owner.
     pub const MAX_JOBS: usize = 16;
+    /// Bounded PAUSE spin burst before returning cleanly to the owner so ready
+    /// peer threads and interrupts are serviced promptly.
+    pub const PAUSE_BURST: u32 = 128;
 
     // Saving the registers and leasing the pages costs as much as a few dozen
     // compiled iterations. Shorter kernel runs stay in the compiled loop.

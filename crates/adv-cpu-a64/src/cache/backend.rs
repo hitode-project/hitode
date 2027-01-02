@@ -49,6 +49,13 @@ pub(crate) struct WriteBatch {
     _private: (),
 }
 
+impl WriteBatch {
+    /// Ends this write batch early, restoring execute mode on W^X platforms
+    /// and acting as a no-op on dual-view platforms.
+    #[inline]
+    pub(crate) fn end(self) {}
+}
+
 #[cfg(target_os = "macos")]
 std::thread_local! {
     static WRITABLE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

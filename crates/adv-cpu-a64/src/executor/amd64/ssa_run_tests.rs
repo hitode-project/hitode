@@ -808,7 +808,7 @@ fn lookup_loops_check_each_table_once_per_slice() {
             width: 1 << 33,
             guard_end: (1 << 33) + (128 << 10),
         });
-        let ordinary = super::tier1::compile(&insns, window, features, true, 0, false);
+        let ordinary = super::tier1::compile(&insns, window, features, true, 0, false, &[]);
         let before = &ordinary.words[ordinary.offsets[0]..*ordinary.offsets.last().unwrap()];
         let form = ssa::Compiled::new(&insns, 64, features, window).unwrap();
         let after = iteration(&form.words);

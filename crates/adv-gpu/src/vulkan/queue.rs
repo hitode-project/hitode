@@ -7,6 +7,7 @@ pub(crate) struct Queue {
     _owner: std::marker::PhantomData<std::cell::Cell<()>>,
     pub(super) shared: Arc<Shared>,
     bindings: Option<binding::Bindings>,
+    staged: Option<crate::Encoder>,
     sender: Option<mpsc::Sender<Message>>,
     waiter: Option<std::thread::JoinHandle<()>>,
 }
@@ -158,12 +159,20 @@ impl Queue {
             device,
             shared,
             bindings: None,
+            staged: None,
             sender: Some(sender),
             waiter: Some(waiter),
         })
     }
     pub(crate) fn device(&self) -> &crate::Device {
         &self.device
+    }
+    pub(crate) fn stage_encoder(&mut self, encoder: crate::Encoder) {
+        debug_assert!(self.staged.is_none(), "staged encoder already present");
+        self.staged = Some(encoder);
+    }
+    pub(crate) fn take_staged_encoder(&mut self) -> Option<crate::Encoder> {
+        self.staged.take()
     }
     pub(crate) fn encoder(&mut self, _label: &'static str) -> crate::Encoder {
         let bindings = self.bindings.take().unwrap_or_default();

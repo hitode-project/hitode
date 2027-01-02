@@ -359,3 +359,469 @@ fn every_flag_image_crosses_native_code_with_all_its_readers() {
         assert_eq!(native.interpreter_fallbacks(), 0);
     }
 }
+
+// spec: A64-FLAG-2, A64-FLAG-3
+#[test]
+fn fused_memory_alu_and_input_overwriting_cmov_match_reference() {
+    // Tests:
+    // 1. add eax, [rdi]; jnz +2; inc edx   (memory-operand ALU producer + branch)
+    // 2. cmp eax, ebx; cmovl eax, ebx      (input-overwriting cmov with live flags)
+    // 3. pushfq; pop r8                    (observes flags from cmp across cmov!)
+    // 4. and eax, [rdi+8]; cmove eax, ecx  (memory-operand logic producer + overwriting cmov)
+    // 5. pushfq; pop r9                    (observes flags from and across cmov!)
+    // 6. int3
+    let code = [
+        0x03, 0x07, // add eax, [rdi]
+        0x75, 0x02, // jnz +2
+        0xff, 0xc2, // inc edx
+        0x39, 0xd8, // cmp eax, ebx
+        0x0f, 0x4c, 0xc3, // cmovl eax, ebx
+        0x9c, 0x41, 0x58, // pushfq; pop r8
+        0x23, 0x47, 0x08, // and eax, [rdi+8]
+        0x0f, 0x44, 0xc1, // cmove eax, ecx
+        0x9c, 0x41, 0x59, // pushfq; pop r9
+        0xcc, // int3
+    ];
+    let insns = crate::translate::front::amd64::trace(&mut cpu(&code).memory, CODE);
+    let (writes, _) = crate::translate::front::amd64::register_facts(&insns);
+    let plan = super::flags::analyze(&insns, &writes, false, &[]);
+    // Verify all three fusions are actually active!
+    assert!(
+        plan.ops[1].condition.is_some(),
+        "add eax,[rdi] + jnz should fuse"
+    );
+    assert!(
+        plan.ops[4].condition.is_some(),
+        "cmp eax,ebx + cmovl eax,ebx should fuse"
+    );
+    assert!(
+        plan.ops[8].condition.is_some(),
+        "and eax,[rdi+8] + cmove eax,ecx should fuse"
+    );
+
+    for (a, b, m0, m1) in [
+        (0u32, 5u32, 0u32, 0xffu32),
+        (10, 3, 5, 0),
+        (0xffff_ffff, 1, 1, 0xffff_ffff),
+        (0x8000_0000, 0x7fff_ffff, 0, 0x8000_0000),
+    ] {
+        let (mut native, mut reference) = (cpu(&code), cpu(&code));
+        for c in [&mut native, &mut reference] {
+            c.memory.write(DATA, &m0.to_le_bytes()).unwrap();
+            c.memory.write(DATA + 8, &m1.to_le_bytes()).unwrap();
+            c.state.rip = CODE;
+            c.state.regs[0] = u64::from(a);
+            c.state.regs[1] = 42;
+            c.state.regs[3] = u64::from(b);
+            c.state.regs[4] = STACK;
+            c.state.regs[7] = DATA;
+        }
+        assert_eq!(native.dispatch(32), None);
+        while reference.state.rip != CODE + code.len() as u64 - 1 {
+            reference.state.step(&mut reference.memory).unwrap();
+        }
+        assert_eq!(native.state, reference.state);
+        assert_eq!(native.interpreter_fallbacks(), 0);
+    }
+}
+
+// spec: A64-FLAG-2, A64-FLAG-3, A64-AMD64-1
+#[test]
+fn dead_flag_lookahead_elides_hot_settlement_and_matches_reference() {
+    use crate::translate::front::amd64::{RflagsBits as F, register_facts, trace};
+
+    // 1. Unit-level `exit_live` checks across flag-killing, partial-kill,
+    //    flag-reading, control-flow, faulting, and cross-page targets.
+    let mut mem = SparseMemory::with_aperture(8, GuestVa(CODE), 1 << 20).unwrap();
+    mem.map_zeroed(CODE, 0x2000, Prot::RWX.into()).unwrap();
+    let cases: &[(u64, &[u8], u32)] = &[
+        (CODE, &[0x31, 0xc0, 0xc3], F::AF), // xor eax,eax; ret -> AF live
+        (CODE + 0x10, &[0x48, 0x83, 0xec, 0x28, 0xc3], 0), // sub rsp,0x28; ret -> all dead
+        (CODE + 0x20, &[0x39, 0xd8, 0xc3], 0), // cmp eax,ebx; ret -> all dead
+        (CODE + 0x30, &[0x85, 0xc0, 0xc3], F::AF), // test eax,eax; ret -> AF live
+        (CODE + 0x40, &[0x11, 0xd0, 0xc3], F::CF), // adc eax,edx; ret -> CF live
+        (
+            CODE + 0x50,
+            &[0x0f, 0x44, 0xc2, 0x48, 0x83, 0xec, 0x28, 0xc3],
+            F::ZF,
+        ), // cmove eax,edx; sub rsp,0x28; ret -> ZF live
+        (
+            CODE + 0x60,
+            &[0x74, 0x02, 0x31, 0xc0, 0xc3],
+            super::flags::ALL,
+        ), // jz +2 -> ALL
+        (
+            CODE + 0x70,
+            &[0x48, 0x8b, 0x01, 0x48, 0x83, 0xec, 0x28],
+            super::flags::ALL,
+        ), // mov rax,[rcx]; sub rsp,0x28 -> ALL
+    ];
+    for &(at, bytes, _) in cases {
+        mem.write(at, bytes).unwrap();
+    }
+    mem.watch_code(CODE, 0x80);
+    let watched = [CODE];
+    for &(at, _, expected) in cases {
+        assert_eq!(
+            super::flags::exit_live(&mut mem, &watched, at),
+            expected,
+            "target {at:#x}"
+        );
+    }
+    // Target on an unwatched page must conservatively preserve ALL flags.
+    mem.write(CODE + 0x1000, &[0x48, 0x83, 0xec, 0x28, 0xc3])
+        .unwrap();
+    assert_eq!(
+        super::flags::exit_live(&mut mem, &watched, CODE + 0x1000),
+        super::flags::ALL
+    );
+
+    // 2. Verify hot `taken_edges` emits NO `mrs x3, NZCV` when jumping to a
+    //    flag-killing target (`sub rsp, 0x28` or `xor eax, eax`), while a
+    //    faulting target (`mov rax, [rcx]`) preserves ALL flags in hot.
+    const MRS_X3_NZCV: u32 = 0xd53b_4203;
+    let build_jcc = |jcc_op: u8, target_bytes: &[u8]| {
+        let mut code = vec![
+            0x39, 0xd8, // cmp eax, ebx
+            jcc_op, 0x04, // jcc +4 (to CODE + 8)
+            0x90, 0x90, 0x90, 0xcc, // fallthrough: nop; nop; nop; int3
+        ];
+        code.extend_from_slice(target_bytes);
+        code.push(0xcc);
+        code
+    };
+    // Use `jl` (0x7c) so the taken arm doesn't have constant-zero flags.
+    for (name, target, expect_cold_after) in [
+        ("sub rsp, 0x28", &[0x48u8, 0x83, 0xec, 0x28][..], true),
+        ("xor eax, eax", &[0x31u8, 0xc0][..], true),
+        (
+            "xorps xmm0,xmm0 + sub rsp,0x28",
+            &[0x0fu8, 0x57, 0xc0, 0x48, 0x83, 0xec, 0x28][..],
+            true,
+        ),
+        ("mov rax, [rcx]", &[0x48u8, 0x8b, 0x01][..], false),
+    ] {
+        let code = build_jcc(0x7c, target);
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let (writes, _) = register_facts(&insns);
+        let plan = super::flags::analyze(&insns, &writes, false, &exit_live);
+        assert_eq!(
+            !plan.ops[1].cold_after.is_empty(),
+            expect_cold_after,
+            "{name}"
+        );
+        let unit = super::tier1::compile(
+            &insns,
+            e.memory.aperture().map(Into::into),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &exit_live,
+        );
+        let taken_start = *unit.offsets.last().unwrap();
+        let has_hot_taken_mrs = unit.words[taken_start..unit.hot_end].contains(&MRS_X3_NZCV);
+        assert_eq!(has_hot_taken_mrs, !expect_cold_after, "{name}");
+    }
+    // Known-zero arm (`cmp eax, ebx; je <faulting>`) settles constant flags
+    // without `mrs x3, NZCV` even when ALL flags are live at the target.
+    {
+        let code = build_jcc(0x74, &[0x48, 0x8b, 0x01]);
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let unit = super::tier1::compile(
+            &insns,
+            e.memory.aperture().map(Into::into),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &[],
+        );
+        let taken_start = *unit.offsets.last().unwrap();
+        assert!(!unit.words[taken_start..unit.hot_end].contains(&MRS_X3_NZCV));
+    }
+    // Self-backedge (`add eax, edx; cmp eax, ebx; jl head`) peeks `head` and
+    // elides dead flags via `fast_edge`.
+    {
+        let code = [
+            0x01, 0xd0, // head: add eax, edx (kills ALL flags)
+            0x39, 0xd8, // cmp eax, ebx
+            0x7c, 0xfa, // jl head (-6)
+            0xcc,
+        ];
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let (writes, _) = register_facts(&insns);
+        let plan = super::flags::analyze(&insns, &writes, false, &exit_live);
+        assert!(!plan.ops[2].cold_after.is_empty());
+    }
+
+    // 3. Verify fallthrough dead-flag elision: `add eax, edx` ending a trace
+    //    at a backward branch (or jmp) to `sub rsp, 0x28`.
+    {
+        // Unit 0 at CODE: add eax, edx; jmp target
+        // target at CODE+7: sub rsp, 0x28; int3
+        let code = [
+            0x01, 0xd0, // add eax, edx
+            0xeb, 0x03, // jmp +3 (CODE + 7)
+            0x90, 0x90, 0xcc, // padding
+            0x48, 0x83, 0xec, 0x28, 0xcc, // target: sub rsp, 0x28; int3
+        ];
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let (writes, _) = register_facts(&insns);
+        let plan = super::flags::analyze(&insns, &writes, false, &exit_live);
+        assert_eq!(plan.ops[0].write, 0);
+        assert!(!plan.ops[1].cold_after.is_empty());
+    }
+
+    // 4. Differential execution against Tier 0 across taken jcc, fallthrough,
+    //    partial kills (xor/adc/cmov), faulting target, and small/large fuels.
+    let diff_targets: &[&[u8]] = &[
+        &[0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc4, 0x28], // sub rsp,0x28; add rsp,0x28
+        &[0x31, 0xc0, 0x9c, 0x58], // xor eax,eax; pushfq; pop rax (observes AF!)
+        &[0x11, 0xd0, 0x9c, 0x58], // adc eax,edx; pushfq; pop rax (observes CF!)
+        &[
+            0x0f, 0x44, 0xc2, 0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc4, 0x28,
+        ], // cmove + sub/add rsp
+        &[0x48, 0x8b, 0x01],       // mov rax,[rcx] (faulting/memory target)
+    ];
+    for &target_bytes in diff_targets {
+        // Loop: add eax, ebx; cmp eax, edx; je target; dec ecx; jnz head; int3
+        // target: <target_bytes>; dec ecx; jnz head; int3
+        let mut code = vec![
+            0x01, 0xd8, // add eax, ebx
+            0x39, 0xd0, // cmp eax, edx
+            0x74, 0x05, // je target (+5 -> offset 11)
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf6, // jnz head (-10)
+            0xcc, // int3
+        ];
+        code.extend_from_slice(target_bytes);
+        code.extend([0xff, 0xc9, 0x75]); // dec ecx; jnz head
+        let back = -(code.len() as i8 + 1);
+        code.push(back as u8);
+        code.push(0xcc);
+
+        for fuel in [1u64, 2, 3, 5, 32, 200] {
+            let (mut native, mut reference) = (cpu(&code), cpu(&code));
+            for c in [&mut native, &mut reference] {
+                c.state.rip = CODE;
+                c.state.regs[0] = 0x10;
+                c.state.regs[1] = 20; // ecx (loop count) & pointer for mov rax,[rcx]
+                c.state.regs[2] = 0x15; // edx
+                c.state.regs[3] = 5; // ebx
+                c.state.regs[4] = STACK;
+                c.state.rflags = 0x217; // AF=1, PF=1, CF=1
+            }
+            if target_bytes == [0x48, 0x8b, 0x01] {
+                // Point rcx to valid DATA so it succeeds on non-faulting test too.
+                native.state.regs[1] = DATA;
+                reference.state.regs[1] = DATA;
+            }
+            for _ in 0..8 {
+                let stop = native.dispatch(fuel).is_some();
+                let mut steps = 0;
+                let mut fault = false;
+                while reference.state != native.state && !fault && steps <= fuel {
+                    fault = reference.state.step(&mut reference.memory).is_err();
+                    steps += 1;
+                }
+                assert_eq!(native.state, reference.state, "fuel {fuel}");
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// spec: A64-AMD64-1, A64-FLAG-2, A64-FLAG-3
+#[test]
+fn bit_branch_negative_immediates_and_compact_imm_match_tier0() {
+    use super::abi;
+    use crate::asm::Asm;
+    use crate::encode::{self as a, Size::X};
+    use crate::translate::front::amd64::trace;
+
+    // 1. Verify `abi::imm` picks single-instruction MOVN / ORR bitmask forms.
+    for (val, max_words) in [
+        (0u64, 1),
+        (u64::MAX, 1),
+        (-16i64 as u64, 1),
+        (0xffff_ffffu64, 1),
+        (0x7fff_ffffu64, 1),
+        (0xffff_ffff_0000_0000u64, 1),
+        (0xffff_ffff_1234_5678u64, 2),
+    ] {
+        let mut asm = Asm::new();
+        abi::imm(&mut asm, abi::r(0), val);
+        let words = asm.finish();
+        assert!(
+            words.len() <= max_words,
+            "imm({val:#x}) emitted {} words (expected <= {max_words})",
+            words.len()
+        );
+    }
+
+    // 2. Verify `test reg, (1<<k); jz/jnz` and sign-bit `test`/`cmp 0; js/jl`
+    //    fuse into a single `tbz`/`tbnz` and emit 0 words for the `test`/`cmp`.
+    for (name, bytes) in [
+        (
+            "test al,1; jnz",
+            &[
+                0xa8u8, 0x01, 0x75, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0, 0x02, 0xcc,
+            ][..],
+        ),
+        (
+            "test ah,4; jz",
+            &[
+                0xf6, 0xc4, 0x04, 0x74, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0, 0x02, 0xcc,
+            ][..],
+        ),
+        (
+            "test edx,0x10; jnz",
+            &[
+                0xf7, 0xc2, 0x10, 0x00, 0x00, 0x00, 0x75, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0,
+                0x02, 0xcc,
+            ][..],
+        ),
+        (
+            "test rax,rax; js",
+            &[
+                0x48, 0x85, 0xc0, 0x78, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0, 0x02, 0xcc,
+            ][..],
+        ),
+        (
+            "cmp ecx,0; jl",
+            &[
+                0x83, 0xf9, 0x00, 0x7c, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0, 0x02, 0xcc,
+            ][..],
+        ),
+    ] {
+        let mut e = cpu(bytes);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let unit = super::tier1::compile(
+            &insns,
+            e.memory.aperture().map(Into::into),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &exit_live,
+        );
+        let prod_words = &unit.words[unit.offsets[0]..unit.offsets[1]];
+        let br_words = &unit.words[unit.offsets[1]..unit.offsets[2]];
+        assert!(
+            prod_words.is_empty(),
+            "{name}: producer emitted {prod_words:?}"
+        );
+        assert_eq!(br_words.len(), 1, "{name}: branch emitted {br_words:?}");
+        assert_eq!(
+            br_words[0] & 0x7e00_0000,
+            0x3600_0000,
+            "{name}: expected tbz/tbnz, got {:#010x}",
+            br_words[0]
+        );
+        // Differential check across edge values including live-flag fallback.
+        for val in [
+            0u64,
+            1,
+            0x10,
+            0x400,
+            0x401,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+            i64::MAX as u64,
+            i64::MIN as u64,
+            u64::MAX,
+        ] {
+            let (mut native, mut reference) = (cpu(bytes), cpu(bytes));
+            for c in [&mut native, &mut reference] {
+                c.state.rip = CODE;
+                c.state.regs[0] = val;
+                c.state.regs[1] = val;
+                c.state.regs[2] = val;
+                c.state.rflags = 0x217;
+            }
+            while native.dispatch(None).is_none() {}
+            while reference
+                .tier0
+                .step(&mut reference.state, &mut reference.memory)
+                .is_none()
+            {}
+            assert_eq!(native.state, reference.state, "{name} val={val:#x}");
+        }
+    }
+
+    // 3. Verify negative-immediate folding for `add/sub/cmp` and zero-idiom `xor`.
+    {
+        // add rax, -16; sub rcx, -8; xor rdx, rdx; cmp eax, -1; je +3; add eax, 1; int3; add eax, 2; int3
+        let code = [
+            0x48, 0x83, 0xc0, 0xf0, // add rax, -16
+            0x48, 0x83, 0xe9, 0xf8, // sub rcx, -8
+            0x31, 0xd2, // xor edx, edx
+            0x83, 0xf8, 0xff, // cmp eax, -1
+            0x74, 0x04, // je +4
+            0x83, 0xc0, 0x01, 0xcc, // add eax, 1; int3
+            0x83, 0xc0, 0x02, 0xcc, // add eax, 2; int3
+        ];
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let unit = super::tier1::compile(
+            &insns,
+            e.memory.aperture().map(Into::into),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &exit_live,
+        );
+        let body = |n: usize| &unit.words[unit.offsets[n]..unit.offsets[n + 1]];
+        assert_eq!(
+            body(0),
+            [a::sub_imm(X, abi::pinned(0), abi::pinned(0), 16, false)]
+        );
+        assert_eq!(
+            body(1),
+            [a::add_imm(X, abi::pinned(1), abi::pinned(1), 8, false)]
+        );
+        assert_eq!(body(2), [a::movz(a::Size::W, abi::pinned(2), 0, 0)]);
+        assert_eq!(body(3), [a::cmn_imm(a::Size::W, abi::pinned(0), 1, false)]);
+
+        for val in [
+            0u64,
+            15,
+            16,
+            0x0001_0000_000f,
+            i32::MIN as u32 as u64,
+            i32::MAX as u64,
+            u32::MAX as u64,
+            u64::MAX,
+        ] {
+            let (mut native, mut reference) = (cpu(&code), cpu(&code));
+            for c in [&mut native, &mut reference] {
+                c.state.rip = CODE;
+                c.state.regs[0] = val;
+                c.state.regs[1] = val;
+                c.state.regs[2] = 0xdead_beef;
+                c.state.rflags = 0x217;
+            }
+            while native.dispatch(None).is_none() {}
+            while reference
+                .tier0
+                .step(&mut reference.state, &mut reference.memory)
+                .is_none()
+            {}
+            assert_eq!(native.state, reference.state, "neg-imm val={val:#x}");
+        }
+    }
+}

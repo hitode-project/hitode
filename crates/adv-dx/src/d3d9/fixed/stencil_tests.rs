@@ -171,7 +171,7 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
                         e,
                         "IDirect3DSurface9",
                         resources::IID_SURFACE,
-                        Payload::Resource(Resource::new_depth(
+                        Payload::Resource(Box::new(Resource::new_depth(
                             owner,
                             adv_abi::types::D3DSURFACE_DESC {
                                 Format: format,
@@ -183,7 +183,7 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
                                 ..Default::default()
                             },
                             depth,
-                        )),
+                        ))),
                     )
                 })
                 .unwrap();

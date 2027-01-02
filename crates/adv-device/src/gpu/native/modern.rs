@@ -683,11 +683,9 @@ impl Render {
     /// A shared pass has no inter-draw barrier or per-draw preparation.
     pub(super) fn can_batch(&self) -> bool {
         let draw = &self.draw;
-        draw.samples == 1
-            && draw.predicate.is_none()
+        draw.predicate.is_none()
             && draw.occlusion.is_none()
             && self.statistics.is_none()
-            && matches!(draw.arguments, DrawArguments::Direct { .. })
             && draw.vertex.writes.is_empty()
             && draw
                 .fragment
@@ -705,10 +703,48 @@ impl Render {
                             && draw
                                 .depth
                                 .as_ref()
-                                .is_none_or(|d| d.view.image().id() != id)
+                                .is_none_or(|d| d.read_only || d.view.image().id() != id)
                     }
                     _ => true,
                 })
+    }
+
+    /// Whether this draw reads any view of `image_id`.
+    pub(super) fn reads_image(&self, image_id: u64) -> bool {
+        self.vertex
+            .iter()
+            .chain(&self.fragment)
+            .any(|binding| match &binding.resource {
+                Bound::Sampled(view) | Bound::StorageImage(view) => view.image().id() == image_id,
+                Bound::ImageAlias(alias) => alias.image.image.id() == image_id,
+                _ => false,
+            })
+    }
+
+    /// Whether this draw reads a byte range overlapping `range` of `target`.
+    pub(super) fn reads_buffer(&self, target: &Buffer, range: Range<u64>) -> bool {
+        let overlaps = |slice: adv_gpu::resource::BufferSlice<'_>| {
+            slice.buffer.same_buffer(target)
+                && slice.offset < range.end
+                && range.start < slice.offset + slice.size
+        };
+        if let Some((index, _)) = &self.draw.index
+            && overlaps(index.binding())
+        {
+            return true;
+        }
+        if let DrawArguments::Indirect(args) = &self.draw.arguments
+            && overlaps(args.buffer.slice(args.range.clone()))
+        {
+            return true;
+        }
+        self.vertex
+            .iter()
+            .chain(&self.fragment)
+            .any(|binding| match &binding.resource {
+                Bound::Uniform(window) | Bound::StorageBuffer(window) => overlaps(window.binding()),
+                _ => false,
+            })
     }
 }
 

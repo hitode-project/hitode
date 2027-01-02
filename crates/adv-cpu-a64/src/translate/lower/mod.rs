@@ -98,7 +98,9 @@ pub(crate) struct InternalLink {
 }
 
 pub(crate) struct Tier1Placement<'a> {
-    pub words: &'a [u32],
+    pub words: &'a mut [u32],
+    pub hot_end: usize,
+    pub far: &'a [(usize, usize)],
     pub sites: &'a [(usize, Site)],
     pub marks: &'a [crate::jit_map::Mark],
     pub retired: u32,

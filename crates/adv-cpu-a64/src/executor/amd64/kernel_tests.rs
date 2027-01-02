@@ -1069,3 +1069,35 @@ fn linked_backedges_call_the_kernel_directly() {
         }
     }
 }
+
+// spec: A64-AMD64-3
+#[test]
+fn repeated_kernel_batches_reuse_cached_direct_lease_until_mapping_change() {
+    let case = copy();
+    let mut e = make(&case.code);
+    let end = G + case.code.len() as u64 - 1;
+    let run_once = |e: &mut Amd64Executor| {
+        e.state.rip = G;
+        (case.setup)(e);
+        while e.state.rip != end {
+            assert_eq!(e.dispatch(None), None);
+        }
+    };
+    run_once(&mut e);
+    assert_eq!(e.kernel_runs(), 1);
+    // Run 2 starts directly in the kernel from iteration 0 (full span); run 3
+    // repeats the exact same full span and must incur ZERO extra page checks!
+    run_once(&mut e);
+    assert_eq!(e.kernel_runs(), 2);
+    let checks_after_second = e.memory.lease_page_checks;
+    assert!(checks_after_second > 0);
+    run_once(&mut e);
+    assert_eq!(e.kernel_runs(), 3);
+    assert_eq!(e.memory.lease_page_checks, checks_after_second);
+    // A protection change bumps window generation and forces re-validation.
+    e.memory.protect(DST, PAGE, Prot::READ.into()).unwrap();
+    e.memory.protect(DST, PAGE, Prot::RW.into()).unwrap();
+    run_once(&mut e);
+    assert_eq!(e.kernel_runs(), 4);
+    assert!(e.memory.lease_page_checks > checks_after_second);
+}

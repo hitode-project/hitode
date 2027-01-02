@@ -164,6 +164,15 @@ impl Encoder {
     pub fn render_pass<'e>(&'e mut self, desc: &RenderPassDesc<'_>) -> RenderPass<'e> {
         self.render_pass_slots(desc, crate::pipeline::dense_color_slots(desc.colors.len()))
     }
+    /// Begin a render pass that never issues occlusion queries, skipping Metal
+    /// visibility buffer attachment.
+    pub fn render_pass_no_occlusion<'e>(&'e mut self, desc: &RenderPassDesc<'_>) -> RenderPass<'e> {
+        let slots = crate::pipeline::dense_color_slots(desc.colors.len());
+        #[cfg(target_vendor = "apple")]
+        return self.inner.render_pass_with_occlusion(desc, slots, false);
+        #[cfg(not(target_vendor = "apple"))]
+        self.inner.render_pass(desc, slots, 0)
+    }
     /// Color attachments in ascending order of the set bits in `slots`.
     pub fn render_pass_slots<'e>(
         &'e mut self,
@@ -182,14 +191,29 @@ impl Encoder {
         slots: u8,
         pipeline: &crate::RenderPipeline,
     ) -> RenderPass<'e> {
+        self.render_pass_for_pipeline_with_occlusion(desc, slots, pipeline, true)
+    }
+    /// Begin a compact pass, attaching Metal visibility state only when
+    /// `occlusion` is true and the device has created an occlusion query set.
+    pub fn render_pass_for_pipeline_with_occlusion<'e>(
+        &'e mut self,
+        desc: &RenderPassDesc<'_>,
+        slots: u8,
+        pipeline: &crate::RenderPipeline,
+        occlusion: bool,
+    ) -> RenderPass<'e> {
         #[cfg(target_vendor = "apple")]
         {
             let _ = pipeline;
-            self.inner.render_pass(desc, slots)
+            self.inner
+                .render_pass_with_occlusion(desc, slots, occlusion)
         }
         #[cfg(not(target_vendor = "apple"))]
-        self.inner
-            .render_pass(desc, slots, pipeline.inner.attachment_reads())
+        {
+            let _ = occlusion;
+            self.inner
+                .render_pass(desc, slots, pipeline.inner.attachment_reads())
+        }
     }
     pub fn compute_pass<'e>(&'e mut self, desc: &ComputePassDesc<'_>) -> ComputePass<'e> {
         self.inner.compute_pass(desc)

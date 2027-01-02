@@ -114,7 +114,7 @@ pub(super) struct State {
     #[cfg(feature = "gpu")]
     last_shared: u32,
     vtables: BTreeMap<&'static str, u32>,
-    current_context: Option<u32>,
+    current_context: Option<(u32, u32)>,
     shadow_sizes: BTreeMap<u64, u32>,
     shadow_pool: Vec<(u64, u32)>,
     shadow_pool_bytes: u64,
@@ -247,7 +247,15 @@ pub(super) fn with_context<R>(
     context: u32,
     body: impl FnOnce(&mut ServiceEnv<'_>) -> R,
 ) -> R {
-    let previous = env.ext.get_mut::<State>().current_context.replace(context);
+    let device = table(env)
+        .get(&env.services.objects, context)
+        .and_then(Object::device)
+        .unwrap_or(0);
+    let previous = env
+        .ext
+        .get_mut::<State>()
+        .current_context
+        .replace((context, device));
     let result = body(env);
     env.ext.get_mut::<State>().current_context = previous;
     result
@@ -575,6 +583,25 @@ fn release(env: &mut Env<'_>) -> Outcome {
 
 fn retire(env: &mut ServiceEnv<'_>, released: Release) -> ServiceOutcome {
     let status = released.references;
+    if released.allocations.is_empty()
+        && released.storage.is_empty()
+        && released.private_interfaces.is_empty()
+        && released.private_interfaces64.is_empty()
+        && {
+            #[cfg(feature = "gpu")]
+            {
+                released.shared.is_empty()
+                    && released.keyed_wakes.is_empty()
+                    && released.forgotten.is_empty()
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                true
+            }
+        }
+    {
+        return ServiceOutcome::Return(status);
+    }
     let (interfaces, interfaces64) = reclaim(env, released);
     drop_private64(env, interfaces64, interfaces, status)
 }
@@ -591,7 +618,9 @@ fn reclaim(env: &mut ServiceEnv<'_>, released: Release) -> (Vec<u32>, Vec<u64>) 
         env.ext.get_mut::<State>().shared.remove(&handle);
     }
     #[cfg(feature = "gpu")]
-    if let Ok(execution) = gpu::execution(env.ext) {
+    if !released.forgotten.is_empty()
+        && let Ok(execution) = gpu::execution(env.ext)
+    {
         for allocation in released.forgotten {
             execution.recording.forget(allocation);
         }
@@ -948,6 +977,29 @@ pub fn configure_devices_ext(
     paths: super::caps::Coverage<'_>,
 ) {
     ext.get_mut::<State>().devices = device::CreateDevices::derive(hardware, paths);
+}
+
+pub(super) fn array_into<T: Pod>(
+    env: &ServiceEnv<'_>,
+    address: u32,
+    out: &mut [T],
+) -> Result<(), Error> {
+    let bytes = size_of_val(out);
+    if bytes == 0 {
+        return Ok(());
+    }
+    if address == 0
+        || !env
+            .vm
+            .mem()
+            .accessible(u64::from(address), bytes, Prot::READ)
+    {
+        return Err(Error::InvalidArgument);
+    }
+    env.vm
+        .mem()
+        .read(u64::from(address), bytemuck::cast_slice_mut(out))
+        .map_err(|_| Error::InvalidArgument)
 }
 
 pub(super) fn array<T: Pod>(

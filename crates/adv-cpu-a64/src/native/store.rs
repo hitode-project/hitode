@@ -11,7 +11,10 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::cache::{CodeCache, links::Links};
+use crate::cache::{
+    ArenaKind, CodeCache, HOT_COLD_ARENA, HOT_COLD_ARENA_TBZ, has_cross_split_tbz, links::Links,
+    relocate_split_code,
+};
 use crate::encode::{NOP, Reg, Size, add_imm, b, bl, br};
 use crate::facts::Key;
 use adv_cpu_core::{CpuState, Memory};
@@ -201,8 +204,10 @@ fn veneer(at: usize, target: usize) -> [u32; 3] {
 #[derive(Default)]
 pub(super) struct Chunk {
     pub(super) owners: FxHashSet<u32>,
-    /// Tier-1 host starts and guest entries in emission order.
+    /// Tier-1 hot/contiguous host starts and guest entries, sorted by start.
     placed: Vec<(usize, u32)>,
+    /// Split Tier-1 cold ranges `(cold_start, cold_end, hot_unit, eip)`, sorted by `cold_start`.
+    cold_placed: Vec<(usize, usize, usize, u32)>,
     helper_base: u32,
     pub(super) helpers: Vec<Helper>,
     /// Veneers are allocated downwards, only when a link crosses a domain.
@@ -212,6 +217,30 @@ pub(super) struct Chunk {
 }
 
 impl Chunk {
+    fn record_placed(&mut self, unit: usize, eip: u32) {
+        if self.placed.last().is_none_or(|&(start, _)| start <= unit) {
+            self.placed.push((unit, eip));
+        } else {
+            let at = self.placed.partition_point(|&(start, _)| start <= unit);
+            self.placed.insert(at, (unit, eip));
+        }
+    }
+
+    fn record_cold_placed(&mut self, cold_start: usize, cold_end: usize, unit: usize, eip: u32) {
+        let entry = (cold_start, cold_end, unit, eip);
+        if self
+            .cold_placed
+            .last()
+            .is_none_or(|&(start, ..)| start < cold_start)
+        {
+            self.cold_placed.push(entry);
+        } else {
+            let at = self
+                .cold_placed
+                .partition_point(|&(start, ..)| start < cold_start);
+            self.cold_placed.insert(at, entry);
+        }
+    }
     fn reserve(&mut self, cache: &mut CodeCache, bytes: usize, count: usize) -> bool {
         if !cache.reserve_tail(bytes, count * VENEER) {
             return false;
@@ -230,8 +259,12 @@ impl Chunk {
     /// Emission-time targets shared by several local instructions. Repointing
     /// one such instruction later uses its own slot.
     fn local(&mut self, cache: &mut CodeCache, target: usize) -> usize {
+        self.local_at(cache, cache.next(), target)
+    }
+
+    fn local_at(&mut self, cache: &mut CodeCache, from: usize, target: usize) -> usize {
         let base = cache.base();
-        if (cache.next() - base) / DOMAIN == (target - base) / DOMAIN {
+        if (from - base) / DOMAIN == (target - base) / DOMAIN {
             return target;
         }
         let offset = self.allocate();
@@ -523,7 +556,15 @@ impl<R> CodeStore<R> {
 
     pub(super) fn placement(&self, pc: usize) -> Option<(usize, u32)> {
         let index = pc.checked_sub(self.cache.base())? / CHUNK;
-        let placed = &self.chunks.get(index)?.placed;
+        let chunk = self.chunks.get(index)?;
+        let cold = &chunk.cold_placed;
+        let at = cold.partition_point(|&(start, ..)| start <= pc);
+        if let Some(&(start, end, unit, eip)) = at.checked_sub(1).map(|i| &cold[i])
+            && (start..end).contains(&pc)
+        {
+            return Some((unit, eip));
+        }
+        let placed = &chunk.placed;
         let end = placed.partition_point(|&(start, _)| start <= pc);
         end.checked_sub(1).map(|i| placed[i])
     }
@@ -690,15 +731,25 @@ impl<R> CodeStore<R> {
         }
         // One initial fallback, next, miss, cold, proved and domain
         // fallback, plus each link and its possible transition.
-        if !self.chunks[self.current].reserve(
-            &mut self.cache,
-            (layout.words.len() + layout.row_failures.len() * 32 + 512) * 4,
-            6 + layout.links.len() * 2,
-        ) {
-            return false;
-        }
-        let fallback = self.chunks[self.current].local(&mut self.cache, fallback);
-        let base = self.cache.next();
+        let reserve_bytes = (layout.words.len() + layout.row_failures.len() * 32 + 512) * 4;
+        let tail_slots = 6 + layout.links.len() * 2;
+        let (base, use_hot) = if reserve_bytes <= HOT_COLD_ARENA {
+            let Some(base) = self.cache.prepare_hot_with_tail(
+                reserve_bytes,
+                tail_slots * VENEER,
+                HOT_COLD_ARENA,
+            ) else {
+                return false;
+            };
+            self.chunks[self.current].reserved += tail_slots;
+            (base, true)
+        } else {
+            if !self.chunks[self.current].reserve(&mut self.cache, reserve_bytes, tail_slots) {
+                return false;
+            }
+            (self.cache.next(), false)
+        };
+        let fallback = self.chunks[self.current].local_at(&mut self.cache, base, fallback);
         let mut entry = ingress::emit(
             (eip, index),
             &site.sample,
@@ -823,7 +874,9 @@ impl<R> CodeStore<R> {
                 (entry.form + word * 4, active)
             })
             .collect();
-        if self.cache.append(&entry.words).is_none() {
+        if use_hot {
+            self.cache.commit_hot(base, &entry.words);
+        } else if self.cache.append(&entry.words).is_none() {
             return false;
         }
         self.chunks[self.current].owners.insert(eip);
@@ -999,7 +1052,7 @@ impl<R> CodeStore<R> {
         }
         let at = self.cache.next();
         let fallback = self.resident_fallback(eip).unwrap();
-        let fallback = self.chunks[self.current].local(&mut self.cache, fallback);
+        let fallback = self.chunks[self.current].local_at(&mut self.cache, at, fallback);
         let (words, points) = ingress::row_retry(eip, at, fallback);
         let Some(entry) = self.cache.append(&words) else {
             return false;
@@ -1268,9 +1321,12 @@ impl<R> CodeStore<R> {
 
     pub(super) fn repoint_tier1(&mut self, eip: u32, checked: usize, counting: bool, offer: bool) {
         let _w = crate::cache::write_batch();
-        let slot = &mut self.table[runtime::table_slot(eip)];
-        if slot[0] == u64::from(eip) {
-            slot[1] = checked as u64;
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        for way in 0..runtime::TABLE_WAYS {
+            if self.table[base + way][0] == key {
+                self.table[base + way][1] = checked as u64;
+            }
         }
         self.repoint_resident_fallback(eip, checked);
         let resident = self.resident(eip).and_then(ResidentSite::entry);
@@ -1396,8 +1452,46 @@ impl<R> CodeStore<R> {
         }
     }
 
+    /// Publishes `eip -> target` into the 2-way indirect table, promoting it to
+    /// MRU way 0 and demoting the previous way 0 into way 1 so colliding EIPs
+    /// remain resident without thrashing.
     pub(super) fn publish_indirect(&mut self, eip: u32, target: usize) {
-        self.table[runtime::table_slot(eip)] = [u64::from(eip), target as u64];
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        let entry = [key, target as u64];
+        if self.table[base][0] == key {
+            self.table[base] = entry;
+        } else {
+            // Promote a way-1 hit or insert a new entry into MRU way 0,
+            // demoting the previous way 0 into way 1.
+            self.table[base + 1] = self.table[base];
+            self.table[base] = entry;
+        }
+    }
+
+    /// Eagerly populates the 2-way indirect table on unit placement without
+    /// demoting an already-resident MRU way-0 target in the same set.
+    pub(super) fn publish_indirect_eager(&mut self, eip: u32, target: usize) {
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        if self.table[base][0] == key {
+            self.table[base][1] = target as u64;
+        } else if self.table[base + 1][0] == key {
+            self.table[base + 1][1] = target as u64;
+        } else if self.table[base] == EMPTY {
+            self.table[base] = [key, target as u64];
+        } else {
+            self.table[base + 1] = [key, target as u64];
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lookup_indirect(&self, eip: u32) -> Option<usize> {
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        (0..runtime::TABLE_WAYS)
+            .find(|&way| self.table[base + way][0] == key)
+            .map(|way| self.table[base + way][1] as usize)
     }
 
     pub(super) fn sync(&mut self) {
@@ -1638,6 +1732,9 @@ impl<R> CodeStore<R> {
         if let Some(sites) = self.faults.sites.get_mut(index) {
             sites.clear();
         }
+        if let Some(extra) = self.faults.extra_sites.get_mut(index) {
+            extra.clear();
+        }
         self.back_points.retain(|pc, _| !victim.contains(pc));
         self.direct_points.retain(|pc, _| !victim.contains(pc));
         self.point_facts.retain(|pc, _| !victim.contains(pc));
@@ -1671,6 +1768,7 @@ impl<R> CodeStore<R> {
         self.chunks.clear();
         self.select_chunk(0);
         self.faults.sites.clear();
+        self.faults.extra_sites.clear();
         self.faults.end.set(self.cache.end());
     }
 
@@ -1738,9 +1836,14 @@ impl<R> CodeStore<R> {
         self.repoint_internal_edges(eip, None, None);
         let dropped = self.tier1.remove(&eip).is_some() | self.chains.remove(&eip).is_some();
         self.tier1_chains.remove(&eip);
-        let slot = &mut self.table[runtime::table_slot(eip)];
-        if slot[0] == u64::from(eip) {
-            *slot = EMPTY;
+        let base = runtime::table_slot(eip);
+        let key = u64::from(eip);
+        if self.table[base + 1][0] == key {
+            self.table[base + 1] = EMPTY;
+        }
+        if self.table[base][0] == key {
+            self.table[base] = self.table[base + 1];
+            self.table[base + 1] = EMPTY;
         }
         if let Some(targets) = self.table_sources.remove(&eip) {
             for target in targets {
@@ -1879,13 +1982,15 @@ impl<R> CodeStore<R> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn place_tier1(
         &mut self,
         eip: u32,
-        work: &crate::translate::lower::Tier1Placement<'_>,
+        work: &mut crate::translate::lower::Tier1Placement<'_>,
         unit: &Unit,
         key: Key,
         record_cost: bool,
+        arena: ArenaKind,
         mut counter: impl FnMut(u32) -> (u64, u32),
     ) -> Option<Tier1Unit> {
         let _w = crate::cache::write_batch();
@@ -1896,19 +2001,155 @@ impl<R> CodeStore<R> {
             .sum::<usize>()
             + work.internal_links.len()
             + usize::from(work.version.miss.is_some());
-        if work.far_overflow
-            || !self.chunks[self.current].reserve(&mut self.cache, work.words.len() * 4, slots)
-        {
-            return None;
-        }
-        let entry = self.install_unit(
-            eip,
-            work.words,
-            work.sites,
-            work.retired,
-            work.marks,
-            work.version,
-        )?;
+        let total_bytes = work.words.len() * 4;
+        let hot_bytes = work.hot_end * 4;
+        let cold_bytes = total_bytes.saturating_sub(hot_bytes);
+        let split_hot = arena == ArenaKind::Hot
+            && !work.far_overflow
+            && unit.tables.is_empty()
+            && hot_bytes > 0
+            && cold_bytes > 0
+            && total_bytes <= HOT_COLD_ARENA
+            && !has_cross_split_tbz(&work.words[..work.hot_end], &work.words[work.hot_end..]);
+        let split_cold = arena == ArenaKind::Cold
+            && !work.far_overflow
+            && unit.tables.is_empty()
+            && hot_bytes > 0
+            && cold_bytes > 0
+            && total_bytes <= HOT_COLD_ARENA_TBZ;
+        let contig_hot = arena == ArenaKind::Hot
+            && !split_hot
+            && !work.far_overflow
+            && unit.tables.is_empty()
+            && total_bytes > 0
+            && total_bytes <= HOT_COLD_ARENA;
+
+        let (entry, hot_base, cold_base) = if split_hot || split_cold {
+            let max_span = if split_hot {
+                HOT_COLD_ARENA
+            } else {
+                HOT_COLD_ARENA_TBZ
+            };
+            let placement = self.cache.reserve_split_in_arena_with_tail(
+                arena,
+                hot_bytes,
+                cold_bytes,
+                slots * VENEER,
+                max_span,
+            )?;
+            self.chunks[self.current].reserved += slots;
+            let cold_delta = placement.cold as isize - (placement.hot + hot_bytes) as isize;
+            for &(index, _) in work.far {
+                let is_bl = (work.words[index] & 0xfc00_0000) == 0x9400_0000;
+                work.words[index] = if is_bl { bl(0) } else { b(0) };
+            }
+            let (hot_words, cold_words) = work.words.split_at_mut(work.hot_end);
+            let relocated = relocate_split_code(hot_words, cold_words, cold_delta, &[]);
+            assert!(relocated, "i386 Tier-1 split relocation exceeded reach");
+            for &(index, to) in work.far {
+                let pc = if index < work.hot_end {
+                    placement.hot + index * 4
+                } else {
+                    placement.cold + (index - work.hot_end) * 4
+                };
+                let offset = i32::try_from(to as i64 - pc as i64)
+                    .ok()
+                    .filter(|offset| (-(1 << 27)..(1 << 27)).contains(offset))
+                    .expect("split far branch inside one domain");
+                work.words[index] = if work.words[index] == bl(0) {
+                    bl(offset)
+                } else {
+                    b(offset)
+                };
+            }
+            self.cache.write_split(
+                placement,
+                &work.words[..work.hot_end],
+                &work.words[work.hot_end..],
+            );
+            self.faults
+                .append_split(placement.hot, placement.cold, hot_bytes, work.sites);
+            crate::jit_map::record_split(
+                placement.hot,
+                &work.words[..work.hot_end],
+                placement.cold,
+                &work.words[work.hot_end..],
+                eip,
+                work.retired,
+                work.marks,
+                if split_hot { "a64-hot" } else { "a64" },
+            );
+            self.chunks[self.current].record_placed(placement.hot, eip);
+            self.chunks[self.current].record_cold_placed(
+                placement.cold,
+                placement.cold + cold_bytes,
+                placement.hot,
+                eip,
+            );
+            self.record_owner(eip);
+            let map = |offset: usize| {
+                if offset < hot_bytes {
+                    placement.hot + offset
+                } else {
+                    placement.cold + (offset - hot_bytes)
+                }
+            };
+            let entry = Tier1Unit {
+                unit: placement.hot,
+                body: map(work.version.body),
+                miss: work.version.miss.map(map),
+                retired: work.retired,
+            };
+            (entry, placement.hot, placement.cold)
+        } else if contig_hot {
+            let base =
+                self.cache
+                    .prepare_hot_with_tail(total_bytes, slots * VENEER, HOT_COLD_ARENA)?;
+            self.chunks[self.current].reserved += slots;
+            for &(index, to) in work.far {
+                let pc = base + index * 4;
+                let offset = i32::try_from(to as i64 - pc as i64)
+                    .ok()
+                    .filter(|offset| (-(1 << 27)..(1 << 27)).contains(offset))
+                    .expect("hot far branch inside one domain");
+                let is_bl = (work.words[index] & 0xfc00_0000) == 0x9400_0000;
+                work.words[index] = if is_bl { bl(offset) } else { b(offset) };
+            }
+            self.cache.commit_hot(base, work.words);
+            self.faults.append(base, work.sites);
+            let entry = Tier1Unit {
+                unit: base,
+                body: base + work.version.body,
+                miss: work.version.miss.map(|offset| base + offset),
+                retired: work.retired,
+            };
+            crate::jit_map::record(base, work.words, eip, work.retired, work.marks, "a64-hot");
+            self.chunks[self.current].record_placed(base, eip);
+            self.record_owner(eip);
+            (entry, base, base + hot_bytes)
+        } else {
+            if work.far_overflow
+                || !self.chunks[self.current].reserve(&mut self.cache, total_bytes, slots)
+            {
+                return None;
+            }
+            let entry = self.install_unit(
+                eip,
+                work.words,
+                work.sites,
+                work.retired,
+                work.marks,
+                work.version,
+            )?;
+            (entry, entry.unit, entry.unit + hot_bytes)
+        };
+        let map_addr = |offset: usize| {
+            if offset < hot_bytes {
+                hot_base + offset
+            } else {
+                cold_base + (offset - hot_bytes)
+            }
+        };
         let at = entry.unit;
         if !unit.tables.is_empty() {
             let source_targets = self.table_sources.entry(eip).or_default();
@@ -1929,13 +2170,13 @@ impl<R> CodeStore<R> {
         };
         let mut has_backedge = false;
         for link in work.links {
-            let point = at + link.offset;
+            let point = map_addr(link.offset);
             if proofs.mask() != 0 {
                 self.point_facts.insert(point, proofs);
             }
             self.points.push((point, link.eip, link.main));
             if let Some(transition) = link.direct {
-                self.direct_points.insert(point, at + transition);
+                self.direct_points.insert(point, map_addr(transition));
             }
             if link.back {
                 has_backedge = true;
@@ -1951,17 +2192,17 @@ impl<R> CodeStore<R> {
         }
         for link in work.internal_links {
             let edge = InternalEdge {
-                point: at + link.point,
-                target: at + link.target,
-                transition: at + link.transition,
-                link: at + link.link,
+                point: map_addr(link.point),
+                target: map_addr(link.target),
+                transition: map_addr(link.transition),
+                link: map_addr(link.link),
                 source: eip,
                 unit: at,
                 source_pc: link.source_pc,
                 back: link.counter.is_some(),
                 sensor: link.sensor.map(|offset| {
                     let words = &work.words[offset / 4..];
-                    (at + offset, std::array::from_fn(|i| words[i]))
+                    (map_addr(offset), std::array::from_fn(|i| words[i]))
                 }),
             };
             if proofs.mask() != 0 {
@@ -1970,7 +2211,7 @@ impl<R> CodeStore<R> {
             let value = if let Some(address_slot) = link.counter {
                 has_backedge = true;
                 let (address, value) = counter(link.eip);
-                self.bind_counter(at + address_slot, address);
+                self.bind_counter(map_addr(address_slot), address);
                 value
             } else {
                 u32::MAX
@@ -2035,7 +2276,7 @@ impl<R> CodeStore<R> {
             retired,
         };
         crate::jit_map::record(unit, words, eip, retired, marks, "a64");
-        self.chunks[self.current].placed.push((unit, eip));
+        self.chunks[self.current].record_placed(unit, eip);
         self.record_owner(eip);
         Some(entry)
     }
@@ -2108,8 +2349,10 @@ pub(super) struct Faults {
     /// Executable range of translated code.
     pub(super) start: usize,
     pub(super) end: Cell<usize>,
-    /// Ascending cache-relative offsets within each independently recycled chunk.
+    /// Monotonically ascending cache-relative offsets within each independently recycled chunk.
     pub(super) sites: Vec<Vec<(u32, Site)>>,
+    /// Cold and rare out-of-order cache-relative sites within each chunk, kept sorted.
+    pub(super) extra_sites: Vec<Vec<(u32, Site)>>,
     pub(super) stub: usize,
     pub(super) capture: FaultCapture,
     /// The shadow stack's guard pages.
@@ -2147,9 +2390,30 @@ impl Faults {
         if index >= self.sites.len() {
             self.sites.resize_with(index + 1, Vec::new);
         }
+        let min_key = sites
+            .iter()
+            .map(|&(offset, _)| (base + offset) as u32)
+            .min()
+            .unwrap();
+        let prev_max = self.sites[index].last().map(|&(at, _)| at);
+        if prev_max.is_some_and(|max| min_key <= max) {
+            if index >= self.extra_sites.len() {
+                self.extra_sites.resize_with(index + 1, Vec::new);
+            }
+            let extra = &mut self.extra_sites[index];
+            for &(offset, site) in sites {
+                let key = (base + offset) as u32;
+                if extra.last().is_none_or(|&(last, _)| key > last) {
+                    extra.push((key, site));
+                } else {
+                    let at = extra.partition_point(|&(existing, _)| existing < key);
+                    extra.insert(at, (key, site));
+                }
+            }
+            return;
+        }
         let chunk = &mut self.sites[index];
         let prev_len = chunk.len();
-        let prev_max = chunk.last().map(|&(at, _)| at);
         // Doubling would leave up to half of a table of several megabytes
         // unused. A quarter still copies each site a bounded number of times.
         if chunk.capacity() - prev_len < sites.len() {
@@ -2164,18 +2428,67 @@ impl Faults {
         if !suffix.is_sorted_by_key(|&(at, _)| at) {
             suffix.sort_unstable_by_key(|&(at, _)| at);
         }
-        if prev_max.is_some_and(|max| chunk[prev_len].0 < max) {
-            chunk.sort_unstable_by_key(|&(at, _)| at);
+    }
+
+    fn append_split(&mut self, hot: usize, cold: usize, hot_bytes: usize, sites: &[(usize, Site)]) {
+        if sites.is_empty() {
+            return;
+        }
+        let hot_off = hot - self.start;
+        let cold_off = cold - self.start;
+        let index = hot_off / CHUNK;
+        debug_assert_eq!(cold_off / CHUNK, index);
+        if index >= self.sites.len() {
+            self.sites.resize_with(index + 1, Vec::new);
+        }
+        if index >= self.extra_sites.len() {
+            self.extra_sites.resize_with(index + 1, Vec::new);
+        }
+        let hot_chunk = &mut self.sites[index];
+        let extra_chunk = &mut self.extra_sites[index];
+        for &(orig, mut site) in sites {
+            let in_cold = orig >= hot_bytes;
+            let pc_off = if in_cold {
+                cold_off + (orig - hot_bytes)
+            } else {
+                hot_off + orig
+            };
+            if site.resume != 0 {
+                let target = (orig as isize + site.resume as isize) as usize;
+                let target_off = if target < hot_bytes {
+                    hot_off + target
+                } else {
+                    cold_off + (target - hot_bytes)
+                };
+                site.resume = (target_off as isize - pc_off as isize) as i32;
+            }
+            let key = pc_off as u32;
+            if !in_cold && hot_chunk.last().is_none_or(|&(last, _)| key > last) {
+                if hot_chunk.capacity() == hot_chunk.len() {
+                    hot_chunk.reserve_exact(1.max(hot_chunk.len() / 4));
+                }
+                hot_chunk.push((key, site));
+            } else if extra_chunk.last().is_none_or(|&(last, _)| key > last) {
+                extra_chunk.push((key, site));
+            } else {
+                let at = extra_chunk.partition_point(|&(existing, _)| existing < key);
+                extra_chunk.insert(at, (key, site));
+            }
         }
     }
 
     pub(super) fn site(&self, pc: usize) -> Option<Site> {
         let offset = pc.checked_sub(self.start)?;
-        let chunk = self.sites.get(offset / CHUNK)?;
-        let index = chunk
-            .binary_search_by_key(&(offset as u32), |&(at, _)| at)
-            .ok()?;
-        Some(chunk[index].1)
+        let index = offset / CHUNK;
+        let key = offset as u32;
+        if let Some(chunk) = self.sites.get(index)
+            && let Ok(i) = chunk.binary_search_by_key(&key, |&(at, _)| at)
+        {
+            return Some(chunk[i].1);
+        }
+        let extra = self.extra_sites.get(index)?;
+        let i = extra.binary_search_by_key(&key, |&(at, _)| at).ok()?;
+        Some(extra[i].1)
     }
 }
 
@@ -2565,6 +2878,7 @@ mod tests {
             start: 0x10000,
             end: Cell::new(0x20000),
             sites: Vec::new(),
+            extra_sites: Vec::new(),
             stub: 0,
             capture: FaultCapture::default(),
             guard: (0, 0),
@@ -2604,5 +2918,174 @@ mod tests {
         ] {
             assert_eq!(faults.site(pc).unwrap().eip, expected);
         }
+    }
+
+    // spec: A64-CTL-1, A64-CTL-4, A64-MEM-10
+    #[test]
+    fn tier1_split_sub_arena_relocates_cross_split_code_sites_and_reclaims_cleanly() {
+        use crate::asm::Asm;
+        use crate::encode::{Size::W, movz, ret};
+        use crate::jit_map::{Mark, Part};
+        use crate::native::Native;
+
+        let mut native = Native::with_lease(0, 2 * CHUNK, 2 * CHUNK).unwrap();
+        let code = &mut native.code;
+        let stubs_exit = code.local_stubs().exit;
+        let empty_unit = Unit::default();
+
+        let build = |hot_ret: u16, cold_ret: u16, eip: u32| {
+            let mut asm = Asm::new();
+            let hot_site = asm.label();
+            let hot_exit = asm.label();
+            let cold_entry = asm.label();
+            let cold_fault = asm.label();
+            asm.bind(hot_site);
+            asm.tbz(true, Reg::new(0), 0, cold_entry);
+            asm.emit(movz(W, Reg::new(0), hot_ret, 0));
+            asm.bind(hot_exit);
+            asm.emit(ret(Reg::LR));
+            let hot_end = asm.words().len();
+            let hot_bytes = hot_end * 4;
+
+            asm.bind(cold_entry);
+            asm.adr(Reg::new(1), hot_site);
+            asm.emit(movz(W, Reg::new(0), cold_ret, 0));
+            asm.b(hot_exit);
+            asm.bind(cold_fault);
+            let far_idx = asm.words().len();
+            asm.emit(b(0));
+            let cold_fault_off = asm.position(cold_fault);
+            let cold_entry_off = asm.position(cold_entry);
+            let words = asm.finish();
+
+            let mut hot_s = dummy_site(eip);
+            hot_s.resume = cold_fault_off as i32;
+            let cold_s = dummy_site(eip + 1);
+            let sites = vec![(0usize, hot_s), (cold_entry_off, cold_s)];
+            let marks = vec![
+                Mark {
+                    offset: 0,
+                    eip,
+                    part: Part::Body,
+                },
+                Mark {
+                    offset: hot_bytes as u32,
+                    eip,
+                    part: Part::Cold,
+                },
+            ];
+            (words, hot_end, vec![(far_idx, stubs_exit)], sites, marks)
+        };
+
+        let (mut w1, hot1, far1, sites1, marks1) = build(11, 22, 0x401000);
+        let (mut w2, hot2, far2, sites2, marks2) = build(33, 44, 0x402000);
+        let mut p1 = crate::translate::lower::Tier1Placement {
+            words: &mut w1,
+            hot_end: hot1,
+            far: &far1,
+            sites: &sites1,
+            marks: &marks1,
+            retired: 2,
+            version: VersionLayout {
+                body: 0,
+                miss: Some(hot1 * 4),
+            },
+            links: &[],
+            internal_links: &[],
+            table_positions: &[],
+            uses_permissions: false,
+            far_overflow: false,
+        };
+        let e1 = code
+            .place_tier1(
+                0x401000,
+                &mut p1,
+                &empty_unit,
+                Key::default(),
+                false,
+                ArenaKind::Cold,
+                |_| (0, 0),
+            )
+            .expect("first split unit");
+        code.set_tier1(0x401000, e1, false, None);
+
+        let mut p2 = crate::translate::lower::Tier1Placement {
+            words: &mut w2,
+            hot_end: hot2,
+            far: &far2,
+            sites: &sites2,
+            marks: &marks2,
+            retired: 2,
+            version: VersionLayout {
+                body: 0,
+                miss: Some(hot2 * 4),
+            },
+            links: &[],
+            internal_links: &[],
+            table_positions: &[],
+            uses_permissions: false,
+            far_overflow: false,
+        };
+        let e2 = code
+            .place_tier1(
+                0x402000,
+                &mut p2,
+                &empty_unit,
+                Key::default(),
+                false,
+                ArenaKind::Cold,
+                |_| (0, 0),
+            )
+            .expect("second split unit");
+        code.set_tier1(0x402000, e2, false, None);
+        code.sync();
+
+        // Hot bodies pack contiguously upward; cold pads pack downward in the sub-arena.
+        assert_eq!(e2.unit, e1.unit + hot1 * 4);
+        let c1 = e1.miss.expect("cold miss address for unit 1");
+        let c2 = e2.miss.expect("cold miss address for unit 2");
+        assert!(c1 > e2.unit + hot2 * 4);
+        assert!(c2 < c1);
+        assert!(c1 + (w1.len() - hot1) * 4 - e1.unit <= HOT_COLD_ARENA_TBZ);
+
+        // Execute both hot and cold paths natively to verify cross-split tbz/adr/b.
+        // SAFETY: synthetic units obey AAPCS64 and are icache-synced.
+        let f1: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(e1.unit) };
+        let f2: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(e2.unit) };
+        assert_eq!(f1(0), 11);
+        assert_eq!(f1(1), 22);
+        assert_eq!(f2(0), 33);
+        assert_eq!(f2(1), 44);
+
+        // Verify far branch in cold was re-patched to `stubs_exit`.
+        let far_pc = c1 + (far1[0].0 - hot1) * 4;
+        assert_eq!(code.cache.word(far_pc), branch(far_pc, stubs_exit));
+
+        // Verify fault sites (monotonic hot + cold in extra_sites) and adjusted resume.
+        assert!(code.faults.sites[0].is_sorted_by_key(|&(at, _)| at));
+        let s1_hot = code.faults.site(e1.unit).expect("hot site 1");
+        assert_eq!(s1_hot.eip, 0x401000);
+        assert_eq!(
+            e1.unit.wrapping_add_signed(s1_hot.resume as isize),
+            far_pc,
+            "cross-split x87 fault resume offset must target cold handler"
+        );
+        assert_eq!(code.faults.site(c1).expect("cold site 1").eip, 0x401001);
+        assert_eq!(code.faults.site(c2).expect("cold site 2").eip, 0x402001);
+
+        // Verify placement() resolves both hot and cold PCs to each unit's hot start.
+        assert_eq!(code.placement(e1.unit), Some((e1.unit, 0x401000)));
+        assert_eq!(code.placement(c1), Some((e1.unit, 0x401000)));
+        assert_eq!(code.placement(e2.unit), Some((e2.unit, 0x402000)));
+        assert_eq!(code.placement(c2), Some((e2.unit, 0x402000)));
+
+        // Grow and reclaim chunk 0: all split sites and placements clear cleanly.
+        assert!(code.grow_chunk());
+        native.reclaim_chunk();
+        let code = &mut native.code;
+        assert!(code.faults.site(e1.unit).is_none());
+        assert!(code.faults.site(c1).is_none());
+        assert!(code.placement(e1.unit).is_none());
+        assert!(code.placement(c1).is_none());
     }
 }

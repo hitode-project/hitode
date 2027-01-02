@@ -13,7 +13,7 @@ use super::{
 use crate::{
     encode::{self as a, Cond, Reg, Shift::Lsl, Size::X},
     policy::worker::COMPUTATION_SLICE,
-    translate::front::amd64::{Instruction, K, M, R, addr32, gpr},
+    translate::front::amd64::{Instruction, K, M, R, addr32, gpr, width},
 };
 
 const RSP: u8 = 4;
@@ -117,6 +117,24 @@ impl Sum {
 
     fn uses(self, reg: u8) -> bool {
         self.base == Some(reg) || self.index.is_some_and(|(index, _)| index == reg)
+    }
+
+    fn uses_any(self, mask: u16) -> bool {
+        self.base.is_some_and(|b| mask & (1u16 << b) != 0)
+            || self
+                .index
+                .is_some_and(|(index, _)| mask & (1u16 << index) != 0)
+    }
+
+    fn reg_mask(self) -> u16 {
+        let mut mask = 0u16;
+        if let Some(b) = self.base {
+            mask |= 1u16 << b;
+        }
+        if let Some((index, _)) = self.index {
+            mask |= 1u16 << index;
+        }
+        mask
     }
 }
 
@@ -331,7 +349,12 @@ impl Walk {
                 found.push(None);
                 continue;
             };
-            found.push(explicit(i).then(|| self.address(&now, i)).flatten());
+            let access_mem = explicit(i)
+                || (stack_branch_mem(i)
+                    && !(i.mnemonic() == M::Pop
+                        && (matches!(i.memory_base(), R::RSP | R::ESP)
+                            || matches!(i.memory_index(), R::RSP | R::ESP))));
+            found.push(access_mem.then(|| self.address(&now, i)).flatten());
             let mut result = self.result(&now, i);
             let stack = now[usize::from(RSP)]
                 .filter(|sum| sum.same_registers(Sum::entry(RSP)) && sum.low == sum.high)
@@ -390,6 +413,14 @@ pub(super) fn explicit(i: &Instruction) -> bool {
         && matches!(i.memory_size().size(), 1..=16)
 }
 
+/// Explicit memory operand of a stack or indirect branch instruction (`Call`,
+/// `Jmp`, `Push`, `Pop`), separate from its implicit `RSP` stack slot.
+fn stack_branch_mem(i: &Instruction) -> bool {
+    matches!(i.mnemonic(), M::Call | M::Jmp | M::Push | M::Pop)
+        && i.op_kinds().any(|k| k == K::Memory)
+        && matches!(i.memory_size().size(), 1..=16)
+}
+
 /// The instructions that every run of a unit reaches unless one faults.
 /// Each takes its turn in order, so a branch hides what it can skip, and
 /// one that can leave the unit hides everything behind it.
@@ -431,11 +462,15 @@ pub(super) fn prove(
     writes: &[u16],
     optimize: bool,
     reached: Option<&[bool]>,
+    policy: super::tier1::GuardPolicy,
     proof: &mut Proof,
 ) -> Option<Guards> {
     let window = l.window?;
     let slack = (window.guard_end - window.width) as i64;
-    let open = |n: usize| explicit(&insns[n]) && !proof.elide[n];
+    let open = |n: usize| {
+        explicit(&insns[n]) && !proof.elide[n]
+            || stack_branch_mem(&insns[n]) && !proof.operand_elide[n]
+    };
     if slack == 0 || !(0..insns.len()).any(open) {
         return None;
     }
@@ -453,20 +488,36 @@ pub(super) fn prove(
         .into_iter()
         .enumerate()
     {
-        let Some(sum) = sum.filter(|_| !proof.elide[at]) else {
+        let stack_branch = stack_branch_mem(&insns[at]);
+        let already = if stack_branch {
+            proof.operand_elide[at]
+        } else {
+            proof.elide[at]
+        };
+        let Some(sum) = sum.filter(|_| !already) else {
             continue;
         };
         // No native access is wider, whatever size the operand states.
         let end = sum.high + WIDEST;
+        if stack_branch && (sum.uses(RSP) || sum.index.is_some() || sum.low < 0 || end > slack) {
+            continue;
+        }
         if sum.constant() {
             let base = window.base as i128;
-            proof.elide[at] =
+            let covered =
                 i128::from(sum.low) >= base && i128::from(end) <= base + window.guard_end as i128;
-        } else if end - sum.low > slack {
+            if stack_branch {
+                proof.operand_elide[at] = covered;
+            } else {
+                proof.elide[at] = covered;
+            }
+        } else if sum.uses_any(policy.rejected_regs) || end - sum.low > slack {
             continue;
-        } else if sum.same_registers(Sum::entry(RSP))
+        } else if !stack_branch
+            && policy.allows_stack()
+            && sum.same_registers(Sum::entry(RSP))
             && required(at)
-            && proof.cover(sum.low, optimize)
+            && proof.cover(sum.low, end, optimize)
         {
             proof.elide[at] = true;
         } else {
@@ -495,7 +546,26 @@ pub(super) fn prove(
                 && covered.iter().all(|o| o.end <= slack);
             lowest.push(if bare { Sum { low: 0, ..sum } } else { sum });
             for o in covered {
-                proof.elide[o.at] = true;
+                if stack_branch_mem(&insns[o.at]) {
+                    proof.operand_elide[o.at] = true;
+                } else {
+                    proof.elide[o.at] = true;
+                }
+            }
+            if bare {
+                for o in &operands {
+                    if o.sum.base == sum.base
+                        && o.sum.index.is_none()
+                        && o.sum.low >= 0
+                        && o.end <= slack
+                    {
+                        if stack_branch_mem(&insns[o.at]) {
+                            proof.operand_elide[o.at] = true;
+                        } else {
+                            proof.elide[o.at] = true;
+                        }
+                    }
+                }
             }
         }
         rest = next;
@@ -514,6 +584,177 @@ pub(super) fn prove(
     })
 }
 
+/// Prove mid-unit base registers that are dereferenced at least twice across
+/// intervening memory accesses or control-flow joins where single-register
+/// guard reuse (`x6`) would otherwise thrash. Returns the base register to
+/// guard immediately before instruction `n`, if any, and marks all dominated
+/// accesses in that live range as aperture-elided.
+pub(super) fn prove_mid(
+    l: &Lower<'_>,
+    insns: &[Instruction],
+    writes: &[u16],
+    plan: &super::flags::Plan,
+    policy: super::tier1::GuardPolicy,
+    proof: &mut Proof,
+) -> Vec<Option<u8>> {
+    let mut guards = vec![None; insns.len()];
+    let Some(window) = l.window else {
+        return guards;
+    };
+    let slack = (window.guard_end - window.width) as i64;
+    if slack <= WIDEST {
+        return guards;
+    }
+    let base_only = |i: &Instruction| -> Option<u8> {
+        if !(explicit(i) || stack_branch_mem(i))
+            || i.mnemonic() == M::Nop
+            || addr32(i)
+            || matches!(i.memory_segment(), R::FS | R::GS)
+            || !i.memory_base().is_gpr64()
+            || i.memory_index() != R::None
+        {
+            return None;
+        }
+        let reg = gpr(i.memory_base()).index as u8;
+        if reg == RSP || !policy.allows_reg(reg) {
+            return None;
+        }
+        let disp = i.memory_displacement64() as i64;
+        (disp >= 0 && disp + WIDEST <= slack).then_some(reg)
+    };
+    let clobbers_x6 = |idx: usize| -> bool {
+        let i = &insns[idx];
+        let cmp_clobbers = matches!(i.mnemonic(), M::Cmp | M::Test)
+            && (plan.ops.get(idx + 1).is_some_and(|next| {
+                next.compare_needs_z(
+                    i.mnemonic(),
+                    idx,
+                    width(i),
+                    plan.ops[idx].keep,
+                    insns[idx + 1].is_jcc_short_or_near(),
+                )
+            }) || (i.mnemonic() == M::Test
+                && plan.ops[idx].write == 0
+                && plan.ops[idx].keep.is_some()));
+        cmp_clobbers
+            || matches!(
+                i.mnemonic(),
+                M::Push
+                    | M::Pop
+                    | M::Call
+                    | M::Leave
+                    | M::Pause
+                    | M::Cmpxchg16b
+                    | M::Crc32
+                    | M::Shld
+                    | M::Shrd
+            )
+            || i.is_string_instruction()
+            || (i.mnemonic() == M::Lea
+                && super::flags::immediate((i.memory_displacement64() as i64).unsigned_abs())
+                    .is_none())
+            || matches!(i.memory_segment(), R::FS | R::GS)
+    };
+    let branch_target: Vec<Option<usize>> = insns
+        .iter()
+        .enumerate()
+        .map(|(n, i)| {
+            ((i.mnemonic() == M::Jmp || i.is_jcc_short_or_near())
+                && i.op0_kind() == K::NearBranch64)
+                .then(|| {
+                    insns
+                        .iter()
+                        .position(|j| j.ip() == i.near_branch_target())
+                        .filter(|&to| to > n)
+                })
+                .flatten()
+        })
+        .collect();
+    let mut bypass = vec![false; insns.len()];
+    let mut covered = Vec::new();
+    for first in 0..insns.len() {
+        let first_elided = if stack_branch_mem(&insns[first]) {
+            proof.operand_elide[first]
+        } else {
+            proof.elide[first]
+        };
+        if first_elided || matches!(insns[first].mnemonic(), M::Jmp | M::Ret) {
+            continue;
+        }
+        let Some(reg) = base_only(&insns[first]) else {
+            continue;
+        };
+        if writes[first] & (1 << reg) != 0 {
+            continue;
+        }
+        bypass.fill(false);
+        for &to in branch_target[..first].iter().flatten() {
+            if to > first {
+                bypass[to] = true;
+            }
+        }
+        covered.clear();
+        for k in (first + 1)..insns.len() {
+            if writes[k - 1] & (1 << reg) != 0 {
+                break;
+            }
+            // A stitched trace can continue past a matched `RET` straight into
+            // the caller; never let a bypassed branch cross a `RET` boundary.
+            if matches!(insns[k].mnemonic(), M::Ret) {
+                break;
+            }
+            if bypass[k] {
+                if insns[k].mnemonic() != M::Jmp && k + 1 < insns.len() {
+                    bypass[k + 1] = true;
+                }
+                if let Some(to) = branch_target[k] {
+                    bypass[to] = true;
+                }
+                continue;
+            }
+            let k_elided = if stack_branch_mem(&insns[k]) {
+                proof.operand_elide[k]
+            } else {
+                proof.elide[k]
+            };
+            if !k_elided && base_only(&insns[k]) == Some(reg) {
+                covered.push(k);
+            }
+            if matches!(insns[k].mnemonic(), M::Jmp) {
+                break;
+            }
+        }
+        let Some(&last) = covered.last() else {
+            continue;
+        };
+        let thrashes = clobbers_x6(first)
+            || ((first + 1)..=last).any(|j| {
+                plan.joins[j]
+                    || (j < last
+                        && (clobbers_x6(j)
+                            || (!covered.contains(&j)
+                                && ((explicit(&insns[j]) && insns[j].mnemonic() != M::Nop)
+                                    || stack_branch_mem(&insns[j])))))
+            });
+        if thrashes {
+            guards[first] = Some(reg);
+            if stack_branch_mem(&insns[first]) {
+                proof.operand_elide[first] = true;
+            } else {
+                proof.elide[first] = true;
+            }
+            for &k in &covered {
+                if stack_branch_mem(&insns[k]) {
+                    proof.operand_elide[k] = true;
+                } else {
+                    proof.elide[k] = true;
+                }
+            }
+        }
+    }
+    guards
+}
+
 /// What a loop has to check before its first iteration.
 pub(super) struct Guards {
     fuel: Option<u64>,
@@ -522,6 +763,13 @@ pub(super) struct Guards {
 }
 
 impl Guards {
+    /// Bitmask of guest GPRs checked by entry aperture guards in this unit.
+    pub fn reg_mask(&self) -> u16 {
+        self.lowest
+            .iter()
+            .fold(0u16, |mask, sum| mask | sum.reg_mask())
+    }
+
     pub fn emit(&self, l: &mut Lower<'_>) {
         if let Some(fuel) = self.fuel {
             imm(&mut l.a, r(4), fuel);

@@ -22,11 +22,11 @@ use crate::{
         Shift::Lsl,
         Size::{W, X},
     },
-    policy::amd64::{MIN_BLOCK_BYTES, MIN_LINKED_COPY_BYTES, MIN_PACK, MIN_ROWS, TRACE},
+    policy::amd64::{HELD, MIN_BLOCK_BYTES, MIN_LINKED_COPY_BYTES, MIN_PACK, MIN_ROWS, TRACE},
     translate::front::amd64::{FlowControl, Instruction, K, M, gpr, trace, width},
 };
-use adv_cpu_core::amd64::{Access, Amd64State, SparseMemory};
-use std::{arch::aarch64::*, ops::Range};
+use adv_cpu_core::amd64::{Access, Amd64State, DirectLease, SparseMemory};
+use std::{arch::aarch64::*, cell::RefCell, ops::Range};
 
 const PAGE: u64 = adv_cpu_core::amd64::PAGE_SIZE as u64;
 
@@ -179,6 +179,101 @@ enum Kind {
     Pack(Vec<(Pointer, [Channel; 4])>),
 }
 
+/// Cached validated direct-view page grants for repeated kernel invocations
+/// while the memory view's generation stays unchanged.
+#[derive(Default)]
+struct LeaseCache {
+    lease: Option<DirectLease>,
+    held: Vec<(Range<u64>, Access)>,
+}
+
+impl LeaseCache {
+    fn page_range(span: &Range<u64>) -> Range<u64> {
+        let start = span.start & !(PAGE - 1);
+        let end = ((span.end - 1) & !(PAGE - 1)).saturating_add(PAGE);
+        start..end
+    }
+
+    fn coalesce(&mut self) {
+        self.held
+            .sort_unstable_by_key(|(r, a)| (*a == Access::Write, r.start));
+        self.held.dedup_by(|(next, b), (prev, a)| {
+            if a != b || next.start > prev.end {
+                return false;
+            }
+            prev.end = prev.end.max(next.end);
+            true
+        });
+    }
+
+    fn grant(
+        &mut self,
+        memory: &mut SparseMemory,
+        grants: &[(Range<u64>, Access)],
+    ) -> Option<usize> {
+        if let Some(lease) = self.lease
+            && let Some(base) = memory.direct_base(lease)
+        {
+            if grants.iter().all(|(span, access)| {
+                self.held
+                    .iter()
+                    .any(|(h, a)| a == access && span.start >= h.start && span.end <= h.end)
+            }) {
+                return Some(base);
+            }
+            let mut missing = Vec::new();
+            for (span, access) in grants {
+                let mut at = span.start;
+                for (h, a) in &self.held {
+                    if a != access || h.end <= at {
+                        continue;
+                    }
+                    if h.start >= span.end {
+                        break;
+                    }
+                    if at < h.start {
+                        missing.push((at..h.start, *access));
+                    }
+                    at = h.end;
+                    if at >= span.end {
+                        break;
+                    }
+                }
+                if at < span.end {
+                    missing.push((at..span.end, *access));
+                }
+            }
+            if missing.is_empty() {
+                return Some(base);
+            }
+            let lease = memory.direct_lease(&missing)?;
+            let base = memory.direct_base(lease)?;
+            self.lease = Some(lease);
+            for (span, access) in grants {
+                self.held.push((Self::page_range(span), *access));
+            }
+            self.coalesce();
+            if self.held.len() > HELD {
+                self.held.clear();
+                for (span, access) in grants {
+                    self.held.push((Self::page_range(span), *access));
+                }
+                self.coalesce();
+            }
+            return Some(base);
+        }
+        self.held.clear();
+        let lease = memory.direct_lease(grants)?;
+        let base = memory.direct_base(lease)?;
+        self.lease = Some(lease);
+        for (span, access) in grants {
+            self.held.push((Self::page_range(span), *access));
+        }
+        self.coalesce();
+        Some(base)
+    }
+}
+
 pub(super) struct Kernel {
     kind: Kind,
     operands: Vec<Operand>,
@@ -189,6 +284,7 @@ pub(super) struct Kernel {
     count: u64,
     /// The owner's slot for observed iterations.
     pub counter: usize,
+    lease_cache: RefCell<LeaseCache>,
 }
 
 fn combine(terms: &Terms, steps: &[Linear; 16]) -> Option<Linear> {
@@ -575,10 +671,15 @@ impl Kernel {
         imm(&mut a, r(4), enough);
         a.emit(a::cmp(size, abi::pinned(self.latch.counter), r(4), Lsl, 0));
         branch(&mut a, Some(Cond::Lo), unit.entry);
+        let fp_clean = matches!(
+            self.kind,
+            Kind::Copy { .. } | Kind::Fill { .. } | Kind::Pack(_)
+        );
         abi::call(
             &mut a,
             enter as *const () as usize,
             std::ptr::from_ref(self) as u64,
+            fp_clean,
         );
         branch(&mut a, Some(Cond::Ne), unit.entry);
         branch(&mut a, None, link.cold);
@@ -658,6 +759,7 @@ impl Kernel {
             latch,
             count: insns.len() as u64,
             counter: 0,
+            lease_cache: RefCell::default(),
         })
     }
 
@@ -709,20 +811,20 @@ impl Kernel {
         }
         let mut grants: Grants = [const { (0..0, Access::Read) }; _];
         let grants = self.grants(&spans[..self.operands.len()], &mut grants)?;
-        // SAFETY: every access stays in a granted span of the direct view.
-        // Written spans are disjoint from all others, apart from the filter
-        // reading its own output row first. All pointers end with the lease.
+        let base = self.lease_cache.borrow_mut().grant(memory, grants)?;
+        // SAFETY: every access stays in a granted span of the direct view
+        // validated for the current memory generation. Written spans are
+        // disjoint from all others, apart from the filter reading its own
+        // output row first. All pointers end before returning.
         unsafe {
-            memory.with_direct_lease(grants, |base| {
-                let cursor = |p: Pointer| {
-                    let (start, step) = addresses[p.stream];
-                    Cursor {
-                        at: base.wrapping_add((start + p.offset) as usize) as *mut u8,
-                        step: step as isize,
-                    }
-                };
-                self.execute(state, cursor, n as usize)
-            })??;
+            let cursor = |p: Pointer| {
+                let (start, step) = addresses[p.stream];
+                Cursor {
+                    at: base.wrapping_add((start + p.offset) as usize) as *mut u8,
+                    step: step as isize,
+                }
+            };
+            self.execute(state, cursor, n as usize)?;
         }
         // Steps only depend on registers that stay the same.
         for (reg, step) in &self.steps {

@@ -16,24 +16,94 @@ use std::{
 };
 
 pub(super) const PAGE_BYTES: u64 = 8 << 20;
+const MAX_IDLE_BYTES: u64 = 32 << 20;
 
 struct Block {
+    page_id: u64,
     buffer: Buffer,
     offset: u64,
 }
 
-type Free = Mutex<[Vec<Block>; u32::BITS as usize + 1]>;
+struct RetainedPage {
+    size: u64,
+    cached_blocks: usize,
+}
+
+struct FreePool {
+    classes: [Vec<Block>; u32::BITS as usize + 1],
+    /// Distinct backing buffers currently kept alive by cached free blocks,
+    /// keyed by `Buffer::id()`. Tracking backing pages (not just individual
+    /// block sizes) guarantees fragmented release orders cannot pin unbounded
+    /// 8 MiB upload pages.
+    pages: rustc_hash::FxHashMap<u64, RetainedPage>,
+    retained_backing_bytes: u64,
+}
+
+impl FreePool {
+    fn new() -> Self {
+        Self {
+            classes: std::array::from_fn(|_| Vec::new()),
+            pages: rustc_hash::FxHashMap::default(),
+            retained_backing_bytes: 0,
+        }
+    }
+
+    fn pop(&mut self, class: usize) -> Option<Block> {
+        let block = self.classes[class].pop()?;
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.pages.entry(block.page_id)
+        {
+            entry.get_mut().cached_blocks -= 1;
+            if entry.get().cached_blocks == 0 {
+                let page = entry.remove();
+                self.retained_backing_bytes = self.retained_backing_bytes.saturating_sub(page.size);
+            }
+        }
+        Some(block)
+    }
+
+    fn release(&mut self, class: usize, block: Block) {
+        if let Some(page) = self.pages.get_mut(&block.page_id) {
+            page.cached_blocks += 1;
+            self.classes[class].push(block);
+            return;
+        }
+        let page_size = block.buffer.desc().size;
+        if self.retained_backing_bytes.saturating_add(page_size) <= MAX_IDLE_BYTES {
+            self.retained_backing_bytes += page_size;
+            self.pages.insert(
+                block.page_id,
+                RetainedPage {
+                    size: page_size,
+                    cached_blocks: 1,
+                },
+            );
+            self.classes[class].push(block);
+        }
+        // Dropping `block` when retaining a new backing page would exceed
+        // `MAX_IDLE_BYTES` releases its `Buffer` ref so excess upload pages
+        // reclaim completely once their remaining leases finish.
+    }
+}
+
+type Free = Mutex<FreePool>;
 
 pub(super) struct Pool {
     free: Arc<Free>,
     page: std::cell::RefCell<Block>,
+    next_page_id: std::cell::Cell<u64>,
 }
 
 impl Pool {
     pub(super) fn new(buffer: Buffer, offset: u64) -> Self {
         Self {
-            free: Arc::new(Mutex::new(std::array::from_fn(|_| Vec::new()))),
-            page: std::cell::RefCell::new(Block { buffer, offset }),
+            free: Arc::new(Mutex::new(FreePool::new())),
+            page: std::cell::RefCell::new(Block {
+                page_id: 0,
+                buffer,
+                offset,
+            }),
+            next_page_id: std::cell::Cell::new(1),
         }
     }
 
@@ -50,7 +120,7 @@ impl Pool {
             .max(16);
         let size_class = u64::from(size.max(align)).next_power_of_two();
         let class = size_class.trailing_zeros() as usize;
-        let block = self.free.lock().unwrap()[class].pop();
+        let block = self.free.lock().unwrap().pop(class);
         let block = match block {
             Some(block) => block,
             None => {
@@ -58,6 +128,9 @@ impl Pool {
                 let extent = size_class.min(limits.max_buffer_size);
                 let mut offset = page.offset.next_multiple_of(u64::from(align));
                 if offset + extent > page.buffer.desc().size {
+                    let page_id = self.next_page_id.get();
+                    self.next_page_id.set(page_id + 1);
+                    page.page_id = page_id;
                     page.buffer = device
                         .create_buffer(&BufferDesc {
                             size: PAGE_BYTES.max(extent),
@@ -74,6 +147,7 @@ impl Pool {
                 }
                 page.offset = offset + extent;
                 Block {
+                    page_id: page.page_id,
                     buffer: page.buffer.clone(),
                     offset,
                 }
@@ -98,7 +172,9 @@ struct Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.free.lock().unwrap()[self.class].push(self.block.take().unwrap());
+        if let Some(block) = self.block.take() {
+            self.free.lock().unwrap().release(self.class, block);
+        }
     }
 }
 
@@ -276,5 +352,58 @@ impl Gpu {
             range: block.offset..end,
             allocation: Arc::new(allocation),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_pool_bounds_retained_backing_pages_under_fragmented_release() {
+        let gpu = super::super::resources::tests::executor();
+        // Allocate enough 1 MiB blocks to span 12 distinct 8 MiB backing pages.
+        let blocks_per_page = (PAGE_BYTES / (1 << 20)) as usize;
+        let page_count = 12usize;
+        let mut live = Vec::with_capacity(blocks_per_page * page_count);
+        for _ in 0..(blocks_per_page * page_count) {
+            live.push(
+                gpu.uniform_window(1 << 20, |out| {
+                    out[0] = 1;
+                    Ok::<_, Error>(())
+                })
+                .unwrap(),
+            );
+        }
+        // Release one block from each page first (worst-case fragmentation),
+        // then drop all remaining blocks.
+        let mut first_per_page = Vec::new();
+        let mut rest = Vec::new();
+        for (i, w) in live.into_iter().enumerate() {
+            if i % blocks_per_page == 0 {
+                first_per_page.push(w);
+            } else {
+                rest.push(w);
+            }
+        }
+        drop(first_per_page);
+        drop(rest);
+
+        let free = gpu.execution.uniforms.free.lock().unwrap();
+        assert!(
+            free.retained_backing_bytes <= MAX_IDLE_BYTES,
+            "retained backing bytes {} exceeded cap {}",
+            free.retained_backing_bytes,
+            MAX_IDLE_BYTES
+        );
+        let distinct_buffers: rustc_hash::FxHashSet<u64> =
+            free.classes.iter().flatten().map(|b| b.page_id).collect();
+        assert_eq!(distinct_buffers.len(), free.pages.len());
+        assert!(
+            (distinct_buffers.len() as u64) * PAGE_BYTES <= MAX_IDLE_BYTES,
+            "distinct retained pages {} exceed {} MiB cap",
+            distinct_buffers.len(),
+            MAX_IDLE_BYTES >> 20
+        );
     }
 }

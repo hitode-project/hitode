@@ -451,10 +451,62 @@ impl Services {
         self.schedule_trace.host_counts(context);
     }
 
+    /// Expire waitable timers due at or before `now_us` once per scheduler pass.
+    pub fn expire_timers_at(&mut self, now_us: u64) {
+        self.objects.expire_timers(now_us);
+    }
+
+    /// Non-blocking check of a waitable object after [`Self::expire_timers_at`]
+    /// has already run for the current scheduler pass.
+    pub fn try_acquire_polled(&mut self, current: CtxId, h: Handle) -> bool {
+        crate::sched::poll_object(&mut self.objects, &[], h, current, true)
+    }
+
+    /// Non-consuming readiness check for a newly installed wait.
+    pub fn is_wait_ready(&mut self, current: CtxId, wait: &Wait) -> bool {
+        match wait {
+            Wait::Yield => true,
+            Wait::Until(t) | Wait::ClockPoll(t) => *t <= self.clock.now_us(),
+            Wait::Object { handle, deadline } => {
+                deadline.is_some_and(|t| t <= self.clock.now_us())
+                    || crate::sched::poll_object(&mut self.objects, &[], *handle, current, false)
+            }
+            Wait::Objects {
+                handles,
+                all,
+                deadline,
+                ..
+            } => {
+                deadline.is_some_and(|t| t <= self.clock.now_us())
+                    || if *all {
+                        !handles.is_empty()
+                            && handles.iter().all(|&h| {
+                                crate::sched::poll_object(&mut self.objects, &[], h, current, false)
+                            })
+                    } else {
+                        handles.iter().any(|&h| {
+                            crate::sched::poll_object(&mut self.objects, &[], h, current, false)
+                        })
+                    }
+            }
+        }
+    }
+
+    /// Acquire a wait set after [`Self::expire_timers_at`] has already run for
+    /// the current scheduler pass, without partially consuming an unsatisfied WaitAll.
+    pub fn try_acquire_objects_polled(
+        &mut self,
+        current: CtxId,
+        handles: &[Handle],
+        all: bool,
+    ) -> Option<WakeReason> {
+        crate::sched::poll_objects(&mut self.objects, &[], handles, current, all)
+    }
+
     /// Non-blocking check of a waitable object for a standalone (non-`Sys`) runner.
     pub fn try_acquire(&mut self, current: CtxId, h: Handle) -> bool {
-        self.objects.expire_timers(self.clock.now_us());
-        crate::sched::poll_object(&mut self.objects, &[], h, current, true)
+        self.expire_timers_at(self.clock.now_us());
+        self.try_acquire_polled(current, h)
     }
 
     /// Acquire a wait set without partially consuming an unsatisfied WaitAll,
@@ -465,8 +517,8 @@ impl Services {
         handles: &[Handle],
         all: bool,
     ) -> Option<WakeReason> {
-        self.objects.expire_timers(self.clock.now_us());
-        crate::sched::poll_objects(&mut self.objects, &[], handles, current, all)
+        self.expire_timers_at(self.clock.now_us());
+        self.try_acquire_objects_polled(current, handles, all)
     }
 
     /// Record an explicit clock jump performed by an external scheduler.
@@ -612,5 +664,31 @@ mod tests {
         });
         assert!(services.set_event(event));
         assert_eq!(check(&services), (true, 3));
+    }
+
+    #[test]
+    fn polled_acquire_observes_hoisted_timer_expiry() {
+        let mut services = Services::new(Clock::virtual_time());
+        let now = services.clock.now_us();
+        let timer = services.objects.insert(Object::Timer {
+            manual_reset: true,
+            signaled: false,
+            deadline: None,
+            period_us: 0,
+        });
+        assert!(services.arm_timer(timer, now + 1_000, 0));
+        services.expire_timers_at(now + 500);
+        assert!(!services.try_acquire_polled(0, timer));
+        assert_eq!(services.try_acquire_objects_polled(0, &[timer], true), None);
+
+        services.expire_timers_at(now + 1_000);
+        assert!(services.try_acquire_polled(0, timer));
+        assert_eq!(
+            services.try_acquire_objects_polled(0, &[timer], true),
+            Some(WakeReason::Objects {
+                index: 0,
+                abandoned: false,
+            })
+        );
     }
 }

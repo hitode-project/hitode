@@ -15,6 +15,7 @@ use super::plan::{
 };
 use super::store::{self, ACTIVE, Active, Faults, Tier1Chain, Tier1Unit, Version};
 use super::{CLEAR_GATE, Checks, Native, Owner, Run, SLICE, STALE_GATE};
+use crate::cache::{ArenaKind, HOT_COLD_ARENA};
 use crate::facts::{self, Key};
 use crate::policy::proved::{ROW_SAMPLE, RowFailure};
 use crate::runtime::record_branch;
@@ -95,7 +96,8 @@ impl Native {
         }
         self.observe_stop(stop);
         self.install_optimized(false);
-        let entry = match self.code.tier1(cpu.eip) {
+        let entry_eip = cpu.eip;
+        let entry = match self.code.tier1(entry_eip) {
             Some(entry) => entry,
             None if !memory.executable(cpu.eip, 1) => {
                 return finish(self, Exit::Event(Event::Fetch), 0);
@@ -353,6 +355,9 @@ impl Native {
         } else if budget_exit {
             self.sample(memory, cpu);
         }
+        if retired != 0 && (exit == Exit::Dispatch || budget_exit) {
+            self.sample_hot_tier1(memory, entry_eip, cpu);
+        }
         self.install_optimized(false);
         if let Some(forms) = &mut self.retired_forms {
             // Native REP elements stay in translated fuel: telling them
@@ -569,6 +574,10 @@ impl Native {
         self.scoped_jobs.clear();
         self.offload.admission.clear();
         self.plans.clear_overlays();
+        self.compacted_bytes = 0;
+        self.compacted_eips.clear();
+        self.compact_stalled_used = None;
+        self.hot_samples = [(0, 0); 64];
         self.forget_dynamic();
     }
 
@@ -576,6 +585,9 @@ impl Native {
     /// relocation wait until execution returns through the root stub.
     fn advance_cache(&mut self) -> bool {
         if self.code.grow_chunk() {
+            self.compacted_bytes = 0;
+            self.compacted_eips.clear();
+            self.compact_stalled_used = None;
             return true;
         }
         if self.runtime.owner != 0 {
@@ -806,12 +818,146 @@ impl Native {
 
     /// Tier-1 replacement keeps old continuations and all their watches.
     pub(super) fn replace_unit(&mut self, memory: &mut Memory, eip: u32, observed: Key) -> bool {
-        let Some(new) = self.emit(memory, eip, observed) else {
+        let arena = if self.compacted_eips.contains(&eip) {
+            ArenaKind::Hot
+        } else {
+            ArenaKind::Cold
+        };
+        let Some((new, _)) = self.emit_in_arena(memory, eip, observed, arena) else {
             return false;
         };
         self.repoint_tier1(eip, new.unit);
         self.code.sync();
         true
+    }
+
+    /// Cap on cumulative 32-bit hot-section bytes compacted into `ArenaKind::Hot`
+    /// per chunk/domain (<= 1 MiB = 64 × 16 KiB iTLB pages).
+    const COMPACT_BUDGET_32: usize = 1 << 20;
+
+    /// Compacts a hot 32-bit Tier-1 seed and up to 5 direct already-translated
+    /// callees in DFS trace order into `ArenaKind::Hot` under one write batch
+    /// and one icache sync (strictly bounded by 1 MiB = 64 × 16 KiB iTLB pages).
+    /// Returns `true` when `seed` itself was compacted into `ArenaKind::Hot`.
+    pub(super) fn compact_tier1_hot(
+        &mut self,
+        memory: &mut Memory,
+        seed: u32,
+        observed: Key,
+    ) -> bool {
+        const COMPACT_BURST: usize = 6;
+        const COMPACT_DEPTH: u8 = 3;
+        if self.compacted_bytes >= Self::COMPACT_BUDGET_32
+            || self.compact_stalled_used == Some(self.code.cache.used())
+        {
+            return false;
+        }
+        let _w = crate::cache::write_batch();
+        let mut dfs: Vec<(u32, u8)> = vec![(seed, 0)];
+        let mut placed = 0usize;
+        let mut seed_placed = false;
+        while let Some((eip, depth)) = dfs.pop() {
+            if placed >= COMPACT_BURST || self.compacted_bytes >= Self::COMPACT_BUDGET_32 {
+                break;
+            }
+            if self.compacted_eips.contains(&eip)
+                || self.is_stop(eip)
+                || self.code.tier1(eip).is_none()
+                || self
+                    .code
+                    .resident(eip)
+                    .and_then(store::ResidentSite::entry)
+                    .is_some()
+                || !Fetcher::fetchable(memory, eip)
+            {
+                continue;
+            }
+            self.code.points.clear();
+            let Some((new, hot_bytes)) = self.emit_in_arena(memory, eip, observed, ArenaKind::Hot)
+            else {
+                self.compact_stalled_used = Some(self.code.cache.used());
+                break;
+            };
+            self.compacted_eips.insert(eip);
+            self.compacted_bytes = self
+                .compacted_bytes
+                .saturating_add(hot_bytes)
+                .min(Self::COMPACT_BUDGET_32);
+            placed += 1;
+            if eip == seed {
+                seed_placed = true;
+            }
+            self.repoint_tier1(eip, new.unit);
+            let points = std::mem::take(&mut self.code.points);
+            let mut children = [0u32; 2];
+            let mut child_len = 0usize;
+            for (point, target, main) in points {
+                if self.is_stop(target) {
+                    continue;
+                }
+                if let Some(target_entry) = self.code.tier1(target) {
+                    self.patch(point, target, target_entry.unit);
+                    if main
+                        && depth < COMPACT_DEPTH
+                        && target != eip
+                        && child_len < children.len()
+                        && !self.compacted_eips.contains(&target)
+                        && !children[..child_len].contains(&target)
+                    {
+                        children[child_len] = target;
+                        child_len += 1;
+                    }
+                }
+            }
+            for &child in children[..child_len].iter().rev() {
+                dfs.push((child, depth + 1));
+            }
+        }
+        if placed != 0 {
+            self.code.sync();
+        }
+        seed_placed
+    }
+
+    fn sample_hot_tier1(&mut self, memory: &mut Memory, entry_eip: u32, cpu: &CpuState) {
+        const HEAT_THRESHOLD: u8 = 3;
+        self.hot_sample_ticks = self.hot_sample_ticks.wrapping_add(1);
+        if (self.hot_sample_ticks & 7) != 0
+            || self.compacted_bytes >= Self::COMPACT_BUDGET_32
+            || self.compact_stalled_used == Some(self.code.cache.used())
+            || self.code.cache.used() <= 2 * HOT_COLD_ARENA
+        {
+            return;
+        }
+        let mut trigger = [0u32; 2];
+        let mut trigger_len = 0usize;
+        let exit_eip = cpu.eip;
+        for &eip in &[entry_eip, exit_eip] {
+            if eip == 0 || (eip == exit_eip && trigger_len > 0 && trigger[0] == eip) {
+                continue;
+            }
+            if self.compacted_eips.contains(&eip) || self.code.tier1(eip).is_none() {
+                continue;
+            }
+            let idx = ((eip ^ (eip >> 7)) as usize) & (self.hot_samples.len() - 1);
+            let slot = &mut self.hot_samples[idx];
+            if slot.0 == eip {
+                slot.1 = slot.1.saturating_add(1);
+            } else {
+                *slot = (eip, 1);
+            }
+            if slot.1 >= HEAT_THRESHOLD && trigger_len < trigger.len() {
+                slot.1 = 0;
+                trigger[trigger_len] = eip;
+                trigger_len += 1;
+            }
+        }
+        if trigger_len != 0 {
+            let key = Key::read(cpu, facts::ALL);
+            for &eip in &trigger[..trigger_len] {
+                self.compact_tier1_hot(memory, eip, key);
+            }
+        }
     }
 
     pub(super) fn resolve_tables(&mut self, eip: u32, unit: usize) {
@@ -881,6 +1027,7 @@ impl Native {
     pub(super) fn drop_unit(&mut self, eip: u32) -> bool {
         self.remove_scoped_jobs(eip);
         let dropped = self.code.invalidate_unit(eip);
+        self.compacted_eips.remove(&eip);
         self.plans.invalidate(eip);
         if self.plans.routing(eip).0 {
             self.code.restore_internal_counting(eip);
@@ -1020,9 +1167,26 @@ impl Native {
     }
 
     fn emit(&mut self, memory: &mut Memory, eip: u32, observed: Key) -> Option<Tier1Unit> {
+        self.emit_in_arena(memory, eip, observed, ArenaKind::Cold)
+            .map(|(entry, _)| entry)
+    }
+
+    fn emit_in_arena(
+        &mut self,
+        memory: &mut Memory,
+        eip: u32,
+        observed: Key,
+        arena: ArenaKind,
+    ) -> Option<(Tier1Unit, usize)> {
         let loops = self.promotion == 0 || self.plans.promoted(eip);
-        if !loops && let Some(entry) = self.reload_unit(memory, eip) {
-            return Some(entry);
+        if arena == ArenaKind::Cold
+            && !loops
+            && let Some(entry) = self.reload_unit(memory, eip)
+        {
+            if entry.retired != 0 && !self.is_stop(eip) {
+                self.code.publish_indirect_eager(eip, entry.unit);
+            }
+            return Some((entry, 0));
         }
         let unit = self.front_unit(memory, eip, loops, false, None);
         let at = self.code.next();
@@ -1052,9 +1216,10 @@ impl Native {
         if work.retired() == 0 {
             self.diagnostics.empty_units[usize::from(unit.trace.failure & 3)] += 1;
         }
-        let entry = self.place_tier1(memory, eip, &work, &unit, key, true);
+        let hot_bytes = work.placement().hot_end * 4;
+        let entry = self.place_tier1(memory, eip, &mut work, &unit, key, true, arena);
         if let Some(entry) = entry {
-            if !loops {
+            if !loops && arena == ArenaKind::Cold {
                 self.remember_unit(memory, eip, &unit, entry, &work);
             }
             self.code.chunks[chunk]
@@ -1073,6 +1238,9 @@ impl Native {
                 })
             };
             self.code.set_tier1(eip, entry, table_target, chain);
+            if entry.retired != 0 && !self.is_stop(eip) {
+                self.code.publish_indirect_eager(eip, entry.unit);
+            }
             self.code.repoint_resident_fallback(eip, entry.unit);
             if mask != 0 {
                 self.diagnostics.fp.fp_versions += 1;
@@ -1084,25 +1252,31 @@ impl Native {
             self.tier1_scratch = Some(unit);
         }
         self.compiler.tier1 = work;
-        entry
+        entry.map(|entry| (entry, hot_bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn place_tier1(
         &mut self,
         memory: &mut Memory,
         eip: u32,
-        work: &compile::Workspace,
+        work: &mut compile::Workspace,
         unit: &Unit,
         key: Key,
         head: bool,
+        arena: ArenaKind,
     ) -> Option<Tier1Unit> {
         let cost =
             head && (self.plans.counter_at(eip).is_some() || !work.internal_links().is_empty());
-        let entry = self
-            .code
-            .place_tier1(eip, &work.placement(), unit, key, cost, |target| {
-                self.plans.counter(target)
-            })?;
+        let entry = self.code.place_tier1(
+            eip,
+            &mut work.placement(),
+            unit,
+            key,
+            cost,
+            arena,
+            |target| self.plans.counter(target),
+        )?;
         let mut targets: Vec<_> = unit
             .tables
             .iter()
@@ -1166,7 +1340,7 @@ impl Native {
             key,
             arrivals,
         );
-        let entry = self.place_tier1(memory, eip, &work, unit, key, false);
+        let entry = self.place_tier1(memory, eip, &mut work, unit, key, false, ArenaKind::Cold);
         self.compiler.tier1 = work;
         let Some(entry) = entry else {
             self.code.tier1_chains.insert(eip, chain);
@@ -1848,13 +2022,24 @@ impl Native {
         site.unit = None;
     }
 
-    /// Budget samples select Tier-1 loop traces.
+    /// Budget samples select Tier-1 loop traces and pack them into `ArenaKind::Hot`.
     pub(super) fn sample(&mut self, memory: &mut Memory, cpu: &CpuState) {
         let eip = cpu.eip;
         if self.promotion != 0 && !self.is_stop(eip) && self.plans.sample(eip, self.promotion) {
             self.diagnostics.promotions += 1;
             crate::jit_map::optimized(eip, format_args!("promoted\t-\t-"));
-            self.replace_unit(memory, eip, Key::read(cpu, facts::ALL));
+            let key = Key::read(cpu, facts::ALL);
+            if self.code.cache.used() > 2 * HOT_COLD_ARENA
+                && self.compacted_bytes < Self::COMPACT_BUDGET_32
+                && self.compact_stalled_used != Some(self.code.cache.used())
+            {
+                self.compacted_eips.remove(&eip);
+                if !self.compact_tier1_hot(memory, eip, key) {
+                    self.replace_unit(memory, eip, key);
+                }
+            } else {
+                self.replace_unit(memory, eip, key);
+            }
         }
     }
 

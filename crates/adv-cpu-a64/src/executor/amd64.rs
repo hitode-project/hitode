@@ -210,36 +210,83 @@ impl Amd64Executor {
 
     #[cfg(native)]
     fn dispatch(&mut self, fuel: impl Into<Option<u64>>) -> Option<Exit64> {
+        Self::dispatch_inner(
+            &mut self.code,
+            &mut self.tier0,
+            &mut self.interpreted,
+            &mut self.state,
+            &mut self.memory,
+            fuel.into(),
+        )
+    }
+
+    #[cfg(native)]
+    pub(crate) fn dispatch_with(
+        &mut self,
+        state: &mut Amd64State,
+        memory: &mut SparseMemory,
+        fuel: impl Into<Option<u64>>,
+    ) -> Option<Exit64> {
+        Self::dispatch_inner(
+            &mut self.code,
+            &mut self.tier0,
+            &mut self.interpreted,
+            state,
+            memory,
+            fuel.into(),
+        )
+    }
+
+    #[cfg(native)]
+    fn dispatch_inner(
+        code: &mut CodeStore,
+        tier0: &mut Tier0,
+        interpreted: &mut u64,
+        state: &mut Amd64State,
+        memory: &mut SparseMemory,
+        fuel: Option<u64>,
+    ) -> Option<Exit64> {
         use store::Run;
-        let fuel = fuel.into();
-        let result = if self.state.rflags & 0x10100 == 0 {
-            self.code
-                .native
-                .run(&mut self.memory, &mut self.state, fuel, &self.tier0)
+        let result = if state.rflags & 0x10100 == 0 {
+            code.native.run(memory, state, fuel, tier0)
         } else {
             Run::Interpret
         };
-        self.code.native.completed = matches!(result, Run::Complete);
+        code.native.completed = matches!(result, Run::Complete);
         match result {
             Run::Complete => None,
             Run::Replay => {
-                self.interpreted += 1;
-                self.tier0.replay(&mut self.state, &mut self.memory)
+                *interpreted += 1;
+                tier0.replay(state, memory)
             }
-            Run::Interpret
-                if fuel.is_none() && self.memory.has_instruction_probe(self.state.rip) =>
-            {
+            Run::Interpret if fuel.is_none() && memory.has_instruction_probe(state.rip) => {
                 Some(Exit64::Probe)
             }
             Run::Interpret => {
-                self.interpreted += 1;
-                self.tier0.step(&mut self.state, &mut self.memory)
+                *interpreted += 1;
+                tier0.step(state, memory)
             }
         }
     }
 
     pub fn step(&mut self) -> Option<Exit64> {
         self.run_chunk(1)
+    }
+
+    pub fn step_with(
+        &mut self,
+        state: &mut Amd64State,
+        memory: &mut SparseMemory,
+    ) -> Option<Exit64> {
+        #[cfg(native)]
+        {
+            self.dispatch_with(state, memory, 1)
+        }
+        #[cfg(not(native))]
+        {
+            self.interpreted += 1;
+            self.tier0.step(state, memory)
+        }
     }
 
     /// Guest instructions charged so far (PROC-CLOCK-5). Native slices add the
@@ -370,6 +417,24 @@ impl Amd64Executor {
         }
     }
 
+    pub(crate) fn run_slice_with(
+        &mut self,
+        state: &mut Amd64State,
+        memory: &mut SparseMemory,
+    ) -> Option<Exit64> {
+        #[cfg(native)]
+        {
+            self.dispatch_with(state, memory, None)
+        }
+        #[cfg(not(native))]
+        {
+            if memory.has_instruction_probe(state.rip) {
+                return Some(Exit64::Probe);
+            }
+            self.step_with(state, memory)
+        }
+    }
+
     pub(crate) fn run_chunk(&mut self, _fuel: u64) -> Option<Exit64> {
         #[cfg(native)]
         {
@@ -379,6 +444,24 @@ impl Amd64Executor {
         {
             self.interpreted += 1;
             self.tier0.step(&mut self.state, &mut self.memory)
+        }
+    }
+
+    pub(crate) fn reset_pause_budget(&mut self) {
+        #[cfg(native)]
+        {
+            self.code.native.reset_pause_budget();
+        }
+    }
+
+    pub(crate) fn take_paused(&mut self) -> bool {
+        #[cfg(native)]
+        {
+            std::mem::take(&mut self.code.native.paused)
+        }
+        #[cfg(not(native))]
+        {
+            false
         }
     }
 

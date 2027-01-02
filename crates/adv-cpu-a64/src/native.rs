@@ -727,6 +727,13 @@ pub(crate) struct Native {
     /// Set after a full-cache clear when the lease was blocked from growing in
     /// place; the next top-level `run` entry tries to relocate safely.
     want_relocate: bool,
+    /// Lightweight working-set heat sampler for compacting hot 32-bit Tier-1
+    /// units into `ArenaKind::Hot` (<= 1 MiB = <= 64 × 16 KiB iTLB pages).
+    hot_sample_ticks: u32,
+    hot_samples: [(u32, u8); 64],
+    compacted_bytes: usize,
+    compacted_eips: rustc_hash::FxHashSet<u32>,
+    compact_stalled_used: Option<usize>,
     /// Live timestamp bridge, including runs without a trap handler.
     pub(crate) clock: *mut std::ffi::c_void,
 }
@@ -1067,6 +1074,7 @@ impl Native {
                     start: base,
                     end: Cell::new(cache.next()),
                     sites: Vec::new(),
+                    extra_sites: Vec::new(),
                     stub: base + stubs.fault,
                     capture: FaultCapture::default(),
                     guard: shadow.guard(),
@@ -1152,6 +1160,11 @@ impl Native {
             features,
             runtime,
             want_relocate: false,
+            hot_sample_ticks: 0,
+            hot_samples: [(0, 0); 64],
+            compacted_bytes: 0,
+            compacted_eips: rustc_hash::FxHashSet::default(),
+            compact_stalled_used: None,
             clock: std::ptr::null_mut(),
         };
         native.code.select_chunk(0);
@@ -1226,6 +1239,10 @@ impl Native {
         }
         self.forget_dynamic();
         self.code.retire_chunk(index);
+        self.compacted_bytes = 0;
+        self.compacted_eips.clear();
+        self.compact_stalled_used = None;
+        self.hot_samples = [(0, 0); 64];
         self.code.sync();
     }
 
@@ -2348,10 +2365,10 @@ mod tests {
         let afp = native.features.afp;
         let dispatch_words = if afp { 20 } else { 19 };
         let enter_br = if afp { 41 } else { 37 };
-        assert_eq!((stubs.lookup_slow - stubs.lookup) / 4, 8);
+        assert_eq!((stubs.lookup_slow - stubs.lookup) / 4, 11);
         assert_eq!((stubs.lookup - stubs.dispatch) / 4 - 2, dispatch_words);
         assert_eq!(
-            native.code.cache.word(stubs.lookup + 7 * 4),
+            native.code.cache.word(stubs.lookup + 10 * 4),
             crate::encode::br(crate::encode::Reg::new(17))
         );
         assert_eq!(
@@ -5156,6 +5173,116 @@ mod tests {
         assert_eq!(native.diagnostics.global_invalidations, invalidations);
     }
 
+    // spec: A64-CTL-6
+    #[test]
+    fn two_way_indirect_table_survives_set_collisions_and_clears_on_write_and_flush() {
+        use adv_cpu_core::memory::EXEC;
+
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.count_resident_entries = true;
+
+        // Two distinct guest pages that hash to the exact same 2-way set:
+        // (0x1_0000 ^ (0x1_0000 >> 15)) & 0x7fff == 2
+        // (0x1_8001 ^ (0x1_8001 >> 15)) & 0x7fff == (1 ^ 3) == 2
+        let a = 0x1_0000u32;
+        let b = 0x1_8001u32;
+        let caller = 0x2_0000u32;
+        let stop = 0x2_0020u32;
+        assert_eq!(runtime::table_set(a), runtime::table_set(b));
+        assert_eq!(runtime::table_slot(a), runtime::table_slot(b));
+        assert_ne!(runtime::table_set(caller), runtime::table_set(a));
+
+        memory.map(a, 0x4000, READ | WRITE | EXEC).unwrap();
+        memory
+            .map(b & !0x3fff, 0x4000, READ | WRITE | EXEC)
+            .unwrap();
+        memory.map(caller, 0x4000, READ | WRITE | EXEC).unwrap();
+        // Target A: add eax, 1; ret
+        memory.write(a, &[0x83, 0xc0, 0x01, 0xc3]).unwrap();
+        // Target B: add eax, 10; ret
+        memory.write(b, &[0x83, 0xc0, 0x0a, 0xc3]).unwrap();
+        // Caller loop: call ebx; xchg ebx, edx; dec ecx; jnz loop; nop (stop)
+        // 0x20000: ff d3       call ebx
+        // 0x20002: 87 da       xchg edx, ebx
+        // 0x20004: 49          dec ecx
+        // 0x20005: 75 f9       jnz 0x20000
+        // 0x20007: e9 14 00 00 00  jmp stop (0x20020)
+        memory
+            .write(
+                caller,
+                &[
+                    0xff, 0xd3, 0x87, 0xda, 0x49, 0x75, 0xf9, 0xe9, 0x14, 0x00, 0x00, 0x00,
+                ],
+            )
+            .unwrap();
+        memory.write(stop, &[0x90]).unwrap();
+
+        // Eager population on translate() places BOTH colliding targets into
+        // the two ways of their shared set before any indirect call runs.
+        let ua = native
+            .translate(&mut memory, a, crate::facts::Key::default())
+            .unwrap()
+            .unit;
+        let ub = native
+            .translate(&mut memory, b, crate::facts::Key::default())
+            .unwrap()
+            .unit;
+        assert_eq!(native.code.lookup_indirect(a), Some(ua));
+        assert_eq!(native.code.lookup_indirect(b), Some(ub));
+        let set_base = runtime::table_slot(a);
+        assert_eq!(native.code.table[set_base], [u64::from(a), ua as u64]);
+        assert_eq!(native.code.table[set_base + 1], [u64::from(b), ub as u64]);
+
+        // Alternating indirect calls between colliding targets A and B must hit
+        // inline in the 2-way table with ZERO `lookup_miss` exits!
+        let stack = 0x3_0000u32;
+        memory.map(stack, 0x4000, READ | WRITE).unwrap();
+        let mut state = CpuState {
+            eip: caller,
+            regs: [0, 20, b, a, stack + 0x800, 0, 0, 0],
+            ..CpuState::default()
+        };
+        let misses_before = native
+            .diagnostics
+            .plan_events
+            .get("lookup_miss")
+            .copied()
+            .unwrap_or(0);
+        native.observe_stop(stop);
+        let run = native
+            .run(&mut state, &mut memory, stop, 10_000, std::ptr::null_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.eip, stop);
+        // 10 calls to A (+1) and 10 calls to B (+10).
+        assert_eq!(state.regs[0], 110);
+        assert!(run.retired > 0);
+        let misses_after = native
+            .diagnostics
+            .plan_events
+            .get("lookup_miss")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            misses_after, misses_before,
+            "2-way set-associative table + eager placement must incur zero lookup_miss exits on colliding pair"
+        );
+
+        // Code write to A clears only A and promotes surviving B into way 0.
+        memory.write(a, &[0x90]).unwrap();
+        native.invalidate(&mut memory);
+        assert_eq!(native.code.lookup_indirect(a), None);
+        assert_eq!(native.code.lookup_indirect(b), Some(ub));
+        assert_eq!(native.code.table[set_base], [u64::from(b), ub as u64]);
+        assert_eq!(native.code.table[set_base + 1], EMPTY);
+
+        // Cache clear empties every way across the entire table.
+        native.clear();
+        assert_eq!(native.code.lookup_indirect(b), None);
+        assert!(native.code.table.iter().all(|entry| *entry == EMPTY));
+    }
+
     // spec: A64-MEM-6 A64-VER-2
     #[test]
     fn mixed_16k_watched_sibling_store_upgrades_to_checked_on_first_fault() {
@@ -5212,5 +5339,78 @@ mod tests {
             memory.read(sibling_data, 4).unwrap(),
             &0xdead_beefu32.to_le_bytes()
         );
+    }
+
+    // spec: A64-CTL-1, A64-CTL-4
+    #[test]
+    fn hot_tier1_compaction_packs_32bit_working_set_into_hot_arena() {
+        use crate::cache::{ArenaKind, HOT_COLD_ARENA};
+        use crate::encode::NOP;
+        use adv_cpu_core::memory::EXEC;
+
+        let mut memory = Memory::window_at_host_size(0, GuestWindow::guest_span(), 16384).unwrap();
+        let mut native = Native::new(memory.window_base().unwrap()).unwrap();
+        native.first_visits = false;
+        let code_page = 0x1_0000u32;
+        let stack_page = 0x2_0000u32;
+        memory.map(code_page, 0x4000, READ | EXEC).unwrap();
+        memory.map(stack_page, 0x4000, READ | WRITE).unwrap();
+        let callee = code_page + 0x100;
+        // 75 NOPs consume trace room below `INLINE_ROOM` so `call callee` stays
+        // a real inter-unit link rather than being inlined into `head`.
+        let mut head = vec![0x90; 75];
+        head.extend_from_slice(&[0x83, 0xc0, 0x01, 0xe8]);
+        let call_next = code_page + head.len() as u32 + 4;
+        head.extend_from_slice(&(callee.wrapping_sub(call_next) as i32).to_le_bytes());
+        let stop = call_next;
+        head.push(0xcc);
+        memory.write(code_page, &head).unwrap();
+        memory.write(callee, &[0x83, 0xc0, 0x05, 0xc3]).unwrap();
+        native.observe_stop(stop);
+
+        // Place both units initially in Cold and run once.
+        let mut state = cpu(code_page, stack_page + 0x800, 0);
+        state.regs[0] = 0;
+        let run = native
+            .run(&mut state, &mut memory, stop, 200, std::ptr::null_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.exit, Exit::Dispatch);
+        assert_eq!((state.eip, state.regs[0]), (stop, 6));
+        let cold_head = native.code.tier1(code_page).unwrap().unit;
+        let cold_callee = native.code.tier1(callee).unwrap().unit;
+
+        // Advance past 2 * HOT_COLD_ARENA so working-set heat sampling activates.
+        let pad = vec![NOP; HOT_COLD_ARENA / 2];
+        assert!(native.code.cache.append(&pad).is_some());
+
+        // Repeatedly execute short slices (never hitting SLICE budget):
+        // working-set sampling must compact both head and callee into ArenaKind::Hot.
+        for _ in 0..32 {
+            let mut s = cpu(code_page, stack_page + 0x800, 0);
+            s.regs[0] = 10;
+            let r = native
+                .run(&mut s, &mut memory, stop, 200, std::ptr::null_mut())
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.exit, Exit::Dispatch);
+            assert_eq!((s.eip, s.regs[0]), (stop, 16));
+        }
+        assert!(native.compacted_eips.contains(&code_page));
+        assert!(native.compacted_eips.contains(&callee));
+        assert!(native.compacted_bytes > 0);
+        let hot_range = native
+            .code
+            .cache
+            .split_arena_range(ArenaKind::Hot)
+            .expect("32-bit hot sub-arena opened");
+        assert_eq!(hot_range.start & ((16 << 10) - 1), 0);
+        let hot_head = native.code.tier1(code_page).unwrap().unit;
+        let hot_callee = native.code.tier1(callee).unwrap().unit;
+        assert_ne!(hot_head, cold_head);
+        assert_ne!(hot_callee, cold_callee);
+        assert!(hot_range.contains(&hot_head));
+        assert!(hot_range.contains(&hot_callee));
+        assert!(hot_head.abs_diff(hot_callee) < 4096);
     }
 }

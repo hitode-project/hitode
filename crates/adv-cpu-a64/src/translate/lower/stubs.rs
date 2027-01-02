@@ -471,19 +471,28 @@ fn emit_access(asm: &mut Asm, fault: crate::asm::Label, afp: bool) {
     asm.emit(br(r(0)));
 }
 
-/// The indirect table probe for the EIP in w16: branches to its unit, or to
-/// `miss` with w16 intact. Uses x6 and x17.
+/// The 2-way set-associative indirect table probe for the EIP in w16: branches
+/// to its unit via x17, or to `miss` with w16 and x4 intact. Uses x6, x15 and x17.
 fn emit_probe(asm: &mut Asm, miss: crate::asm::Label) {
+    let hit = asm.label();
     asm.emit_all(&[
-        ldr(X, r(17), RUNTIME, TABLE),
-        // `table_slot`: fold the high half into the low 16 bits.
-        eor(W, r(6), r(16), r(16), Lsr, 16),
-        ubfx(W, r(6), r(6), 0, 16),
-        add(X, r(17), r(17), r(6), Lsl, 4),
-        ldp(X, Offset, r(6), r(17), r(17), 0),
+        ldr(X, r(15), RUNTIME, TABLE),
+        // `table_set`: fold high bits into the low 15 bits; 32 B per 2-way set.
+        eor(W, r(6), r(16), r(16), Lsr, 15),
+        ubfx(W, r(6), r(6), 0, 15),
+        add(X, r(15), r(15), r(6), Lsl, 5),
+        // Way 0 (MRU fast path).
+        ldp(X, Offset, r(6), r(17), r(15), 0),
+        sub(X, r(6), r(6), r(16), Lsl, 0),
+    ]);
+    asm.cbz(X, false, r(6), hit);
+    asm.emit_all(&[
+        // Way 1 (same 64-byte cache line).
+        ldp(X, Offset, r(6), r(17), r(15), 16),
         sub(X, r(6), r(6), r(16), Lsl, 0),
     ]);
     asm.cbz(X, true, r(6), miss);
+    asm.bind(hit);
     asm.emit(br(r(17)));
 }
 

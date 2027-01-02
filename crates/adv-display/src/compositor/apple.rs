@@ -22,6 +22,7 @@ use objc2_quartz_core::{
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct LayerCompositor {
     caps: CompositorCaps,
@@ -50,8 +51,36 @@ struct Shared {
     committed: u64,
     presented: Vec<Presented>,
     wake: Option<Wake>,
-    recheck_scheduled: bool,
+    recheck_deadline: Option<Instant>,
+    recheck_generation: u64,
     scale: f64,
+}
+
+impl Shared {
+    /// Schedules or tightens a recheck deadline. Returns `Some(generation)`
+    /// when a new timer should be armed (either none is pending or `target`
+    /// is earlier than the currently armed deadline).
+    fn arm_recheck(&mut self, target: Instant) -> Option<u64> {
+        self.wake.as_ref()?;
+        if self
+            .recheck_deadline
+            .is_some_and(|existing| existing <= target)
+        {
+            return None;
+        }
+        self.recheck_generation = self.recheck_generation.wrapping_add(1);
+        self.recheck_deadline = Some(target);
+        Some(self.recheck_generation)
+    }
+
+    /// Fires a scheduled timer callback if `generation` is still current.
+    fn fire_recheck(&mut self, generation: u64) -> Option<Wake> {
+        if self.recheck_generation != generation {
+            return None;
+        }
+        self.recheck_deadline = None;
+        self.wake.clone()
+    }
 }
 
 /// Layer state, touched only on the main thread.
@@ -327,16 +356,29 @@ impl Compositor for LayerCompositor {
         }));
         let released_any = released.len() > before_released;
         // WindowServer provides no push notification when an IOSurface leaves
-        // scanout. While any committed retirement is still in use, schedule
-        // one coalesced adaptive wake (1 ms -> 2 ms -> 4 ms) so a blocked owner
-        // re-drains promptly; stop and reset as soon as retired surfaces clear.
-        if self.retired.iter().any(|(_, by, _, _)| *by <= committed) {
+        // scanout. During steady 60 fps triple buffering, `Display::present()`
+        // already drains released surfaces on the next frame, so use a coarse
+        // 100 ms idle-reclaim timer unless retired depth exceeds the warm pool
+        // or a blocked caller explicitly invokes `request_fast_recheck()`.
+        let committed_in_use = self
+            .retired
+            .iter()
+            .filter(|(_, by, _, _)| *by <= committed)
+            .count();
+        if committed_in_use > 0 {
             if committed_advanced || released_any {
                 self.recheck_step = 0;
             }
-            self.schedule_recheck();
+            self.schedule_recheck(committed_in_use >= usize::from(self.caps.warm_buffers));
         } else {
             self.recheck_step = 0;
+        }
+    }
+
+    fn request_fast_recheck(&mut self) {
+        let committed = self.shared.lock().unwrap().committed;
+        if self.retired.iter().any(|(_, by, _, _)| *by <= committed) {
+            self.schedule_recheck(true);
         }
     }
 }
@@ -350,28 +392,32 @@ fn recheck_delay_ns(step: u8) -> i64 {
 }
 
 impl LayerCompositor {
-    fn schedule_recheck(&mut self) {
-        let mut shared = self.shared.lock().unwrap();
-        if shared.recheck_scheduled || shared.wake.is_none() {
-            return;
-        }
-        shared.recheck_scheduled = true;
-        drop(shared);
-        let delay_ns = recheck_delay_ns(self.recheck_step);
-        self.recheck_step = self.recheck_step.saturating_add(1).min(2);
+    fn schedule_recheck(&mut self, pressurized: bool) {
+        let delay_ns = if pressurized {
+            let delay = recheck_delay_ns(self.recheck_step);
+            self.recheck_step = self.recheck_step.saturating_add(1).min(2);
+            delay
+        } else {
+            100_000_000
+        };
+        let target = Instant::now() + Duration::from_nanos(delay_ns as u64);
+        let generation = {
+            let mut shared = self.shared.lock().unwrap();
+            let Some(generation) = shared.arm_recheck(target) else {
+                return;
+            };
+            generation
+        };
         let shared = Arc::downgrade(&self.shared);
         // Adaptive 1 ms -> 2 ms -> 4 ms recheck catches scanout release quickly
-        // during 60 fps bursts without spinning, and stops once `is_in_use` clears.
+        // during 60 fps bursts without spinning, and can supersede a coarse
+        // 100 ms idle-reclaim timer if pool pressure arrives before it fires.
         let when = DispatchTime::NOW.time(delay_ns);
         let _ = DispatchQueue::main().after(when, move || {
             let Some(shared) = shared.upgrade() else {
                 return;
             };
-            let wake = {
-                let mut shared = shared.lock().unwrap();
-                shared.recheck_scheduled = false;
-                shared.wake.clone()
-            };
+            let wake = shared.lock().unwrap().fire_recheck(generation);
             if let Some(wake) = wake {
                 wake();
             }
@@ -409,6 +455,14 @@ impl Tree {
         mtm: MainThreadMarker,
         done: Box<dyn FnOnce() + Send>,
     ) {
+        if commit.contents.is_empty()
+            && self.background == Some(commit.background)
+            && self.placements == commit.placements
+            && self.scale == scale
+        {
+            done();
+            return;
+        }
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         if self.background != Some(commit.background) {
@@ -543,7 +597,9 @@ fn completion(done: Box<dyn FnOnce() + Send>) {
 
 #[cfg(test)]
 mod tests {
-    use super::recheck_delay_ns;
+    use super::{Shared, recheck_delay_ns};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     // spec: HOST-VIEW-11
     #[test]
@@ -552,5 +608,31 @@ mod tests {
         assert_eq!(recheck_delay_ns(1), 2_000_000);
         assert_eq!(recheck_delay_ns(2), 4_000_000);
         assert_eq!(recheck_delay_ns(3), 4_000_000);
+    }
+
+    // spec: HOST-VIEW-11
+    #[test]
+    fn pressurized_recheck_supersedes_coarse_idle_timer() {
+        let mut shared = Shared {
+            wake: Some(Arc::new(|| {})),
+            ..Shared::default()
+        };
+        let now = Instant::now();
+        let idle_gen = shared
+            .arm_recheck(now + Duration::from_millis(100))
+            .expect("initial 100 ms idle timer should arm");
+        // Another equally late or later idle timer must coalesce.
+        assert_eq!(shared.arm_recheck(now + Duration::from_millis(120)), None);
+        // Pool pressure needs a 1 ms recheck and must supersede the 100 ms timer.
+        let fast_gen = shared
+            .arm_recheck(now + Duration::from_millis(1))
+            .expect("1 ms pressure timer must supersede 100 ms idle timer");
+        assert_ne!(fast_gen, idle_gen);
+        // Stale 100 ms timer callback is ignored without clearing the active deadline.
+        assert!(shared.fire_recheck(idle_gen).is_none());
+        assert!(shared.recheck_deadline.is_some());
+        // Current 1 ms timer fires and clears the deadline.
+        assert!(shared.fire_recheck(fast_gen).is_some());
+        assert!(shared.recheck_deadline.is_none());
     }
 }

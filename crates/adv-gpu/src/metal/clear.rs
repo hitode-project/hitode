@@ -24,6 +24,24 @@ impl Device {
         desc: &RenderPassDesc<'_>,
         area: Rect,
     ) -> bool {
+        if area.w == 0 || area.h == 0 {
+            return false;
+        }
+        let has_partial_clear = desc.colors.iter().any(|color| {
+            matches!(color.load, Load::Clear(_))
+                && encode::attached(color.load, color.store)
+                && encode::partial(desc.area, color.view.size())
+        }) || desc.depth_stencil.as_ref().is_some_and(|depth| {
+            !depth.read_only
+                && encode::partial(desc.area, depth.view.size())
+                && ((matches!(depth.depth.0, Load::Clear(_))
+                    && encode::attached(depth.depth.0, depth.depth.1))
+                    || (matches!(depth.stencil.0, Load::Clear(_))
+                        && encode::attached(depth.stencil.0, depth.stencil.1)))
+        });
+        if !has_partial_clear {
+            return false;
+        }
         let mut key = Key {
             colors: [MTLPixelFormat::Invalid; MAX_COLOR_TARGETS],
             write: 0,

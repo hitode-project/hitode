@@ -87,6 +87,18 @@ pub struct Clock {
     state: std::rc::Rc<ClockState>,
 }
 
+/// Cached host wall-clock anchor so frequent `system_time()` calls derive UTC
+/// from the monotonic counter within a short refresh window instead of calling
+/// `SystemTime::now()` on every syscall/server check.
+const WALL_ANCHOR_REFRESH_US: u64 = 50_000;
+
+#[derive(Clone, Copy, Default)]
+struct WallAnchor {
+    wall_us: u64,
+    unix_us: u64,
+    valid: bool,
+}
+
 #[derive(Clone)]
 struct ClockState {
     mode: Cell<ClockMode>,
@@ -95,11 +107,26 @@ struct ClockState {
     allowance: Cell<Allowance>,
     activity: Cell<u64>,
     poll: Cell<ClockPoll>,
+    wall_anchor: Cell<WallAnchor>,
     #[cfg(target_arch = "aarch64")]
     host: CounterClock,
 }
 
 impl ClockState {
+    #[inline]
+    fn raw_wall_us(&self) -> u64 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.host.elapsed_us()
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            match self.mode.get() {
+                ClockMode::Real { started, .. } => started.elapsed().as_micros() as u64,
+                ClockMode::Virtual(_) => 0,
+            }
+        }
+    }
     fn credit_deferred(&self, limit: u64) -> u64 {
         let mut progress = self.real_progress.get();
         let credit = progress.deferred_us.min(limit);
@@ -207,6 +234,7 @@ impl Clock {
                 allowance: Cell::new(Allowance::Working),
                 activity: Cell::new(0),
                 poll: Cell::new(ClockPoll::default()),
+                wall_anchor: Cell::new(WallAnchor::default()),
                 #[cfg(target_arch = "aarch64")]
                 host: CounterClock::new(),
             }),
@@ -409,10 +437,51 @@ impl Clock {
             VIRTUAL_START_UNIX * 1_000_000 + self.guest_now_us() - self.epoch_us
         } else {
             let _ = self.guest_now_us();
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros() as u64)
-                .unwrap_or(0)
+            let wall_us = self.state.raw_wall_us();
+            let anchor = self.state.wall_anchor.get();
+            if anchor.valid
+                && wall_us >= anchor.wall_us
+                && wall_us - anchor.wall_us < WALL_ANCHOR_REFRESH_US
+            {
+                anchor.unix_us + (wall_us - anchor.wall_us)
+            } else {
+                // Bracket `SystemTime::now()` with `raw_wall_us()` so a thread
+                // preemption between the two reads cannot skew the anchor
+                // backwards on the next refresh.
+                let (sample_wall_us, mut unix_us) = {
+                    let mut best_wall = wall_us;
+                    let mut best_unix = 0u64;
+                    for _ in 0..3 {
+                        let before = self.state.raw_wall_us();
+                        let unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_micros() as u64)
+                            .unwrap_or(0);
+                        let after = self.state.raw_wall_us();
+                        best_wall = before + (after.saturating_sub(before)) / 2;
+                        best_unix = unix;
+                        if after.saturating_sub(before) <= 200 {
+                            break;
+                        }
+                    }
+                    (best_wall, best_unix)
+                };
+                // Clamp sub-50 ms backward jitter (preemption or minor NTP
+                // slew) so consecutive reads stay monotonic, while still
+                // honoring real wall-clock steps.
+                if anchor.valid && sample_wall_us >= anchor.wall_us {
+                    let expected = anchor.unix_us + (sample_wall_us - anchor.wall_us);
+                    if unix_us < expected && expected - unix_us < 50_000 {
+                        unix_us = expected;
+                    }
+                }
+                self.state.wall_anchor.set(WallAnchor {
+                    wall_us: sample_wall_us,
+                    unix_us,
+                    valid: true,
+                });
+                unix_us
+            }
         };
         (UNIX_EPOCH_SYSTEM_TIME + unix_us * 10).saturating_add_signed(self.wall_offset_us * 10)
     }

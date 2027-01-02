@@ -308,7 +308,7 @@ pub(super) fn texture_surface_op(
             env,
             "IDirect3DSurface9",
             IID_SURFACE,
-            Payload::Resource(value),
+            Payload::Resource(Box::new(value)),
         ) else {
             return Err(OUT_OF_MEMORY);
         };
@@ -551,7 +551,7 @@ pub(super) fn make(env: &mut ServiceEnv<'_>, mut r: Resource) -> Option<(u32, Id
     let parent = r.device;
     let cleanup = (r.storage, owned_surfaces(&r));
     r.pointer = 0;
-    let Some((pointer, id)) = object(env, interface, iid, Payload::Resource(r)) else {
+    let Some((pointer, id)) = object(env, interface, iid, Payload::Resource(Box::new(r))) else {
         if cleanup.0 != 0 {
             free_storage(env, cleanup.0);
         }

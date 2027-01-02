@@ -2868,3 +2868,100 @@ fn deferred_dynamic_texture_replays_rows_from_its_own_snapshot() {
         }
     }
 }
+
+// spec: GFX-QUERY-1
+#[test]
+fn event_and_disjoint_queries_defer_submission_until_flush_or_getdata() {
+    let mut r = Raster::new();
+    let (_, view, _) = r.target(4, 28);
+    let event = r.query(0, false);
+    let timestamp = r.query(2, false);
+    let disjoint = r.query(3, false);
+
+    // Record a draw followed by End(Event) and Begin/End(Disjoint): neither
+    // should force an immediate recording submission before Flush/GetData.
+    r.clear(view, [0.25, 0.5, 0.75, 1.0]);
+    r.draw(0..4, [1.0, 0.0, 0.0, 1.0]);
+    r.call(27, &[disjoint]);
+    r.call(28, &[event]);
+    r.call(28, &[disjoint]);
+    let executed_after_end = r
+        .machine
+        .ext
+        .get::<crate::d3d11::glue::State>()
+        .execution
+        .as_ref()
+        .unwrap()
+        .recording
+        .executed;
+    assert_eq!(executed_after_end, 0);
+
+    // D3D11_ASYNC_GETDATA_DONOTFLUSH (1) must return S_FALSE without flushing.
+    assert_eq!(
+        method(&mut r.machine, r.context, 29, &[event, DESCRIPTOR, 4, 1]),
+        1
+    );
+    assert_eq!(
+        method(
+            &mut r.machine,
+            r.context,
+            29,
+            &[disjoint, DESCRIPTOR, 16, 1]
+        ),
+        1
+    );
+    let executed_after_donotflush = r
+        .machine
+        .ext
+        .get::<crate::d3d11::glue::State>()
+        .execution
+        .as_ref()
+        .unwrap()
+        .recording
+        .executed;
+    assert_eq!(executed_after_donotflush, 0);
+
+    // Flush submits recorded work and attaches completion so DONOTFLUSH polls
+    // reach S_OK once the GPU finishes.
+    r.call(111, &[]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = method(&mut r.machine, r.context, 29, &[event, DESCRIPTOR, 4, 1]);
+        if status == 0 {
+            let value: u32 = GuestPtr::new(DESCRIPTOR).read(&r.machine.cpu).unwrap();
+            assert_eq!(value, 1);
+            break;
+        }
+        assert_eq!(status, 1);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let first_disjoint: [u64; 2] = r.query_data(disjoint);
+
+    // Re-issuing End(Event) / End(Disjoint) + End(Timestamp) without Flush must
+    // still complete via GetData(..., 0) and return consistent disjoint data.
+    r.draw(0..4, [0.0, 1.0, 0.0, 1.0]);
+    r.call(27, &[disjoint]);
+    r.call(28, &[timestamp]);
+    r.call(28, &[disjoint]);
+    r.call(28, &[event]);
+    assert_eq!(
+        method(&mut r.machine, r.context, 29, &[event, DESCRIPTOR, 4, 1]),
+        1
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = method(&mut r.machine, r.context, 29, &[event, DESCRIPTOR, 4, 0]);
+        if status == 0 {
+            let value: u32 = GuestPtr::new(DESCRIPTOR).read(&r.machine.cpu).unwrap();
+            assert_eq!(value, 1);
+            break;
+        }
+        assert_eq!(status, 1);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let second_disjoint: [u64; 2] = r.query_data(disjoint);
+    assert_eq!(second_disjoint, first_disjoint);
+    let _ts: u64 = r.query_data(timestamp);
+}

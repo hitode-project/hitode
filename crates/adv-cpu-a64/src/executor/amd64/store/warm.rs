@@ -25,11 +25,11 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-/// Room for a chunk's shared routines and for a kernel's backedge.
-const SLACK: usize = 4096;
+/// Room for a chunk's shared routines, lazy veneer slab, and a kernel's backedge.
+const SLACK: usize = 8192;
 
-/// RIP, ticket, counter and decoded instructions.
-type Unplaced = (u64, u64, usize, Vec<Instruction>);
+/// RIP, ticket, counter, decoded instructions, and exit flag liveness masks.
+type Unplaced = (u64, u64, usize, Vec<Instruction>, Vec<(u64, u32)>);
 
 struct Job {
     window: Option<Window>,
@@ -65,7 +65,7 @@ impl Worker {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let compile = |(rip, ticket, counter, insns): Unplaced| Done {
+                    let compile = |(rip, ticket, counter, insns, exit_live): Unplaced| Done {
                         rip,
                         ticket,
                         unit: tier1::compile(
@@ -75,6 +75,7 @@ impl Worker {
                             false,
                             counter,
                             false,
+                            &exit_live,
                         ),
                         insns,
                     };
@@ -289,9 +290,10 @@ impl Store {
                 return;
             }
             // Never make the cache reclaim a chunk of code that has run.
-            if (self.cache.as_mut())
-                .is_some_and(|cache| !cache.ensure_in_domain(bytes + SLACK, CHUNK))
-            {
+            if (self.cache.as_mut()).is_some_and(|cache| {
+                cache.split_arena_remaining() < bytes
+                    && !cache.ensure_in_domain(bytes + SLACK, CHUNK)
+            }) {
                 return self.stop_warming();
             }
             state.rip = rip;
@@ -332,6 +334,7 @@ impl Store {
                 continue;
             }
             self.stitch(memory, &mut insns, u64::MAX, None);
+            let exit_live = crate::executor::amd64::flags::exit_liveness(memory, &insns);
             let mut pages = Vec::new();
             for base in super::code_pages(&insns) {
                 if !pages.iter().any(|&(page, _)| page == base) {
@@ -355,7 +358,7 @@ impl Store {
                     done: None,
                 },
             );
-            units.push((rip, ticket, counter, insns));
+            units.push((rip, ticket, counter, insns, exit_live));
             if units.len() == BATCH {
                 self.send(window, features, std::mem::take(&mut units));
             }

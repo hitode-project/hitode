@@ -468,6 +468,9 @@ pub fn deliver(env: &mut impl Caller) -> bool {
     };
     #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
     link.ready.get_mut().extend(link.threads.keys().copied());
+    if link.ready.get_mut().is_empty() {
+        return delivered;
+    }
     let mut wakes = Vec::new();
     for context in std::mem::take(link.ready.get_mut()) {
         let Some(thread) = link.threads.get_mut(&context) else {
@@ -1482,6 +1485,33 @@ pub(crate) fn inproc_device(env: &impl Caller) -> Option<RawFd> {
         .inproc_device
         .as_ref()
         .map(AsRawFd::as_raw_fd)
+}
+
+/// Zero-allocation lookup of cached in-process sync descriptors for an
+/// immediate wait fast path. Returns `None` on any cache miss or access denial
+/// so the caller falls back to the full `inproc_fd` path.
+pub(crate) fn inproc_cached(
+    env: &impl Caller,
+    handles: &[u32],
+    alertable: bool,
+    fds: &mut [RawFd],
+) -> Option<(u32, Option<RawFd>)> {
+    let link = env.ext().try_get::<Link>()?;
+    link.inproc_device.as_ref()?;
+    let thread = link.threads.get(&env.context())?;
+    let alert = if alertable {
+        Some(thread.alert.as_ref()?.as_raw_fd())
+    } else {
+        None
+    };
+    for (&handle, slot) in handles.iter().zip(fds.iter_mut()) {
+        let cached = link.inproc.get(&handle)?;
+        if cached.access & 0x10_0000 == 0 {
+            return None;
+        }
+        *slot = cached.fd.as_raw_fd();
+    }
+    Some((thread.tid, alert))
 }
 
 /// Wine's get_inproc_sync_fd and per-thread get_inproc_alert_fd requests.

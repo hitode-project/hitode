@@ -1,7 +1,10 @@
 //! Microsoft x64 entries for `ID3D11DeviceContext2`.
+#[cfg(feature = "gpu")]
+use super::super::win64::array;
 use super::super::win64::{
-    Interfaces, Output, add_ref, array, get_private, interfaces, optional, output_array, query,
-    read, reference_array, related, release, retire64, set_private, set_private_interface, write,
+    Interfaces, Output, add_ref, get_private, interfaces, optional, output_array, query, read,
+    read_interfaces_into, read_slice, reference_array, related, release, retire64, set_private,
+    set_private_interface, write,
 };
 use super::{bindings, *};
 use crate::win64::{Call, Entry, Interface, entries};
@@ -186,11 +189,6 @@ fn admit(call: &mut Call<'_>, context: Interface) -> Result<(), Error> {
     bindings::state(&call.env(), context.0).map(|_| ())
 }
 
-/// An array a caller may leave out.
-fn optional_array(call: &mut Call<'_>, at: Words, count: u32) -> Result<Option<Vec<u32>>, Error> {
-    (!at.is_null()).then(|| array(call, at, count)).transpose()
-}
-
 fn no_effect(_: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
     ServiceOutcome::Return(0)
 }
@@ -237,25 +235,27 @@ pub(in crate::d3d11::glue) fn set_vertices(
     settle((|| {
         admit(call, context)?;
         range(first, count, STREAMS)?;
-        let buffers = interfaces(call, buffers, count)?;
-        let strides = array(call, strides, count)?;
-        let offsets = array(call, offsets, count)?;
-        let vertices = buffers
-            .into_iter()
-            .zip(strides)
-            .zip(offsets)
-            .map(|((buffer, stride), offset)| VertexBuffer {
-                buffer,
-                stride,
-                offset,
-            })
-            .collect();
+        let n = count as usize;
+        let mut buf_ptrs = [0u32; STREAMS];
+        let mut stride_vals = [0u32; STREAMS];
+        let mut offset_vals = [0u32; STREAMS];
+        read_interfaces_into(call, buffers, &mut buf_ptrs[..n])?;
+        read_slice(call, strides, &mut stride_vals[..n])?;
+        read_slice(call, offsets, &mut offset_vals[..n])?;
+        let mut vertices = [VertexBuffer::default(); STREAMS];
+        for i in 0..n {
+            vertices[i] = VertexBuffer {
+                buffer: buf_ptrs[i],
+                stride: stride_vals[i],
+                offset: offset_vals[i],
+            };
+        }
         let env = &mut call.env();
         Ok(bindings::set_vertices(
             env,
             context.0,
             first as usize,
-            vertices,
+            &mut vertices[..n],
         ))
     })())
 }
@@ -266,18 +266,22 @@ pub(in crate::d3d11::glue) fn get_vertices(
 ) -> ServiceOutcome {
     super::call((|| {
         let slots = range(first, count, STREAMS)?;
-        let (refs, strides_data, offsets_data): (Vec<_>, Vec<_>, Vec<_>) = {
+        let n = slots.len();
+        let mut refs = [0u32; STREAMS];
+        let mut strides_data = [0u32; STREAMS];
+        let mut offsets_data = [0u32; STREAMS];
+        {
             let env = &call.env();
             let vertices = &bindings::groups(env, context.0)?.ia.vertices[slots];
-            (
-                vertices.iter().map(|entry| entry.buffer).collect(),
-                vertices.iter().map(|entry| entry.stride).collect(),
-                vertices.iter().map(|entry| entry.offset).collect(),
-            )
-        };
-        reference_array(call, buffers, &refs)?;
-        output_array(call, strides, &strides_data)?;
-        output_array(call, offsets, &offsets_data)
+            for (i, entry) in vertices.iter().enumerate() {
+                refs[i] = entry.buffer;
+                strides_data[i] = entry.stride;
+                offsets_data[i] = entry.offset;
+            }
+        }
+        reference_array(call, buffers, &refs[..n])?;
+        output_array(call, strides, &strides_data[..n])?;
+        output_array(call, offsets, &offsets_data[..n])
     })())
 }
 
@@ -333,7 +337,7 @@ pub(in crate::d3d11::glue) fn set_shader(
         if count > 256 {
             return Err(Error::InvalidArgument);
         }
-        let classes = if new == 0 {
+        let classes = if new == 0 || count == 0 {
             Vec::new()
         } else {
             interfaces(call, instances, count)?
@@ -388,25 +392,32 @@ fn set_constants1(
     settle((|| {
         admit(call, context)?;
         range(first, count, CONSTANTS)?;
-        let buffers = interfaces(call, buffers, count)?;
-        let starts = optional_array(call, starts, count)?;
-        let sizes = optional_array(call, sizes, count)?;
-        let constants = buffers
-            .into_iter()
-            .enumerate()
-            .map(|(index, buffer)| ConstantBuffer {
-                buffer,
-                first: starts.as_ref().map_or(0, |starts| starts[index]),
-                count: sizes.as_ref().map_or(4096, |sizes| sizes[index]),
-            })
-            .collect();
+        let n = count as usize;
+        let mut buf_ptrs = [0u32; CONSTANTS];
+        read_interfaces_into(call, buffers, &mut buf_ptrs[..n])?;
+        let mut starts_buf = [0u32; CONSTANTS];
+        if !starts.is_null() {
+            read_slice(call, starts, &mut starts_buf[..n])?;
+        }
+        let mut sizes_buf = [4096u32; CONSTANTS];
+        if !sizes.is_null() {
+            read_slice(call, sizes, &mut sizes_buf[..n])?;
+        }
+        let mut constants = [ConstantBuffer::default(); CONSTANTS];
+        for i in 0..n {
+            constants[i] = ConstantBuffer {
+                buffer: buf_ptrs[i],
+                first: starts_buf[i],
+                count: sizes_buf[i],
+            };
+        }
         let env = &mut call.env();
         Ok(bindings::set_constants(
             env,
             context.0,
             stage,
             first as usize,
-            constants,
+            &mut constants[..n],
         ))
     })())
 }
@@ -427,19 +438,23 @@ fn get_constants1(
 ) -> ServiceOutcome {
     super::call((|| {
         let slots = range(first, count, CONSTANTS)?;
-        let (refs, first_data, sizes_data): (Vec<_>, Vec<_>, Vec<_>) = {
+        let n = slots.len();
+        let mut refs = [0u32; CONSTANTS];
+        let mut first_data = [0u32; CONSTANTS];
+        let mut sizes_data = [0u32; CONSTANTS];
+        {
             let env = &call.env();
             let constants =
                 &bindings::groups(env, context.0)?.stages[stage as usize].constants[slots];
-            (
-                constants.iter().map(|entry| entry.buffer).collect(),
-                constants.iter().map(|entry| entry.first).collect(),
-                constants.iter().map(|entry| entry.count).collect(),
-            )
-        };
-        reference_array(call, buffers, &refs)?;
-        output_array(call, starts, &first_data)?;
-        output_array(call, sizes, &sizes_data)
+            for (i, entry) in constants.iter().enumerate() {
+                refs[i] = entry.buffer;
+                first_data[i] = entry.first;
+                sizes_data[i] = entry.count;
+            }
+        }
+        reference_array(call, buffers, &refs[..n])?;
+        output_array(call, starts, &first_data[..n])?;
+        output_array(call, sizes, &sizes_data[..n])
     })())
 }
 
@@ -451,14 +466,16 @@ pub(in crate::d3d11::glue) fn set_samplers(
     settle((|| {
         admit(call, context)?;
         range(first, count, SAMPLERS)?;
-        let samplers = interfaces(call, samplers, count)?;
+        let n = count as usize;
+        let mut buf = [0u32; SAMPLERS];
+        read_interfaces_into(call, samplers, &mut buf[..n])?;
         let env = &mut call.env();
         Ok(bindings::set_samplers(
             env,
             context.0,
             stage,
             first as usize,
-            samplers,
+            &mut buf[..n],
         ))
     })())
 }
@@ -470,24 +487,29 @@ pub(in crate::d3d11::glue) fn get_samplers(
 ) -> ServiceOutcome {
     super::call((|| {
         let slots = range(first, count, SAMPLERS)?;
-        let samplers = bindings::groups(&call.env(), context.0)?.stages[stage as usize].samplers
-            [slots]
-            .to_vec();
-        reference_array(call, out, &samplers)
+        let n = slots.len();
+        let mut samplers = [0u32; SAMPLERS];
+        samplers[..n].copy_from_slice(
+            &bindings::groups(&call.env(), context.0)?.stages[stage as usize].samplers[slots],
+        );
+        reference_array(call, out, &samplers[..n])
     })())
 }
 
-fn views(
+fn read_views<const N: usize>(
     call: &mut Call<'_>,
     slots: Range<usize>,
     pointers: Interfaces,
     slot: impl Fn(usize) -> Option<ViewSlot>,
-) -> Result<Vec<(ViewSlot, u32)>, Error> {
-    let pointers = interfaces(call, pointers, slots.len() as u32)?;
-    Ok(slots
-        .map(|index| slot(index).unwrap())
-        .zip(pointers)
-        .collect())
+    out: &mut [(ViewSlot, u32); N],
+) -> Result<usize, Error> {
+    let n = slots.len();
+    let mut ptrs = [0u32; N];
+    read_interfaces_into(call, pointers, &mut ptrs[..n])?;
+    for (i, index) in slots.enumerate() {
+        out[i] = (slot(index).unwrap(), ptrs[i]);
+    }
+    Ok(n)
 }
 
 fn view_outputs(
@@ -497,18 +519,18 @@ fn view_outputs(
     out: Output,
     slot: impl Fn(usize) -> Option<ViewSlot>,
 ) -> Result<(), Error> {
-    let pointers: Vec<_> = {
+    let n = slots.len();
+    let mut pointers = [0u32; SRVS];
+    {
         let env = &call.env();
         let groups = bindings::groups(env, context.0)?;
-        slots
-            .map(|index| {
-                groups
-                    .view(slot(index).unwrap())
-                    .map_or(0, |view| view.pointer)
-            })
-            .collect()
-    };
-    reference_array(call, out, &pointers)
+        for (i, index) in slots.enumerate() {
+            pointers[i] = groups
+                .view(slot(index).unwrap())
+                .map_or(0, |view| view.pointer);
+        }
+    }
+    reference_array(call, out, &pointers[..n])
 }
 
 pub(in crate::d3d11::glue) fn set_srvs(
@@ -519,8 +541,28 @@ pub(in crate::d3d11::glue) fn set_srvs(
     settle((|| {
         admit(call, context)?;
         let slots = range(first, count, SRVS)?;
-        let binds = views(call, slots, pointers, |index| ViewSlot::srv(stage, index))?;
-        Ok(bindings::bind_views(&mut call.env(), context.0, binds))
+        let n = slots.len();
+        if n <= 16 {
+            let mut buf = [0u32; 16];
+            read_interfaces_into(call, pointers, &mut buf[..n])?;
+            Ok(bindings::set_srvs(
+                &mut call.env(),
+                context.0,
+                stage,
+                slots.start,
+                &buf[..n],
+            ))
+        } else {
+            let mut buf = [0u32; SRVS];
+            read_interfaces_into(call, pointers, &mut buf[..n])?;
+            Ok(bindings::set_srvs(
+                &mut call.env(),
+                context.0,
+                stage,
+                slots.start,
+                &buf[..n],
+            ))
+        }
     })())
 }
 
@@ -545,10 +587,13 @@ fn reset_counters(
     counters: Words,
 ) -> Result<(), Error> {
     #[cfg(feature = "gpu")]
-    if let Some(counters) = optional_array(call, counters, views.len() as u32)? {
+    if !counters.is_null() {
+        let n = views.len();
+        let mut values = [0u32; UAVS];
+        read_slice(call, counters, &mut values[..n])?;
         let pointers = views.iter().map(|&(_, pointer)| pointer);
         let env = &mut call.env();
-        bindings::reset_counters(env, context.0, pointers.zip(counters))?;
+        bindings::reset_counters(env, context.0, pointers.zip(values[..n].iter().copied()))?;
     }
     #[cfg(not(feature = "gpu"))]
     let _ = (call, context, views, counters);
@@ -564,12 +609,17 @@ fn set_compute_uavs(
         let length = bindings::compute_uav_slots(&call.env(), context.0)?;
         let slots = range(first, count, UAVS)?;
         let supported = length.saturating_sub(slots.start);
-        let mut binds = views(call, slots, pointers, ViewSlot::cs_uav)?;
-        for (_, pointer) in binds.iter_mut().skip(supported) {
+        let mut binds = [(ViewSlot::DSV, 0u32); UAVS];
+        let n = read_views(call, slots, pointers, ViewSlot::cs_uav, &mut binds)?;
+        for (_, pointer) in binds[..n].iter_mut().skip(supported) {
             *pointer = 0;
         }
-        reset_counters(call, context, &binds, counters)?;
-        Ok(bindings::bind_views(&mut call.env(), context.0, binds))
+        reset_counters(call, context, &binds[..n], counters)?;
+        Ok(bindings::bind_views(
+            &mut call.env(),
+            context.0,
+            &binds[..n],
+        ))
     })())
 }
 
@@ -588,13 +638,16 @@ fn target_views(
     count: u32,
     targets: Interfaces,
     depth: Interface,
-) -> Result<Vec<(ViewSlot, u32)>, Error> {
-    let slots = range(0, count, RENDER_TARGETS)?;
-    let mut binds = views(call, slots, targets, ViewSlot::rtv)?;
-    // Slots the caller does not name are unbound.
-    let rest = count as usize..RENDER_TARGETS;
-    binds.extend(rest.map(|slot| (ViewSlot::rtv(slot).unwrap(), 0)));
-    binds.push((ViewSlot::DSV, depth.0));
+) -> Result<[(ViewSlot, u32); RENDER_TARGETS + 1], Error> {
+    range(0, count, RENDER_TARGETS)?;
+    let n = count as usize;
+    let mut rtvs = [0u32; RENDER_TARGETS];
+    read_interfaces_into(call, targets, &mut rtvs[..n])?;
+    let mut binds = [(ViewSlot::DSV, 0u32); RENDER_TARGETS + 1];
+    for (slot, &pointer) in rtvs.iter().enumerate() {
+        binds[slot] = (ViewSlot::rtv(slot).unwrap(), pointer);
+    }
+    binds[RENDER_TARGETS] = (ViewSlot::DSV, depth.0);
     Ok(binds)
 }
 
@@ -605,7 +658,7 @@ pub(in crate::d3d11::glue) fn set_targets(
     settle((|| {
         admit(call, context)?;
         let binds = target_views(call, count, targets, depth)?;
-        Ok(bindings::bind_views(&mut call.env(), context.0, binds))
+        Ok(bindings::bind_views(&mut call.env(), context.0, &binds))
     })())
 }
 
@@ -648,19 +701,28 @@ fn set_targets_and_uavs(
 ) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
-        let mut binds = if count == u32::MAX {
-            Vec::new()
-        } else {
-            target_views(call, count, targets, depth)?
-        };
-        let targets = binds.len();
+        let mut binds = [(ViewSlot::DSV, 0u32); RENDER_TARGETS + 1 + UAVS];
+        let mut len = 0;
+        if count != u32::MAX {
+            let tv = target_views(call, count, targets, depth)?;
+            binds[..tv.len()].copy_from_slice(&tv);
+            len = tv.len();
+        }
+        let targets_len = len;
         if uavs != u32::MAX {
             let length = bindings::output_uav_slots(&call.env(), context.0)?;
             let slots = range(first, uavs, length)?;
-            binds.extend(views(call, slots, pointers, ViewSlot::om_uav)?);
+            let mut uav_binds = [(ViewSlot::DSV, 0u32); UAVS];
+            let n = read_views(call, slots, pointers, ViewSlot::om_uav, &mut uav_binds)?;
+            binds[len..len + n].copy_from_slice(&uav_binds[..n]);
+            len += n;
         }
-        reset_counters(call, context, &binds[targets..], counters)?;
-        Ok(bindings::bind_views(&mut call.env(), context.0, binds))
+        reset_counters(call, context, &binds[targets_len..len], counters)?;
+        Ok(bindings::bind_views(
+            &mut call.env(),
+            context.0,
+            &binds[..len],
+        ))
     })())
 }
 
@@ -707,8 +769,10 @@ pub(in crate::d3d11::glue) fn set_viewports(
     super::call((|| {
         admit(call, context)?;
         range(0, count, VIEWPORTS)?;
-        let viewports = array(call, viewports, count)?;
-        bindings::state_mut(&mut call.env(), context.0)?.set_viewports(&viewports);
+        let n = count as usize;
+        let mut buf = [bytemuck::Zeroable::zeroed(); VIEWPORTS];
+        read_slice(call, viewports, &mut buf[..n])?;
+        bindings::state_mut(&mut call.env(), context.0)?.set_viewports(&buf[..n]);
         Ok(())
     })())
 }
@@ -720,8 +784,10 @@ pub(in crate::d3d11::glue) fn set_scissors(
     super::call((|| {
         admit(call, context)?;
         range(0, count, VIEWPORTS)?;
-        let scissors = array(call, scissors, count)?;
-        bindings::state_mut(&mut call.env(), context.0)?.set_scissors(&scissors);
+        let n = count as usize;
+        let mut buf = [bytemuck::Zeroable::zeroed(); VIEWPORTS];
+        read_slice(call, scissors, &mut buf[..n])?;
+        bindings::state_mut(&mut call.env(), context.0)?.set_scissors(&buf[..n]);
         Ok(())
     })())
 }
@@ -833,13 +899,18 @@ pub(in crate::d3d11::glue) fn set_stream_output(
     settle((|| {
         admit(call, context)?;
         range(0, count, STREAM_OUTPUTS)?;
-        let targets = interfaces(call, targets, count)?;
-        let offsets = array(call, offsets, count)?;
-        let targets = targets.into_iter().zip(offsets);
+        let n = count as usize;
+        let mut target_ptrs = [0u32; STREAM_OUTPUTS];
+        let mut offset_vals = [0u32; STREAM_OUTPUTS];
+        read_interfaces_into(call, targets, &mut target_ptrs[..n])?;
+        read_slice(call, offsets, &mut offset_vals[..n])?;
         Ok(bindings::set_stream_output(
             &mut call.env(),
             context.0,
-            targets,
+            target_ptrs[..n]
+                .iter()
+                .copied()
+                .zip(offset_vals[..n].iter().copied()),
         ))
     })())
 }

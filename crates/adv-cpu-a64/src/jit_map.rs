@@ -77,13 +77,17 @@ struct Generations(Vec<Generation>);
 struct Generation {
     since_ns: u128,
     units: Vec<Unit>,
+    /// Sorted `(cold_base, cold_end, unit_index)` ranges for split units.
+    cold_index: Vec<(usize, usize, usize)>,
 }
 
 struct Unit {
     base: usize,
     end: usize,
+    /// Optional separate cold slice `(cold_base, cold_end)` for split units.
+    cold: Option<(usize, usize)>,
     eip: u32,
-    /// By rising offset.
+    /// By rising offset relative to `base`.
     marks: Box<[Mark]>,
 }
 
@@ -123,6 +127,23 @@ pub fn locate(pc: usize, at_ns: u128) -> Option<Location> {
                 part: mark.map_or(Part::Body, |mark| mark.part),
             });
         }
+        let cold_at = generation
+            .cold_index
+            .partition_point(|&(start, ..)| start <= pc);
+        if let Some(&(start, end, unit_idx)) =
+            cold_at.checked_sub(1).map(|at| &generation.cold_index[at])
+            && (start..end).contains(&pc)
+        {
+            let unit = &generation.units[unit_idx];
+            let offset = (pc - unit.base) as u32;
+            let mark = unit.marks.partition_point(|mark| mark.offset <= offset);
+            let mark = mark.checked_sub(1).map(|at| unit.marks[at]);
+            return Some(Location {
+                unit: unit.eip,
+                eip: mark.map(|mark| mark.eip),
+                part: mark.map_or(Part::Cold, |mark| mark.part),
+            });
+        }
     }
     None
 }
@@ -137,15 +158,23 @@ pub fn code_of(eip: u32) -> Vec<(Part, usize)> {
                 continue;
             }
             let mut sizes: Vec<(Part, usize)> = Vec::new();
+            let hot_end = unit.end - unit.base;
+            let cold_start = unit.cold.map_or(hot_end, |(start, _)| start - unit.base);
+            let total_end = unit.cold.map_or(hot_end, |(_, end)| end - unit.base);
             for (n, mark) in unit.marks.iter().enumerate() {
                 if mark.eip != eip {
                     continue;
                 }
-                let end = unit
-                    .marks
-                    .get(n + 1)
-                    .map_or(unit.end - unit.base, |next| next.offset as usize);
-                let bytes = end - mark.offset as usize;
+                let start = mark.offset as usize;
+                let end = unit.marks.get(n + 1).map_or(total_end, |next| {
+                    let next_off = next.offset as usize;
+                    if start < hot_end && next_off >= cold_start {
+                        hot_end
+                    } else {
+                        next_off
+                    }
+                });
+                let bytes = end - start;
                 match sizes.iter_mut().find(|(part, _)| *part == mark.part) {
                     Some((_, total)) => *total += bytes,
                     None => sizes.push((mark.part, bytes)),
@@ -205,6 +234,7 @@ pub(crate) fn record(
         let unit = Unit {
             base,
             end: base + size,
+            cold: None,
             eip,
             marks: marks.into(),
         };
@@ -215,6 +245,7 @@ pub(crate) fn record(
             _ => units.0.push(Generation {
                 since_ns: now_ns(),
                 units: vec![unit],
+                cold_index: Vec::new(),
             }),
         }
     }
@@ -231,6 +262,101 @@ pub(crate) fn record(
     let _ = files.1.write_all(stretches.as_bytes());
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let _ = files.2.write_all(&code);
+}
+
+/// Records a split Tier-1 unit whose hot code is at `hot` and cold code is at
+/// `cold` (`cold >= hot + hot_words.len() * 4`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_split(
+    hot: usize,
+    hot_words: &[u32],
+    cold: usize,
+    cold_words: &[u32],
+    eip: u32,
+    retired: u32,
+    marks: &[Mark],
+    mode: &str,
+) {
+    let hot_size = hot_words.len() * 4;
+    let cold_size = cold_words.len() * 4;
+    if MEMORY.load(Ordering::Acquire) {
+        let cold_shift = (cold - hot) - hot_size;
+        let mut adjusted: Vec<Mark> = marks
+            .iter()
+            .copied()
+            .map(|mut mark| {
+                if mark.offset as usize >= hot_size {
+                    mark.offset += cold_shift as u32;
+                }
+                mark
+            })
+            .collect();
+        adjusted.sort_by_key(|mark| mark.offset);
+        let unit = Unit {
+            base: hot,
+            end: hot + hot_size,
+            cold: Some((cold, cold + cold_size)),
+            eip,
+            marks: adjusted.into(),
+        };
+        let mut units = UNITS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let generation = match units.0.last_mut() {
+            Some(last) if last.units.last().is_none_or(|last| last.end <= hot) => last,
+            _ => {
+                units.0.push(Generation {
+                    since_ns: now_ns(),
+                    units: Vec::new(),
+                    cold_index: Vec::new(),
+                });
+                units.0.last_mut().unwrap()
+            }
+        };
+        let unit_idx = generation.units.len();
+        generation.units.push(unit);
+        let entry = (cold, cold + cold_size, unit_idx);
+        let pos = generation
+            .cold_index
+            .partition_point(|&(start, ..)| start < cold);
+        generation.cold_index.insert(pos, entry);
+    }
+    let Some(files) = files() else {
+        return;
+    };
+    let ns = now_ns();
+    let hot_marks: Vec<Mark> = marks
+        .iter()
+        .copied()
+        .filter(|mark| (mark.offset as usize) < hot_size)
+        .collect();
+    let cold_marks: Vec<Mark> = marks
+        .iter()
+        .copied()
+        .filter(|mark| (mark.offset as usize) >= hot_size)
+        .map(|mut mark| {
+            mark.offset -= hot_size as u32;
+            mark
+        })
+        .collect();
+    let hot_row = format!("{ns}\t{hot}\t{hot_size}\t{eip}\t{mode}\t0\t{retired}\n");
+    let cold_row = format!("{ns}\t{cold}\t{cold_size}\t{eip}\t{mode}-cold\t0\t0\n");
+    let hot_stretches = stretches(ns, hot, hot_size, &hot_marks, mode);
+    let cold_mode = format!("{mode}-cold");
+    let cold_stretches = stretches(ns, cold, cold_size, &cold_marks, &cold_mode);
+    let mut files = files.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _ = files.0.write_all(hot_row.as_bytes());
+    let _ = files.0.write_all(cold_row.as_bytes());
+    let _ = files.1.write_all(hot_stretches.as_bytes());
+    let _ = files.1.write_all(cold_stretches.as_bytes());
+    let hot_code: Vec<u8> = hot_words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let cold_code: Vec<u8> = cold_words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let _ = files.2.write_all(&hot_code);
+    let _ = files.2.write_all(&cold_code);
 }
 
 /// Records an AMD64 translated unit when `ADV_JIT_MAP_DIR` is active.
@@ -464,5 +590,76 @@ mod tests {
             stretches(7, 0x1000, 0x40, &marks, "a64"),
             "7\t4096\t0\t32\t4198400\tX87Entry\ta64\n7\t4096\t32\t64\t4198404\tCold\ta64\n"
         );
+    }
+
+    #[test]
+    fn record_split_locates_hot_and_cold_parts_without_claiming_the_gap() {
+        enable_memory();
+        let mark = |offset, eip, part| Mark { offset, eip, part };
+        // Use a dedicated high address range so parallel tests cannot overlap it.
+        let hot1 = 0x7_0000_0000usize;
+        let hot2 = hot1 + 0x20;
+        let cold1 = hot1 + 0x7fe0;
+        let cold2 = hot1 + 0x7fc0;
+        let eip1 = 0x501000;
+        let eip2 = 0x502000;
+        record_split(
+            hot1,
+            &[0; 8],
+            cold1,
+            &[0; 8],
+            eip1,
+            2,
+            &[mark(0, eip1, Part::Body), mark(0x20, eip1, Part::Cold)],
+            "a64",
+        );
+        record_split(
+            hot2,
+            &[0; 8],
+            cold2,
+            &[0; 8],
+            eip2,
+            3,
+            &[mark(0, eip2, Part::Body), mark(0x20, eip2, Part::Cold)],
+            "a64",
+        );
+        let now = now_ns();
+        assert_eq!(
+            locate(hot1 + 4, now),
+            Some(Location {
+                unit: eip1,
+                eip: Some(eip1),
+                part: Part::Body,
+            })
+        );
+        assert_eq!(
+            locate(cold1 + 4, now),
+            Some(Location {
+                unit: eip1,
+                eip: Some(eip1),
+                part: Part::Cold,
+            })
+        );
+        assert_eq!(
+            locate(hot2 + 4, now),
+            Some(Location {
+                unit: eip2,
+                eip: Some(eip2),
+                part: Part::Body,
+            })
+        );
+        assert_eq!(
+            locate(cold2 + 4, now),
+            Some(Location {
+                unit: eip2,
+                eip: Some(eip2),
+                part: Part::Cold,
+            })
+        );
+        // The unwritten gap between hot2's end and cold2's start is unattributed.
+        assert_eq!(locate(hot2 + 0x40, now), None);
+        // code_of counts exact hot + cold bytes, never the inter-arena gap.
+        assert_eq!(code_of(eip1), vec![(Part::Body, 0x20), (Part::Cold, 0x20)]);
+        assert_eq!(code_of(eip2), vec![(Part::Body, 0x20), (Part::Cold, 0x20)]);
     }
 }

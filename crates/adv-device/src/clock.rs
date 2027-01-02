@@ -1,25 +1,114 @@
 //! Playback time published by the device consumer. No guest memory is shared.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+#[cfg(not(target_arch = "aarch64"))]
 use std::time::Instant;
+
+/// Anchored monotonic time source. On AArch64 this reads `cntvct_el0` with
+/// integer scaling computed once at creation, avoiding libc clock calls.
+#[derive(Clone, Copy)]
+pub struct MonotonicTime {
+    #[cfg(target_arch = "aarch64")]
+    origin: u64,
+    #[cfg(target_arch = "aarch64")]
+    multiplier: u64,
+    #[cfg(target_arch = "aarch64")]
+    shift: u32,
+    #[cfg(not(target_arch = "aarch64"))]
+    started: Instant,
+}
+
+impl MonotonicTime {
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn ticks() -> u64 {
+        let ticks;
+        // SAFETY: the supported AArch64 hosts expose the virtual counter at EL0.
+        unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack)) };
+        ticks
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn scale() -> (u64, u32) {
+        static SCALE: std::sync::OnceLock<(u64, u32)> = std::sync::OnceLock::new();
+        *SCALE.get_or_init(|| {
+            let frequency: u64;
+            // SAFETY: CNTFRQ describes the same accessible virtual counter.
+            unsafe {
+                std::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack))
+            };
+            Self::scale_for(frequency)
+        })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn scale_for(frequency: u64) -> (u64, u32) {
+        let mut shift = 64u32;
+        let multiplier = loop {
+            let multiplier = (1_000_000u128 << shift).div_ceil(u128::from(frequency));
+            if let Ok(multiplier) = u64::try_from(multiplier) {
+                break multiplier;
+            }
+            shift -= 1;
+        };
+        (multiplier, shift)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn micros(self, ticks: u64) -> u64 {
+        ((u128::from(ticks) * u128::from(self.multiplier)) >> self.shift) as u64
+    }
+
+    pub fn now() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (multiplier, shift) = Self::scale();
+            Self {
+                origin: Self::ticks(),
+                multiplier,
+                shift,
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self {
+                started: Instant::now(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn elapsed_us(self) -> u64 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.micros(Self::ticks().wrapping_sub(self.origin))
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.started.elapsed().as_micros() as u64
+        }
+    }
+}
 
 /// Host time that device timestamps and wall-time extrapolation are read
 /// against. A simulated device steps a manual source, so every published
 /// cursor and extrapolation is a function of the simulation script alone.
 #[derive(Clone)]
 pub enum HostTime {
-    Monotonic(Instant),
+    Monotonic(MonotonicTime),
     Manual(Arc<AtomicU64>),
 }
 
 impl HostTime {
     pub fn monotonic() -> Self {
-        Self::Monotonic(Instant::now())
+        Self::Monotonic(MonotonicTime::now())
     }
     /// Microseconds since this source's origin.
+    #[inline]
     pub fn now_us(&self) -> u64 {
         match self {
-            Self::Monotonic(started) => started.elapsed().as_micros() as u64,
+            Self::Monotonic(started) => started.elapsed_us(),
             Self::Manual(now) => now.load(Ordering::Acquire),
         }
     }
@@ -78,7 +167,25 @@ impl PlaybackClock {
         self.device_allowed
     }
     pub fn now_us(&self, virtual_us: u64) -> u64 {
+        if !self.uses_device_time() {
+            if !self.device_allowed {
+                return virtual_us;
+            }
+            let current = virtual_us.min(self.live_limit_us.load(Ordering::Acquire));
+            return Self::observe_monotonic(&self.observed_us, current);
+        }
+        if self.paused.load(Ordering::Acquire) {
+            return self.paused_us.load(Ordering::Relaxed);
+        }
         self.now_at(virtual_us, self.host_now_us())
+    }
+    #[inline]
+    fn observe_monotonic(slot: &AtomicU64, current: u64) -> u64 {
+        let prev = slot.load(Ordering::Relaxed);
+        if current <= prev {
+            return prev;
+        }
+        slot.fetch_max(current, Ordering::Relaxed).max(current)
     }
     /// When what the device consumed by now is heard: device time less the
     /// output latency beyond the callback buffer; guest time without a
@@ -91,9 +198,7 @@ impl PlaybackClock {
         } else {
             consumed
         };
-        self.presented_us
-            .fetch_max(current, Ordering::Relaxed)
-            .max(current)
+        Self::observe_monotonic(&self.presented_us, current)
     }
     /// The device worker publishes the output latency on each open and check.
     #[cfg(any(feature = "device", test))]
@@ -121,10 +226,7 @@ impl PlaybackClock {
             // Before the first device, guest time runs the clock up to a held
             // render frontier.
             let current = virtual_us.min(self.live_limit_us.load(Ordering::Acquire));
-            return self
-                .observed_us
-                .fetch_max(current, Ordering::Relaxed)
-                .max(current);
+            return Self::observe_monotonic(&self.observed_us, current);
         }
         if self.paused.load(Ordering::Acquire) {
             return self.paused_us.load(Ordering::Relaxed);
@@ -147,10 +249,7 @@ impl PlaybackClock {
                 .min(self.live_limit_us.load(Ordering::Acquire));
                 // Device reopen and buffered callback timestamp jitter must not
                 // rewind a cursor that guest code has already observed.
-                return self
-                    .observed_us
-                    .fetch_max(current, Ordering::Relaxed)
-                    .max(current);
+                return Self::observe_monotonic(&self.observed_us, current);
             }
         }
     }
@@ -376,5 +475,28 @@ mod tests {
         assert_eq!(c.now_at(9_583_980, 100_000), 9_583_980);
         assert!(c.start_device(9_583_240));
         assert!(c.now_us(0) >= 9_583_980);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn monotonic_counter_scaling_preserves_microseconds() {
+        for frequency in [32768, 1_000_000, 19_200_000, 24_000_000, 1_000_000_000] {
+            let (multiplier, shift) = MonotonicTime::scale_for(frequency);
+            let time = MonotonicTime {
+                origin: 0,
+                multiplier,
+                shift,
+            };
+            for ticks in [0, 1, frequency - 1, frequency, frequency + 1, 1 << 48] {
+                let reference = u128::from(ticks) * 1_000_000 / u128::from(frequency);
+                let got = u128::from(time.micros(ticks));
+                assert!((reference..=reference + 1).contains(&got));
+            }
+        }
+        let host = HostTime::monotonic();
+        let a = host.now_us();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = host.now_us();
+        assert!(b >= a + 1_000);
     }
 }

@@ -3,7 +3,83 @@ use crate::d3d11::object::query::{Active, Kind, Pending, Query, Sample};
 use crate::shader::expand::statistics;
 use adv_device::gpu::{DispatchArguments, ModernShader, QuerySlot, SlotBindings, StorageBinding};
 use adv_gpu::queue::QueryKind;
+use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
+
+pub(super) enum SharedCompletion {
+    Channel(RefCell<Option<std::sync::mpsc::Receiver<()>>>),
+    Present {
+        seq: u64,
+        token: std::cell::Cell<Option<u64>>,
+        done: std::cell::Cell<bool>,
+    },
+}
+
+impl SharedCompletion {
+    pub(super) fn new(receiver: std::sync::mpsc::Receiver<()>) -> Self {
+        Self::Channel(RefCell::new(Some(receiver)))
+    }
+
+    pub(super) fn present(seq: u64) -> Self {
+        Self::Present {
+            seq,
+            token: std::cell::Cell::new(None),
+            done: std::cell::Cell::new(false),
+        }
+    }
+
+    pub(super) fn poll(&self, gpu: &Gpu) -> Result<bool, Error> {
+        match self {
+            Self::Channel(receiver) => {
+                let mut guard = receiver.borrow_mut();
+                let Some(rx) = guard.as_ref() else {
+                    return Ok(true);
+                };
+                match rx.try_recv() {
+                    Ok(()) => {
+                        *guard = None;
+                        Ok(true)
+                    }
+                    Err(TryRecvError::Empty) => Ok(false),
+                    Err(TryRecvError::Disconnected) => Err(Error::Device),
+                }
+            }
+            Self::Present { seq, token, done } => {
+                if done.get() {
+                    return Ok(true);
+                }
+                let resolved = match token.get() {
+                    Some(tok) => tok,
+                    None => match gpu.present_token(*seq)? {
+                        Some(tok) => {
+                            token.set(Some(tok));
+                            tok
+                        }
+                        None => {
+                            gpu.check()?;
+                            return Ok(false);
+                        }
+                    },
+                };
+                if gpu.token_completed(resolved)? {
+                    done.set(true);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+}
+
+pub(super) enum DeferredQuery {
+    /// Ended without submitting recorded commands or attaching a GPU completion fence.
+    Unsubmitted,
+    /// Preceding recorded commands and any query readback copies are already queued on `gpu`.
+    Queued,
+    /// Submitted to `gpu` and awaiting a shared completion fence.
+    Submitted(Rc<SharedCompletion>),
+}
 
 fn query_mut<'a>(env: &'a mut ServiceEnv<'_>, pointer: u32) -> Result<&'a mut Query, Error> {
     ops::object_mut(env, table(env), pointer)?
@@ -40,7 +116,9 @@ pub(in crate::d3d11::glue) fn begin_query_args(
     query.active = Some(Active::default());
     if !null_device(env)? {
         let id = table(env).key(&env.services.objects, pointer).unwrap();
-        execution(env.ext)?.active_queries.insert(id, pointer);
+        let exec = execution(env.ext)?;
+        exec.active_queries.insert(id, pointer);
+        exec.deferred_queries.remove(&id);
     }
     Ok(())
 }
@@ -75,36 +153,44 @@ pub(in crate::d3d11::glue) fn end_query_args(
     } else {
         let execution = execution(env.ext)?;
         execution.active_queries.remove(&id);
-        execution.barrier(Boundary::Query)?;
+        execution.deferred_queries.remove(&id);
+        let has_timestamps = execution
+            .gpu
+            .device()
+            .caps()
+            .features
+            .contains(adv_gpu::Features::TIMESTAMPS);
+        let needs_barrier = matches!(kind, Kind::Timestamp if has_timestamps)
+            || !active.slots.is_empty()
+            || !active.samples.is_empty();
+        if needs_barrier {
+            execution.barrier(Boundary::Query)?;
+        }
         let mut width = 8;
         match kind {
-            Kind::Timestamp
-                if execution
-                    .gpu
-                    .device()
-                    .caps()
-                    .features
-                    .contains(adv_gpu::Features::TIMESTAMPS) =>
-            {
+            Kind::Timestamp if has_timestamps => {
                 let slot = query_slot(&execution.gpu, QueryKind::Timestamp, 2)?;
                 execution.gpu.timestamp(slot.clone())?;
+                execution.note_gpu_queued();
                 active.slots.push(QuerySlot { index: 1, ..slot });
             }
             Kind::Event => active.counters[0] = 1,
             Kind::Disjoint => {
-                let set = execution
-                    .gpu
-                    .device()
-                    .caps()
-                    .features
-                    .contains(adv_gpu::Features::TIMESTAMPS)
-                    .then(|| query_slot(&execution.gpu, QueryKind::Timestamp, 2))
-                    .transpose()?;
-                let result = execution
-                    .gpu
-                    .timestamp_disjoint(set.as_ref().map(|slot| slot.set.as_ref()));
-                active.counters[0] = result.frequency;
-                active.counters[1] = u64::from(result.disjoint);
+                let (frequency, disjoint) = if let Some(cached) = execution.timestamp_disjoint {
+                    cached
+                } else {
+                    let set = has_timestamps
+                        .then(|| query_slot(&execution.gpu, QueryKind::Timestamp, 2))
+                        .transpose()?;
+                    let result = execution
+                        .gpu
+                        .timestamp_disjoint(set.as_ref().map(|slot| slot.set.as_ref()));
+                    let cached = (result.frequency, result.disjoint);
+                    execution.timestamp_disjoint = Some(cached);
+                    cached
+                };
+                active.counters[0] = frequency;
+                active.counters[1] = u64::from(disjoint);
             }
             Kind::PipelineStatistics | Kind::StreamStatistics(_) => width = 16,
             Kind::Occlusion
@@ -159,6 +245,7 @@ pub(in crate::d3d11::glue) fn end_query_args(
                         &bindings,
                         DispatchArguments::Direct([1, 1, 1]),
                     )?;
+                    execution.note_gpu_queued();
                 }
             }
             active.samples.push((result.clone(), Sample::Predicate));
@@ -217,6 +304,7 @@ pub(in crate::d3d11::glue) fn end_query_args(
                     &bindings,
                     DispatchArguments::Direct([1, 1, 1]),
                 )?;
+                execution.note_gpu_queued();
             }
             active.samples.push((result.clone(), Sample::Predicate));
             Some(result)
@@ -254,15 +342,28 @@ pub(in crate::d3d11::glue) fn end_query_args(
                 })?;
                 offset += source.range.end - source.range.start;
             }
+            execution.note_gpu_queued();
             Some(buffer)
         };
         #[cfg(feature = "d3d9-counters")]
         if let Some(buffer) = &buffer {
             execution.gpu.count_readback(buffer.desc().size);
         }
+        let deferred = if needs_barrier || buffer.is_some() {
+            DeferredQuery::Queued
+        } else if !execution.recording.has_unsubmitted() {
+            if !execution.has_gpu_queued() {
+                DeferredQuery::Submitted(execution.last_or_submit_completion()?)
+            } else {
+                DeferredQuery::Queued
+            }
+        } else {
+            DeferredQuery::Unsubmitted
+        };
+        execution.deferred_queries.insert(id, deferred);
         Pending {
             buffer,
-            completion: Some(execution.gpu.completion()?),
+            completion: None,
             words: active.counters,
             samples: active
                 .samples
@@ -310,7 +411,35 @@ pub(in crate::d3d11::glue) fn get_data_args(
         return Err(Error::InvalidArgument);
     }
     let kind = query.kind;
+    let has_result = query.result.is_some();
+    if !has_result {
+        return Ok((1, None));
+    }
     let table = table(env);
+    let id = table.key(&env.services.objects, pointer).unwrap();
+    if let Ok(exec) = execution(env.ext) {
+        match exec.deferred_queries.get(&id) {
+            Some(DeferredQuery::Unsubmitted) => {
+                if flags & 1 != 0 {
+                    return Ok((1, None));
+                }
+                exec.submit_deferred_queries()?;
+            }
+            Some(DeferredQuery::Queued) => {
+                if flags & 1 != 0 {
+                    return Ok((1, None));
+                }
+                exec.submit_queued_queries()?;
+            }
+            Some(DeferredQuery::Submitted(_)) | None => (),
+        }
+        if let Some(DeferredQuery::Submitted(completion)) = exec.deferred_queries.get(&id) {
+            if !completion.poll(&exec.gpu)? {
+                return Ok((1, None));
+            }
+            exec.deferred_queries.remove(&id);
+        }
+    }
     let Some(result) = table
         .get_mut(&mut env.services.objects, pointer)
         .unwrap()

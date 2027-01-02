@@ -667,12 +667,26 @@ impl ExecutionContext {
     }
 }
 
-/// Indirect table entries; the slot folds high EIP bits into the low bits.
-pub const TABLE_LEN: usize = 1 << 16;
+/// Number of sets in the 2-way set-associative indirect branch table.
+pub const TABLE_SETS: usize = 1 << 15;
 
-/// The indirect table slot of `eip`.
+/// Associativity of the indirect branch table (2 ways × 16 B = 32 B per set,
+/// so both ways share a single 64-byte L1D cache line).
+pub const TABLE_WAYS: usize = 2;
+
+/// Total indirect table entries (`TABLE_SETS * TABLE_WAYS`, 1 MiB).
+pub const TABLE_LEN: usize = TABLE_SETS * TABLE_WAYS;
+
+/// Set index of `eip` in the 2-way indirect table; folds high bits into the
+/// low 15 bits.
+pub const fn table_set(eip: u32) -> usize {
+    ((eip ^ (eip >> 15)) as usize) & (TABLE_SETS - 1)
+}
+
+/// Base entry index (way 0) of `eip`'s set in the 2-way indirect table.
+/// Way 1 lives at `table_slot(eip) + 1`.
 pub const fn table_slot(eip: u32) -> usize {
-    ((eip ^ (eip >> 16)) as usize) & (TABLE_LEN - 1)
+    table_set(eip) * TABLE_WAYS
 }
 
 /// Shadow entries above the top that never match, for `ret_miss` to read.

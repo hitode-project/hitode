@@ -664,3 +664,103 @@ fn binding_retirement_releases_win64_private_interfaces() {
     fixture.context("ClearState", args![]);
     assert_eq!(owned(&fixture.guest.env()), before);
 }
+
+#[test]
+fn noop_bindings_keep_group_allocations_and_large_srv_arrays_round_trip() {
+    use crate::d3d11::{desc::Bind, state::Stage};
+    let mut fixture = Fixture::new();
+    let vb = fixture.buffer(Bind::VERTEX);
+    let cb1 = fixture.buffer(Bind::CONSTANT);
+    let cb2 = fixture.buffer(Bind::CONSTANT);
+    fixture.guest.put(
+        DESC,
+        D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: 28,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BindFlags: Bind::SHADER | Bind::RENDER_TARGET,
+            ..Default::default()
+        },
+    );
+    assert_eq!(fixture.device("CreateTexture2D", args![DESC, 0u64, OUT]), 0);
+    let tex: u64 = fixture.guest.get(OUT);
+    assert_eq!(
+        fixture.device("CreateShaderResourceView", args![tex, 0u64, OUT]),
+        0
+    );
+    let srv: u64 = fixture.guest.get(OUT);
+    assert_eq!(
+        fixture.device("CreateRenderTargetView", args![tex, 0u64, OUT]),
+        0
+    );
+    let rtv: u64 = fixture.guest.get(OUT);
+
+    // First bindings split away from shared defaults.
+    fixture.guest.put(ARRAY, vb);
+    fixture.guest.put(WORDS, 16u32);
+    fixture.guest.put(MORE, 0u32);
+    fixture.context("IASetVertexBuffers", args![0u32, 1u32, ARRAY, WORDS, MORE]);
+    fixture.guest.put(ARRAY, cb1);
+    fixture.context("PSSetConstantBuffers", args![0u32, 1u32, ARRAY]);
+    fixture.guest.put(ARRAY, rtv);
+    fixture.context("OMSetRenderTargets", args![1u32, ARRAY, 0u64]);
+
+    let (ia_ptr, ps_ptr, om_ptr) = fixture.bound(|g| {
+        (
+            std::sync::Arc::as_ptr(&g.ia),
+            std::sync::Arc::as_ptr(&g.stages[Stage::Pixel as usize]),
+            std::sync::Arc::as_ptr(&g.om),
+        )
+    });
+
+    // Identical re-bindings must not clone groups or bump references.
+    fixture.guest.put(ARRAY, vb);
+    fixture.context("IASetVertexBuffers", args![0u32, 1u32, ARRAY, WORDS, MORE]);
+    fixture.guest.put(ARRAY, cb1);
+    fixture.context("PSSetConstantBuffers", args![0u32, 1u32, ARRAY]);
+    fixture.guest.put(ARRAY, rtv);
+    fixture.context("OMSetRenderTargets", args![1u32, ARRAY, 0u64]);
+    assert_eq!(
+        fixture.bound(|g| (
+            std::sync::Arc::as_ptr(&g.ia),
+            std::sync::Arc::as_ptr(&g.stages[Stage::Pixel as usize]),
+            std::sync::Arc::as_ptr(&g.om),
+        )),
+        (ia_ptr, ps_ptr, om_ptr)
+    );
+
+    // Mutating a uniquely owned group (no snapshot held) must mutate in place.
+    fixture.guest.put(ARRAY, cb2);
+    fixture.context("PSSetConstantBuffers", args![0u32, 1u32, ARRAY]);
+    assert_eq!(
+        fixture.bound(|g| (
+            std::sync::Arc::as_ptr(&g.stages[Stage::Pixel as usize]),
+            g.stages[Stage::Pixel as usize].constants[0].buffer,
+        )),
+        (ps_ptr, cb2 as u32)
+    );
+
+    // Unbind RTV so SRV can bind, then exercise >32-slot SRV bind and readback.
+    fixture.context("OMSetRenderTargets", args![0u32, 0u64, 0u64]);
+    let mut srvs = [0u64; 40];
+    srvs[0] = srv;
+    srvs[35] = srv;
+    srvs[39] = srv;
+    fixture.guest.put(ARRAY, srvs);
+    fixture.context("PSSetShaderResources", args![0u32, 40u32, ARRAY]);
+    fixture.guest.put(MORE, [0u64; 40]);
+    fixture.context("PSGetShaderResources", args![0u32, 40u32, MORE]);
+    let read_back: [u64; 40] = fixture.guest.get(MORE);
+    assert_eq!(read_back, srvs);
+    for _ in 0..3 {
+        fixture
+            .guest
+            .call("d3d11.dll", "ID3D11ShaderResourceView::Release", args![srv]);
+    }
+}

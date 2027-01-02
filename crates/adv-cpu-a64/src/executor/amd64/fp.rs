@@ -31,8 +31,8 @@ const V2: VReg = VReg::new(2);
 pub(super) struct Control {
     allowed: u32,
     desired: u32,
-    active: u32,
-    host_fpcr: u32,
+    pub(super) active: u32,
+    pub(super) host_fpcr: u32,
     host_fpsr: u32,
     guest_fpsr: u32,
     mxcsr: u32,
@@ -63,6 +63,10 @@ impl Control {
 
 const ACTIVE: u32 = offset_of!(Runtime, fp.active) as u32;
 const ALLOWED: u32 = offset_of!(Runtime, fp.allowed) as u32;
+
+pub(super) fn exceptions_masked(mxcsr: u32) -> bool {
+    fp_state::sse_exceptions_masked(mxcsr)
+}
 const DESIRED: u32 = offset_of!(Runtime, fp.desired) as u32;
 const FPCR: u32 = offset_of!(Runtime, fp.host_fpcr) as u32;
 const FPSR: u32 = offset_of!(Runtime, fp.host_fpsr) as u32;

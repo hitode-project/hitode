@@ -236,6 +236,10 @@ pub struct Session64 {
     round: polling64::Round,
     image_observer: Option<ImageObserver64>,
     text: probes64::Text,
+    audio_pump_us: Option<u64>,
+    audio_wake_gen: u64,
+    non_audio_pump_us: Option<u64>,
+    non_audio_wake_gen: u64,
     pub processes_spawned: u32,
     root: Option<Box<NativeRoot>>,
 }
@@ -694,6 +698,50 @@ impl Trace<'_, '_> {
         self.peers.transfer(pid, address, transfer)
     }
 }
+/// Monotonic `Instant` derived from the AArch64 virtual counter anchored once
+/// per process, avoiding libc clock calls on `Shared::step` fast-path checks.
+#[inline]
+pub(super) fn fast_instant_now() -> Instant {
+    #[cfg(target_arch = "aarch64")]
+    {
+        struct Anchor {
+            instant: Instant,
+            ticks: u64,
+            mult: u64,
+            shift: u32,
+        }
+        static ANCHOR: std::sync::OnceLock<Anchor> = std::sync::OnceLock::new();
+        let anchor = ANCHOR.get_or_init(|| {
+            let hz = adv_cpu::backend::host_tick_hz();
+            let mut shift = 64u32;
+            let mult = loop {
+                let m = (1_000_000_000u128 << shift).div_ceil(u128::from(hz));
+                if let Ok(m) = u64::try_from(m) {
+                    break m;
+                }
+                shift -= 1;
+            };
+            // Sample counter before `Instant::now()` so `fast_instant_now()`
+            // never trails a real `Instant::now()` taken just before it.
+            let ticks = adv_cpu::backend::host_ticks();
+            let instant = Instant::now();
+            Anchor {
+                instant,
+                ticks,
+                mult,
+                shift,
+            }
+        });
+        let dt = adv_cpu::backend::host_ticks().wrapping_sub(anchor.ticks);
+        let ns = ((u128::from(dt) * u128::from(anchor.mult)) >> anchor.shift) as u64;
+        anchor.instant + Duration::from_nanos(ns)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        Instant::now()
+    }
+}
+
 impl Shared {
     fn step(&mut self, time: Time, cpu: Option<&mut dyn Guest>) {
         let mut driver = self.driver.borrow_mut();
@@ -701,11 +749,12 @@ impl Shared {
         if matches!(driver.server.state(), State::Waiting(delay) if delay != Some(Duration::ZERO))
             && driver.input == driver.server.input_generation()
             && driver
-                .deadline
-                .is_none_or(|deadline| deadline > Instant::now())
-            && driver
                 .guest_deadline
                 .is_none_or(|deadline| time.monotonic < deadline)
+            && driver.deadline.is_none_or(|deadline| {
+                deadline.saturating_duration_since(fast_instant_now()) > Duration::from_micros(10)
+                    || deadline > Instant::now()
+            })
             && !driver.server.kernel_ready()
         {
             return;
@@ -1549,20 +1598,13 @@ fn with_notices_ext(ext: &adv_machine::Ext, deadline: Option<u64>) -> Option<u64
     }
 }
 
-/// Take finished host work for a pure 64-bit process.
-fn serve64(
+/// Pump non-audio host work (media + GPU queues) for a pure 64-bit process.
+fn serve_non_audio64(
     vm: &mut adv_machine::amd64::Vm64,
     host: &mut Host64,
     context: u32,
 ) -> Result<bool, String> {
-    let now = host.services.clock.now_us();
-    host.ext.get::<adv_device::AudioControl>().sync_clock(now);
     let media = adv_drv::media::pump(&mut host.ext, |event| host.services.set_event(event));
-    let dsound = adv_dx::dsound::pump64(vm, &mut host.services, &mut host.ext, context)?;
-    let midi = adv_drv::audio::midi::native_pump_services(&host.services, &mut host.ext)?;
-    let xaudio = adv_dx::xaudio2::pump64(&mut host.services, &mut host.ext)?;
-    let notices = dsound.into_iter().chain(midi).chain(xaudio).min();
-    host.ext.insert(SoundDeadline(notices));
     #[cfg(feature = "gpu")]
     {
         let modern = adv_dx::d3d11::pump64(vm, &mut host.services, &mut host.ext, context)?;
@@ -1574,6 +1616,37 @@ fn serve64(
         let _ = (vm, context);
         Ok(media)
     }
+}
+
+/// Pump audio devices (DSound, MIDI, XAudio2) for a pure 64-bit process.
+/// Returns true if any audio notification signaled an event or waitable object.
+fn serve_audio64(
+    vm: &mut adv_machine::amd64::Vm64,
+    host: &mut Host64,
+    context: u32,
+    now: u64,
+) -> Result<bool, String> {
+    let before = (
+        host.services.poll_generation(),
+        host.services.released_waits(),
+        adv_nt::ntsync::changes(),
+    );
+    host.ext.get::<adv_device::AudioControl>().sync_clock(now);
+    let dsound = adv_dx::dsound::pump64(vm, &mut host.services, &mut host.ext, context)?;
+    let midi = adv_drv::audio::midi::native_pump_services(&host.services, &mut host.ext)?;
+    let xaudio = adv_dx::xaudio2::pump64(&mut host.services, &mut host.ext)?;
+    let notices = dsound.into_iter().chain(midi).chain(xaudio).min();
+    if let Some(deadline) = host.ext.try_get_mut::<SoundDeadline>() {
+        deadline.0 = notices;
+    } else {
+        host.ext.insert(SoundDeadline(notices));
+    }
+    let after = (
+        host.services.poll_generation(),
+        host.services.released_waits(),
+        adv_nt::ntsync::changes(),
+    );
+    Ok(after != before)
 }
 
 /// Take finished host work; true when it made progress, such as a
@@ -1597,9 +1670,17 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
         .chain(xaudio)
         .chain(dmsynth)
         .min();
-    machine.ext.insert(SoundDeadline(notices));
+    if let Some(deadline) = machine.ext.try_get_mut::<SoundDeadline>() {
+        deadline.0 = notices;
+    } else {
+        machine.ext.insert(SoundDeadline(notices));
+    }
     let video = adv_dx::dshow::pump_video(machine)?;
-    machine.ext.insert(VideoDeadline(video));
+    if let Some(deadline) = machine.ext.try_get_mut::<VideoDeadline>() {
+        deadline.0 = video;
+    } else {
+        machine.ext.insert(VideoDeadline(video));
+    }
     let media = adv_drv::media::pump(&mut machine.ext, |event| machine.sys.set_event(event));
     let woke = machine.sys.released_waits() != released;
     #[cfg(feature = "gpu")]
@@ -2211,7 +2292,7 @@ impl Session {
             let idle_count = self.idle.len();
             loop {
                 let now = self.machine.sys.clock.now_us();
-                let guest_deadline = self.idle.values().flatten().min().copied();
+                let guest_deadline = self.idle.values().flatten().copied().min();
                 if guest_deadline.is_some_and(|deadline| deadline <= now) {
                     break;
                 }
@@ -2219,15 +2300,25 @@ impl Session {
                     self.idle.clear();
                     return Stop::Paused;
                 }
-                let server_deadline = self.shared.driver.borrow().deadline;
-                let host_deadline = server_deadline.map_or(until, |deadline| deadline.min(until));
-                let host_wait = host_deadline.saturating_duration_since(Instant::now());
+                let server_deadline = self
+                    .shared
+                    .driver
+                    .borrow()
+                    .guest_deadline
+                    .map(|ticks| self.machine.sys.timer_tick(ticks.div_ceil(10)));
+                let host_wait = until.saturating_duration_since(Instant::now());
                 let guest_wait = guest_deadline
                     .map(|deadline| Duration::from_micros(deadline.saturating_sub(now)));
-                let wait = guest_wait.map_or(host_wait, |guest| host_wait.min(guest));
+                let server_wait = server_deadline
+                    .map(|deadline| Duration::from_micros(deadline.saturating_sub(now)));
+                let wait = [Some(host_wait), guest_wait, server_wait]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap();
                 let server_only = !self.machine.sys.clock.is_virtual()
-                    && server_deadline.is_some_and(|deadline| deadline < until)
-                    && guest_wait.is_none_or(|guest| host_wait < guest);
+                    && server_wait
+                        .is_some_and(|sw| sw < host_wait && guest_wait.is_none_or(|gw| sw < gw));
                 self.machine
                     .sys
                     .clock
@@ -2283,17 +2374,21 @@ impl Session {
                 // A server housekeeping timer (such as the 16 ms shared-clock
                 // refresh) must not cut a guest's idle wait short when it
                 // delivered no wake-up.
+                let next_server_due =
+                    self.shared
+                        .driver
+                        .borrow()
+                        .guest_deadline
+                        .is_some_and(|ticks| {
+                            self.machine.sys.timer_tick(ticks.div_ceil(10))
+                                <= self.machine.sys.clock.now_us()
+                        });
                 if !server_only
                     || signaled
                     || active_delivered
                     || parked_delivered
                     || self.idle.len() < idle_count
-                    || self
-                        .shared
-                        .driver
-                        .borrow()
-                        .deadline
-                        .is_some_and(|deadline| deadline <= Instant::now())
+                    || next_server_due
                 {
                     break;
                 }

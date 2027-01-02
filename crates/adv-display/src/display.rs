@@ -1159,6 +1159,14 @@ impl Display {
         }
         Ok(())
     }
+
+    /// Notify the compositor that the GPU owner is waiting for a retired
+    /// presentable surface so any coarse idle timer switches to fast rechecks.
+    pub fn note_pressure(&mut self) {
+        if let Some(c) = &mut self.compositor {
+            c.request_fast_recheck();
+        }
+    }
     fn video_pipeline(&mut self, v: &Video, software: bool, format: Format) -> adv_gpu::Result<()> {
         if v.planes.is_some() {
             return Ok(());
@@ -1723,11 +1731,10 @@ impl Display {
             },
             ..Default::default()
         };
-        let mut encoder = planned
-            .stages
-            .iter()
-            .any(|s| !stage_target(s).1.rects.is_empty())
-            .then(|| queue.encoder("display frame"));
+        // Acquire the encoder lazily so fallible preparation (such as creating
+        // a retained snapshot image or query set) leaves any staged guest
+        // encoder untouched on error.
+        let mut encoder: Option<adv_gpu::Encoder> = None;
         let mut timed = vec![];
         let mut reads_base = false;
         let mut new_retained = match (&frame.base, &self.retained) {
@@ -1915,9 +1922,8 @@ impl Display {
             for (area, load, pass_tiles) in pass_slices {
                 let has_ts = queries_active && statistics.passes < TIMED_PASSES;
                 let mut pass = encoder
-                    .as_mut()
-                    .unwrap()
-                    .render_pass(&adv_gpu::RenderPassDesc {
+                    .get_or_insert_with(|| queue.encoder("display frame"))
+                    .render_pass_no_occlusion(&adv_gpu::RenderPassDesc {
                         colors: [adv_gpu::encode::ColorAttachment {
                             view: destination.view(),
                             load,
@@ -2058,7 +2064,10 @@ impl Display {
                 let has_ts = queries_active && statistics.passes < TIMED_PASSES;
                 let u = self.upscaled.as_ref().unwrap();
                 let upscaled = u.upscaling.encode(
-                    (encoder.as_mut().unwrap(), &mut self.ring),
+                    (
+                        encoder.get_or_insert_with(|| queue.encoder("display frame")),
+                        &mut self.ring,
+                    ),
                     Some(damage.as_deref().unwrap_or(&tiles.rects)),
                     input,
                     has_ts

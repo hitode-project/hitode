@@ -14,6 +14,95 @@ use adv_nt::{
 use adv_sync::background::{Priority, Task};
 use std::sync::mpsc;
 
+/// Anchor `Instant::now()` once and derive subsequent readings from the
+/// architectural virtual counter on AArch64 without libc clock calls.
+#[derive(Clone, Copy)]
+struct FastNow {
+    #[cfg(target_arch = "aarch64")]
+    instant: Instant,
+    #[cfg(target_arch = "aarch64")]
+    ticks: u64,
+    #[cfg(target_arch = "aarch64")]
+    mult: u64,
+    #[cfg(target_arch = "aarch64")]
+    shift: u32,
+}
+
+impl FastNow {
+    #[cfg(target_arch = "aarch64")]
+    fn scale() -> (u64, u32) {
+        static SCALE: std::sync::OnceLock<(u64, u32)> = std::sync::OnceLock::new();
+        *SCALE.get_or_init(|| {
+            let hz = adv_cpu::backend::host_tick_hz();
+            let mut shift = 64u32;
+            let mult = loop {
+                let m = (1_000_000_000u128 << shift).div_ceil(u128::from(hz));
+                if let Ok(m) = u64::try_from(m) {
+                    break m;
+                }
+                shift -= 1;
+            };
+            (mult, shift)
+        })
+    }
+
+    #[inline]
+    fn new() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (mult, shift) = Self::scale();
+            Self {
+                instant: Instant::now(),
+                ticks: adv_cpu::backend::host_ticks(),
+                mult,
+                shift,
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self {}
+        }
+    }
+
+    #[inline]
+    fn now(self) -> Instant {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let dt = adv_cpu::backend::host_ticks().wrapping_sub(self.ticks);
+            let ns = ((u128::from(dt) * u128::from(self.mult)) >> self.shift) as u64;
+            self.instant + Duration::from_nanos(ns)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Instant::now()
+        }
+    }
+}
+
+/// Coalesce back-to-back `KUSER_SHARED_DATA` writes during rapid non-blocking
+/// host calls on the same thread while staying well below the 1 ms tick rate.
+const KUSER_COALESCE: Duration = Duration::from_micros(250);
+
+/// Minimum interval between audio-device pumps on rapid thread switches inside
+/// `select()`. Audio is always pumped immediately before blocking on idle, on
+/// virtual clocks, when a scheduled audio notification deadline is due, or when
+/// a new host wake delivery arrives.
+const AUDIO_PUMP_COALESCE_US: u64 = 2_000;
+
+/// Minimum interval between non-audio host pumps (media + GPU queues) on rapid
+/// thread switches inside `select()` when no new host wake delivery arrived.
+/// Non-audio queues are always pumped before blocking on idle or on virtual clocks.
+const NON_AUDIO_PUMP_COALESCE_US: u64 = 500;
+
+/// Cached peer-readiness check for `Stop64::Reschedule` inside `run_frame`.
+#[derive(Clone, Copy)]
+enum PeerWake {
+    Unchecked,
+    None,
+    At(Instant),
+    ReadyNow,
+}
+
 #[derive(Default)]
 pub(super) struct FileQueue {
     writeback: Option<(Option<usize>, mpsc::Receiver<amd64::Writeback>)>,
@@ -75,6 +164,12 @@ pub(super) struct ThreadSlot64 {
     pub(super) callbacks: Vec<amd64::win32k::Callback>,
     pub(super) poller: polling64::Poller,
     pub(super) text: probes64::Thread,
+    /// First vsync after this thread's last completed frame (PROC-CLOCK-4).
+    pub(super) frame_spin_until: Option<u64>,
+    /// Polling rounds since that completed frame.
+    pub(super) frame_spin_rounds: u32,
+    /// Guest run time in microseconds since the last polling round.
+    pub(super) frame_spin_ran_us: u64,
 }
 
 impl ThreadSlot64 {
@@ -128,6 +223,9 @@ impl ThreadSlot64 {
             callbacks: Vec::new(),
             poller: Default::default(),
             text: Default::default(),
+            frame_spin_until: None,
+            frame_spin_rounds: 0,
+            frame_spin_ran_us: 0,
             state: State64::Ready,
             suspended: None,
         }
@@ -142,6 +240,11 @@ impl Session64 {
         self.machine.interpreter_fallbacks() + self.mixed.as_ref().map_or(0, Mixed::fallbacks)
     }
 
+    fn select_stack(&mut self) {
+        self.machine
+            .set_stack_bounds(self.thread.stack.bottom.0..self.thread.stack.top.0);
+    }
+
     fn switch_to(&mut self, id: usize) -> Result<(), String> {
         if id == self.current {
             return Ok(());
@@ -154,6 +257,7 @@ impl Session64 {
         std::mem::swap(&mut self.tls, &mut tls);
         self.threads[self.current].parked = Some((context, tls));
         self.current = id;
+        self.select_stack();
         Ok(())
     }
 
@@ -210,6 +314,9 @@ impl Session64 {
             callbacks: Vec::new(),
             poller: Default::default(),
             text: Default::default(),
+            frame_spin_until: None,
+            frame_spin_rounds: 0,
+            frame_spin_ran_us: 0,
             state: State64::Ready,
         };
         if id == self.threads.len() {
@@ -621,6 +728,9 @@ impl Session64 {
     }
 
     fn signals(&mut self) -> Result<(), String> {
+        if self.shared.driver.borrow().signals.is_empty() {
+            return Ok(());
+        }
         let pid = self.shared.id.get();
         let signals: Vec<_> = self
             .shared
@@ -659,8 +769,8 @@ impl Session64 {
     }
 
     /// Whether the run ends here: its time passed or the host takes over.
-    fn pauses(&self, deadline: Option<Instant>) -> bool {
-        deadline.is_some_and(|end| Instant::now() >= end) || self.yields()
+    fn pauses(&self, deadline: Option<Instant>, fast: FastNow) -> bool {
+        deadline.is_some_and(|end| fast.now() >= end) || self.yields()
     }
 
     /// Whether the host has something for the session or the frame it runs for
@@ -672,14 +782,106 @@ impl Session64 {
                 .is_some_and(|frame| self.frames_presented() >= frame)
     }
 
+    /// Check whether any peer thread is runnable now or has a finite wait
+    /// deadline, returning either an immediate yield, the earliest peer
+    /// wake `Instant`, or `None` when no peer can wake before the slice ends.
+    fn peer_wake_at(&mut self, now: Instant) -> PeerWake {
+        if self.threads.len() <= 1 {
+            return PeerWake::None;
+        }
+        let busy = self.workers.files.busy();
+        let mut earliest: Option<u64> = None;
+        for (id, slot) in self.threads.iter().enumerate() {
+            if id == self.current || slot.exited() || slot.suspended.is_some() || slot.signal_wait {
+                continue;
+            }
+            if slot.runnable(busy) {
+                return PeerWake::ReadyNow;
+            }
+            if let Some(wait) = slot.wait() {
+                if matches!(wait, Wait::Object { .. } | Wait::Objects { .. })
+                    && self.host.services.is_wait_ready(id as u32, wait)
+                {
+                    return PeerWake::ReadyNow;
+                }
+                let deadline = match wait {
+                    Wait::Until(t) | Wait::ClockPoll(t) => Some(*t),
+                    Wait::Object { deadline, .. } | Wait::Objects { deadline, .. } => *deadline,
+                    Wait::Yield => None,
+                };
+                earliest = earliest.into_iter().chain(deadline).min();
+            }
+        }
+        let Some(until) = earliest else {
+            return PeerWake::None;
+        };
+        let now_us = self.host.services.clock.now_us();
+        if until <= now_us {
+            return PeerWake::ReadyNow;
+        }
+        if self.host.services.clock.is_virtual() {
+            return PeerWake::None;
+        }
+        PeerWake::At(now + Duration::from_micros(until - now_us))
+    }
+
+    /// Next time the running thread should yield for scheduling: 1 ms quantum
+    /// when a peer is runnable, async file I/O is in flight, or in virtual
+    /// time; otherwise bounded to `MAX_SINGLE_TURN` (4 ms) and clamped to the
+    /// earliest peer, audio, server, or outer deadline so `KUSER_SHARED_DATA`
+    /// stays fresh (WINE-TIME-1) while avoiding unnecessary 1 ms churn.
+    fn turn_deadline(
+        &mut self,
+        now: Instant,
+        deadline: Option<Instant>,
+        quantum: Duration,
+    ) -> Instant {
+        const MAX_SINGLE_TURN: Duration = Duration::from_millis(4);
+        if self.host.services.clock.is_virtual() || self.workers.files.busy() {
+            return now + quantum;
+        }
+        let max_turn = now + MAX_SINGLE_TURN;
+        let mut limit = match self.peer_wake_at(now) {
+            PeerWake::ReadyNow => return now + quantum,
+            PeerWake::At(at) => at.min(max_turn),
+            PeerWake::None | PeerWake::Unchecked => max_turn,
+        };
+        if let Some(end) = deadline {
+            limit = limit.min(end);
+        }
+        let notices = with_notices_ext(&self.host.ext, None);
+        let server = self
+            .shared
+            .driver
+            .borrow()
+            .guest_deadline
+            .map(|ticks| self.host.services.timer_tick(ticks.div_ceil(10)));
+        if let Some(host_at) = notices.into_iter().chain(server).min() {
+            let now_us = self.host.services.clock.now_us();
+            let at = now + Duration::from_micros(host_at.saturating_sub(now_us));
+            limit = limit.min(at);
+        }
+        limit
+    }
+
+    fn server_needs_step(&self, now_us: u64) -> bool {
+        let driver = self.shared.driver.borrow();
+        !matches!(driver.server.state(), State::Waiting(delay) if delay != Some(Duration::ZERO))
+            || driver.input != driver.server.input_generation()
+            || driver
+                .guest_deadline
+                .is_some_and(|deadline| now_us.saturating_mul(10) >= deadline)
+            || driver.server.kernel_ready()
+    }
+
     /// Poll Wine's registered waits without reissuing an acquisition. Only the
     /// waiting slot runs its continuation. Relative timeouts stay absolute.
-    fn select(&mut self, deadline: Option<Instant>) -> Result<bool, String> {
+    fn select(&mut self, deadline: Option<Instant>, fast: &mut FastNow) -> Result<bool, String> {
         'select: loop {
             if !self.family_slice {
                 self.wake.take_interrupt();
             }
-            if self.pauses(deadline) {
+            if self.pauses(deadline, *fast) {
                 return Ok(false);
             }
             self.poll_files()?;
@@ -691,19 +893,73 @@ impl Session64 {
                     }
                     self.threads[self.current].state = State64::Stopping(true);
                 }
-                let timeout = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+                let timeout = deadline.map(|end| end.saturating_duration_since(fast.now()));
                 self.wake.wait(timeout).map_err(|e| e.to_string())?;
+                *fast = FastNow::new();
                 continue;
             }
             let before = self.stirred();
-            serve64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
-            server::run(&mut nt(&mut self.host, self.current as u32));
+            let is_virtual = self.host.services.clock.is_virtual();
+            let pump_now = self.host.services.clock.now_us();
+            let wake_gen = self.wake.generation();
+            let server_gen_before = self.shared.driver.borrow().generation;
+            let audio_due = is_virtual
+                || wake_gen != self.audio_wake_gen
+                || self
+                    .host
+                    .ext
+                    .try_get::<SoundDeadline>()
+                    .and_then(|d| d.0)
+                    .is_some_and(|at| at <= pump_now)
+                || self
+                    .audio_pump_us
+                    .is_none_or(|last| pump_now.saturating_sub(last) >= AUDIO_PUMP_COALESCE_US);
+            let mut pumped_audio = false;
+            if audio_due {
+                let _ = serve_audio64(
+                    &mut self.machine.vm,
+                    &mut self.host,
+                    self.current as u32,
+                    pump_now,
+                )?;
+                self.audio_pump_us = Some(pump_now);
+                self.audio_wake_gen = wake_gen;
+                pumped_audio = true;
+            }
+            let non_audio_due = is_virtual
+                || wake_gen != self.non_audio_wake_gen
+                || self
+                    .non_audio_pump_us
+                    .is_none_or(|last| pump_now.saturating_sub(last) >= NON_AUDIO_PUMP_COALESCE_US);
+            let mut pumped_non_audio = false;
+            if non_audio_due {
+                let _ =
+                    serve_non_audio64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
+                self.non_audio_pump_us = Some(pump_now);
+                self.non_audio_wake_gen = wake_gen;
+                pumped_non_audio = true;
+            }
+            if is_virtual || self.server_needs_step(pump_now) {
+                server::run(&mut nt(&mut self.host, self.current as u32));
+            } else {
+                server::deliver(&mut nt(&mut self.host, self.current as u32));
+            }
             self.signals()?;
             if matches!(self.threads[self.current].state, State64::Stopping(_)) {
                 continue;
             }
             let polling = self.polling_until(before != self.stirred());
             let busy = self.workers.files.busy();
+            let mut clock_dirty = is_virtual
+                || pumped_audio
+                || self.shared.driver.borrow().generation != server_gen_before;
+            let now_us = if clock_dirty {
+                clock_dirty = false;
+                self.host.services.clock.now_us()
+            } else {
+                pump_now
+            };
+            self.host.services.expire_timers_at(now_us);
             let mut next = None;
             for delta in 1..=self.threads.len() {
                 let id = (self.current + delta) % self.threads.len();
@@ -736,7 +992,7 @@ impl Session64 {
                 }
                 let wake = match &slot.state {
                     State64::Exited | State64::File | State64::Stopping(_) => continue,
-                    State64::Boundary(..) if self.workers.files.busy() => continue,
+                    State64::Boundary(..) if busy => continue,
                     State64::Ready | State64::Boundary(..) => None,
                     State64::Driver(wait, _)
                     | State64::Waiting(wait, ..)
@@ -747,7 +1003,7 @@ impl Session64 {
                             Wait::Object { handle, deadline } => (
                                 self.host
                                     .services
-                                    .try_acquire(id as u32, *handle)
+                                    .try_acquire_polled(id as u32, *handle)
                                     .then_some(WakeReason::Signaled),
                                 *deadline,
                             ),
@@ -759,11 +1015,11 @@ impl Session64 {
                             } => (
                                 self.host
                                     .services
-                                    .try_acquire_objects(id as u32, handles, *all),
+                                    .try_acquire_objects_polled(id as u32, handles, *all),
                                 *deadline,
                             ),
                         };
-                        let expired = until.is_some_and(|t| t <= self.host.services.clock.now_us());
+                        let expired = until.is_some_and(|t| t <= now_us);
                         if let Some(reason) =
                             reason.or_else(|| expired.then_some(WakeReason::Timeout))
                         {
@@ -806,6 +1062,11 @@ impl Session64 {
                         }
                         _ => unreachable!(),
                     };
+                    let cont_before = (
+                        self.host.services.objects.generation(),
+                        adv_nt::ntsync::completions(),
+                        self.shared.driver.borrow().generation,
+                    );
                     let outcome = nt(&mut self.host, id as u32).run(
                         &mut self.process,
                         &mut self.machine.vm,
@@ -831,8 +1092,25 @@ impl Session64 {
                             allow_time_skip,
                         } => {
                             self.host.services.settle_wait(&mut wait);
+                            let immediate = self.host.services.is_wait_ready(id as u32, &wait);
+                            let wait_deadline = wait.deadline();
                             slot.state = State64::Waiting(wait, then, allow_time_skip);
-                            next = Some(self.host.services.clock.now_us());
+                            clock_dirty = true;
+                            let cont_changed = (
+                                self.host.services.objects.generation(),
+                                adv_nt::ntsync::completions(),
+                                self.shared.driver.borrow().generation,
+                            ) != cont_before;
+                            if cont_changed {
+                                // Continuation modified shared wait state; rescan
+                                // earlier waiters before deciding to idle (PROC-MACH-10).
+                                continue 'select;
+                            }
+                            if immediate {
+                                next = Some(self.host.services.clock.now_us());
+                            } else {
+                                next = next.into_iter().chain(wait_deadline).min();
+                            }
                             continue;
                         }
                         ServiceOutcome::ExitThread(_) => {
@@ -847,6 +1125,38 @@ impl Session64 {
                 self.switch_to(id)?;
                 return Ok(true);
             }
+            if !pumped_non_audio {
+                let wake_now = self.wake.generation();
+                let progress =
+                    serve_non_audio64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
+                self.non_audio_pump_us = Some(self.host.services.clock.now_us());
+                self.non_audio_wake_gen = wake_now;
+                clock_dirty = true;
+                if progress {
+                    continue 'select;
+                }
+            }
+            if !pumped_audio {
+                let now = if clock_dirty || is_virtual {
+                    self.host.services.clock.now_us()
+                } else {
+                    now_us
+                };
+                let wake_now = self.wake.generation();
+                let released = serve_audio64(
+                    &mut self.machine.vm,
+                    &mut self.host,
+                    self.current as u32,
+                    now,
+                )?;
+                self.audio_pump_us = Some(now);
+                self.audio_wake_gen = wake_now;
+                clock_dirty = true;
+                if released {
+                    continue 'select;
+                }
+            }
+            let _ = clock_dirty;
             next = with_notices_ext(&self.host.ext, next);
             let now = self.host.services.clock.now_us();
             let server = self
@@ -857,6 +1167,9 @@ impl Session64 {
                 .map(|ticks| self.host.services.timer_tick(ticks.div_ceil(10)));
             let tick = polling.and_then(polling64::Pause::tick);
             let until = next.into_iter().chain(server).chain(tick).min();
+            if until.is_some_and(|at| at <= now) && !self.pauses(deadline, *fast) {
+                continue 'select;
+            }
             if !self.family_slice
                 && polling.is_none()
                 && let Some(at) = until
@@ -870,12 +1183,16 @@ impl Session64 {
                 return Ok(false);
             }
             let delay = until.map(|t| Duration::from_micros(t.saturating_sub(now)));
-            let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            let wait_started = fast.now();
+            let remaining = deadline.map(|end| end.saturating_duration_since(wait_started));
             let timeout = delay.into_iter().chain(remaining).min();
             self.begin_idle(until);
             let result = self.wake.wait(timeout);
+            *fast = FastNow::new();
+            let waited = fast.now().saturating_duration_since(wait_started);
             self.host.services.clock.begin_work();
             result.map_err(|e| e.to_string())?;
+            self.host.services.observe_frame_idle(waited);
             self.end_event_round();
         }
     }
@@ -979,17 +1296,21 @@ impl Session64 {
 
     pub(super) fn run_frame(&mut self, deadline: Option<Instant>) -> Result<FrameExit64, String> {
         self.refresh_text();
+        self.select_stack();
         let budget = self.machine.execution_budget();
         let quantum = adv_machine::scheduling::DEFAULT_QUANTUM;
-        let mut turn = Instant::now() + quantum;
+        let mut fast = FastNow::new();
+        let mut last_kuser_refresh = fast.now();
+        let mut turn = self.turn_deadline(last_kuser_refresh, deadline, quantum);
         let mut last_generation = None;
         let mut schedule = std::mem::take(&mut self.reschedule);
+        let mut refresh_kuser = true;
         self.end_event_round();
         loop {
             if let Some(code) = self.finished {
                 return Ok(FrameExit64::Terminated(code));
             }
-            let mut now = Instant::now();
+            let mut now = fast.now();
             let pause = deadline.is_some_and(|end| now >= end) || self.yields();
             let expired = now >= turn;
             if !schedule && (pause || expired) {
@@ -1005,7 +1326,7 @@ impl Session64 {
                 || self.threads[self.current].suspended.is_some()
                 || !matches!(self.threads[self.current].state, State64::Ready)
             {
-                if !self.select(deadline)? {
+                if !self.select(deadline, &mut fast)? {
                     self.reschedule = true;
                     return Ok(FrameExit64::Paused);
                 }
@@ -1018,11 +1339,19 @@ impl Session64 {
                 if self.yields() {
                     return Ok(FrameExit64::Paused);
                 }
-                now = Instant::now();
-                turn = now + quantum;
+                now = fast.now();
+                turn = self.turn_deadline(now, deadline, quantum);
                 schedule = false;
+                refresh_kuser = true;
             }
-            self.refresh_time_at(now)?;
+            if refresh_kuser
+                || self.host.services.clock.is_virtual()
+                || now.saturating_duration_since(last_kuser_refresh) >= KUSER_COALESCE
+            {
+                self.refresh_time_at(now)?;
+                refresh_kuser = false;
+                last_kuser_refresh = now;
+            }
             if self.threads[self.current].notify
                 && self.threads[self.current].notification.is_none()
             {
@@ -1038,6 +1367,7 @@ impl Session64 {
                     self.machine.state.regs[0] = status::NOT_SUPPORTED.into();
                 }
             }
+            let turn_started = now;
             let (stop, flushed) =
                 if let State64::Boundary(stop, flushed) = self.threads[self.current].state {
                     self.threads[self.current].state = State64::Ready;
@@ -1051,17 +1381,27 @@ impl Session64 {
                     let generation = self.shared.driver.borrow().generation;
                     let mut refresh = last_generation.replace(generation) != Some(generation);
                     let mut reentry = false;
+                    let mut peer_wake = PeerWake::Unchecked;
                     let stop = loop {
+                        let limit = match peer_wake {
+                            PeerWake::At(at) => end.min(at),
+                            _ => end,
+                        };
                         if reentry {
-                            now = Instant::now();
+                            now = fast.now();
+                            if now >= limit {
+                                break Stop64::Budget;
+                            }
                         }
                         reentry = true;
                         self.machine
-                            .set_execution_budget(Some(end.saturating_duration_since(now)));
+                            .set_execution_budget(Some(limit.saturating_duration_since(now)));
+                        self.machine.set_host_interrupts(self.interruptible);
                         let before = self.machine.charged_instructions();
                         let stop = self.process.execute(&mut self.machine, refresh);
                         let retired = self.machine.charged_instructions() - before;
                         self.threads[self.current].poller.ran(retired);
+                        self.machine.set_host_interrupts(false);
                         self.machine.set_execution_budget(budget);
                         let stop = stop.map_err(|s| format!("shared mapping: {s:#x}"))?;
                         let stop = match stop {
@@ -1072,23 +1412,54 @@ impl Session64 {
                                 };
                                 stop
                             }
+                            Stop64::Backend(adv_machine::amd64::Exit64::Interrupted { .. }) => {
+                                if self.family_slice || self.yields() {
+                                    self.reschedule = true;
+                                    self.frame_boundary(self.current, true)?;
+                                    return Ok(FrameExit64::Paused);
+                                }
+                                break Stop64::Budget;
+                            }
                             other => other,
                         };
                         match stop {
-                            Stop64::HostCall(id) if self.handle_direct(id)? => (),
+                            Stop64::Reschedule => {
+                                if self.yields() {
+                                    break Stop64::Budget;
+                                }
+                                if matches!(peer_wake, PeerWake::Unchecked) {
+                                    now = fast.now();
+                                    if now >= end {
+                                        break Stop64::Budget;
+                                    }
+                                    peer_wake = self.peer_wake_at(now);
+                                    if matches!(peer_wake, PeerWake::ReadyNow) {
+                                        break Stop64::Budget;
+                                    }
+                                }
+                                refresh = false;
+                                continue;
+                            }
+                            Stop64::HostCall(id) if self.handle_direct(id)? => {
+                                peer_wake = PeerWake::Unchecked;
+                            }
                             Stop64::Syscall(number) => {
-                                self.refresh_time_at(Instant::now())?;
-                                if !amd64::try_counter(
+                                if amd64::try_counter(
                                     &mut self.machine,
                                     &self.process,
                                     number,
                                     &self.host.services.clock,
                                     self.current as u32,
                                 ) {
+                                    self.threads[self.current].poller.counter(number);
+                                    self.end_witness(true);
+                                } else {
+                                    let at = fast.now();
+                                    self.refresh_time_at(at)?;
+                                    refresh_kuser = false;
+                                    last_kuser_refresh = at;
                                     break stop;
                                 }
-                                self.threads[self.current].poller.counter(number);
-                                self.end_witness(true);
                             }
                             _ => break stop,
                         }
@@ -1122,7 +1493,14 @@ impl Session64 {
                 continue;
             }
             let running = self.current;
+            let completed_before = self.host.services.completed_frames;
+            let has_pacer = self.host.services.has_frame_pacer();
             let call = self.call(stop);
+            let sync_before = (
+                self.host.services.objects.generation(),
+                adv_nt::ntsync::completions(),
+                self.live.get(),
+            );
             if matches!(stop, Stop64::HostCall(_)) {
                 let flow = driver::handle(
                     &mut self.machine,
@@ -1136,6 +1514,23 @@ impl Session64 {
                         self.called(running, call);
                     }
                     self.frame_boundary(running, schedule)?;
+                    self.note_frame_spin_turn(
+                        running,
+                        turn_started,
+                        completed_before,
+                        has_pacer,
+                        fast,
+                    );
+                    if !schedule
+                        && self.live.get() > 1
+                        && (
+                            self.host.services.objects.generation(),
+                            adv_nt::ntsync::completions(),
+                            self.live.get(),
+                        ) != sync_before
+                    {
+                        turn = turn.min(fast.now() + quantum);
+                    }
                     continue;
                 }
             }
@@ -1174,7 +1569,11 @@ impl Session64 {
                 Stop64::HostCall(id) if self.handle_thunk(id)? => {
                     schedule = std::mem::take(&mut self.reschedule);
                 }
-                Stop64::Budget => schedule = true,
+                Stop64::Budget
+                | Stop64::Reschedule
+                | Stop64::Backend(adv_machine::amd64::Exit64::Interrupted { .. }) => {
+                    schedule = true
+                }
                 Stop64::Syscall(number) => {
                     let action = amd64::syscall(
                         &mut self.machine,
@@ -1215,6 +1614,45 @@ impl Session64 {
                 self.called(running, call);
             }
             self.frame_boundary(running, schedule)?;
+            self.note_frame_spin_turn(running, turn_started, completed_before, has_pacer, fast);
+            if !schedule
+                && self.live.get() > 1
+                && (
+                    self.host.services.objects.generation(),
+                    adv_nt::ntsync::completions(),
+                    self.live.get(),
+                ) != sync_before
+            {
+                turn = turn.min(fast.now() + quantum);
+            }
+        }
+    }
+
+    fn note_frame_spin_turn(
+        &mut self,
+        running: usize,
+        turn_started: Instant,
+        completed_before: u32,
+        has_pacer: bool,
+        fast: FastNow,
+    ) {
+        if !has_pacer {
+            return;
+        }
+        let elapsed_us = fast
+            .now()
+            .saturating_duration_since(turn_started)
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        if let Some(slot) = self.threads.get_mut(running) {
+            slot.frame_spin_ran_us = slot.frame_spin_ran_us.saturating_add(elapsed_us);
+        }
+        if self.host.services.completed_frames != completed_before
+            && let Some(until) = self.host.services.next_vsync()
+            && let Some(slot) = self.threads.get_mut(running)
+        {
+            slot.frame_spin_until = Some(until);
+            slot.frame_spin_rounds = 0;
         }
     }
 

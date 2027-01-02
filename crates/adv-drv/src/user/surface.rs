@@ -76,9 +76,10 @@ struct Surface {
     layered: bool,
 }
 
-/// The driver's window surfaces, by address.
+/// The driver's window surfaces, by address, plus an optional counter deadline
+/// while clean exclusively graphics-fronted windows skip repeated GDI polling.
 #[derive(Default)]
-struct Surfaces(HashMap<u64, Surface>);
+struct Surfaces(HashMap<u64, Surface>, Option<u64>);
 
 pub(super) fn register(registry: &mut Registry) {
     registry.add(
@@ -109,11 +110,52 @@ macro_rules! check {
 }
 
 fn rect(env: &ServiceEnv<'_>, at: u64) -> Result<[i32; 4], String> {
-    let mut sides = [0; 4];
-    for (index, side) in sides.iter_mut().enumerate() {
-        *side = guest::read_u32(env, at + 4 * index as u64)? as i32;
+    let mut bytes = [0; 16];
+    guest::read(env, at, &mut bytes)?;
+    Ok([
+        i32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+        i32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        i32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        i32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+    ])
+}
+
+/// Fast check matching [`native::window_surface_dirty`]'s empty-bounds rejection
+/// before reading the surface rectangle or mutex.
+#[inline]
+fn bounds_empty(bounds: [i32; 4]) -> bool {
+    let left = (bounds[0] & !7).max(0);
+    let top = bounds[1].max(0);
+    let right = bounds[2].wrapping_add(7) & !7;
+    left >= right || top >= bounds[3]
+}
+
+fn throttle_interval_ticks() -> u64 {
+    static TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TICKS.get_or_init(|| (adv_cpu::backend::host_tick_hz() / 250).max(1))
+}
+
+/// Whether all visible window surfaces are backed by active non-GDI graphics
+/// fronts, allowing clean wait/preemption boundaries to throttle guest polling.
+fn can_throttle_wide_scan(ext: &Ext) -> bool {
+    let Some(store) = ext.try_get::<SurfaceStore>() else {
+        return false;
+    };
+    if store.stats.presentations == 0 {
+        return false;
     }
-    Ok(sides)
+    let surfaces = &ext.get::<Surfaces>().0;
+    surfaces.values().all(|surface| {
+        if !super::client_geometry(ext, surface.hwnd).is_some_and(|(_, visible)| visible) {
+            return true;
+        }
+        if surface.layered {
+            return false;
+        }
+        let top = super::input::top_level(ext, surface.hwnd);
+        super::input::front_for(ext, top)
+            .is_some_and(|front| !front.shared_with_gdi && store.contains(front.source))
+    })
 }
 
 /// A guest call to win32u.so's export `name`.
@@ -134,8 +176,10 @@ pub(super) fn create(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let [bounds, output] = [2, 3].map(|i| guest::arg(env, i));
     let previous = check!(guest::read_pointer(env, output));
     if previous != 0 && guest::read_pointer(env, previous).ok() == Some(surface_funcs(env)) {
-        if let Some(surface) = env.ext.get_or_default::<Surfaces>().0.get_mut(&previous) {
+        let surfaces = env.ext.get_or_default::<Surfaces>();
+        if let Some(surface) = surfaces.0.get_mut(&previous) {
             surface.layered = layered;
+            surfaces.1 = None;
         }
         return ServiceOutcome::Return(1);
     }
@@ -301,10 +345,9 @@ fn surface(
             drawn: false,
             layered,
         };
-        env.ext
-            .get_or_default::<Surfaces>()
-            .0
-            .insert(created, surface);
+        let surfaces = env.ext.get_or_default::<Surfaces>();
+        surfaces.0.insert(created, surface);
+        surfaces.1 = None;
         track(env.ext, created, true);
         check!(guest::write_pointer(env, output, created));
         ServiceOutcome::Return(1)
@@ -348,11 +391,13 @@ const OVERDUE: Duration = Duration::from_millis(50);
 /// flush(surface, rect, dirty, color_info, color_bits, shape_changed, shape_info, shape_bits).
 fn flush(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let [address, dirty] = [0, 2].map(|i| guest::arg(env, i));
-    let Some(surface) = env.ext.get_or_default::<Surfaces>().0.get_mut(&address) else {
+    let surfaces = env.ext.get_or_default::<Surfaces>();
+    let Some(surface) = surfaces.0.get_mut(&address) else {
         return ServiceOutcome::Return(0);
     };
     surface.drawn = true;
     let hwnd = surface.hwnd;
+    surfaces.1 = None;
     clean(env.ext, address);
     if !super::client_geometry(env.ext, hwnd).is_some_and(|(_, visible)| visible) {
         return ServiceOutcome::Return(1);
@@ -482,29 +527,67 @@ struct Dirty {
 
 /// The dirty AMD64 surfaces, by address.
 fn dirty_wide(env: &mut ServiceEnv<'_>, layout: &Layout) -> Vec<Dirty> {
-    let mut known = std::mem::take(&mut env.ext.get_or_default::<Dirts>().0);
-    let now = Instant::now();
-    env.ext.get_or_default::<Surfaces>();
-    let surfaces = &env.ext.get::<Surfaces>().0;
-    let mut dirty: Vec<_> = surfaces
-        .iter()
-        .filter_map(|(&address, surface)| {
-            let at = |offset: u32| address + u64::from(offset);
-            let sides = rect(env, at(layout.rect)).ok()?;
-            native::window_surface_dirty(sides, rect(env, at(layout.bounds)).ok()?)?;
-            let ticks = guest::read_u32(env, at(DRAW_START_TICKS)).ok()?;
-            Some(Dirty {
-                address,
-                hwnd: surface.hwnd,
-                // glibc's pthread_mutex_t starts with its lock word.
-                locked: guest::read_u32(env, at(layout.mutex)) != Ok(0),
-                fresh: ![NOT_DRAWN_SINCE, NOT_DRAWN_SINCE_AND_OVERDUE].contains(&ticks),
-            })
-        })
-        .collect();
+    let Some(surfaces) = env.ext.try_get::<Surfaces>() else {
+        return Vec::new();
+    };
+    if surfaces.0.is_empty() {
+        if let Some(dirts) = env.ext.try_get_mut::<Dirts>()
+            && !dirts.0.is_empty()
+        {
+            dirts.0.clear();
+        }
+        return Vec::new();
+    }
+    if let Some(until) = surfaces.1
+        && (adv_cpu::backend::host_ticks().wrapping_sub(until) as i64) < 0
+        && env.ext.try_get::<Dirts>().is_none_or(|d| d.0.is_empty())
+    {
+        return Vec::new();
+    }
+    let mut dirty = Vec::new();
+    for (&address, surface) in &surfaces.0 {
+        let at = |offset: u32| address + u64::from(offset);
+        let Ok(bounds) = rect(env, at(layout.bounds)) else {
+            continue;
+        };
+        if bounds_empty(bounds) {
+            continue;
+        }
+        let Ok(sides) = rect(env, at(layout.rect)) else {
+            continue;
+        };
+        if native::window_surface_dirty(sides, bounds).is_none() {
+            continue;
+        }
+        let Ok(ticks) = guest::read_u32(env, at(DRAW_START_TICKS)) else {
+            continue;
+        };
+        dirty.push(Dirty {
+            address,
+            hwnd: surface.hwnd,
+            // glibc's pthread_mutex_t starts with its lock word.
+            locked: guest::read_u32(env, at(layout.mutex)) != Ok(0),
+            fresh: ![NOT_DRAWN_SINCE, NOT_DRAWN_SINCE_AND_OVERDUE].contains(&ticks),
+        });
+    }
+    if dirty.is_empty() {
+        if let Some(dirts) = env.ext.try_get_mut::<Dirts>()
+            && !dirts.0.is_empty()
+        {
+            dirts.0.clear();
+        }
+        let skip = can_throttle_wide_scan(env.ext)
+            .then(|| adv_cpu::backend::host_ticks().wrapping_add(throttle_interval_ticks()));
+        env.ext.get_mut::<Surfaces>().1 = skip;
+        return dirty;
+    }
+    env.ext.get_mut::<Surfaces>().1 = None;
     dirty.sort_unstable_by_key(|surface| surface.address);
-    let dirts = dirty.iter().map(|surface| {
-        let mut dirt = known.remove(&surface.address).unwrap_or(Dirt {
+    let now = Instant::now();
+    let dirts = &mut env.ext.get_or_default::<Dirts>().0;
+    dirts.retain(|address, _| dirty.binary_search_by_key(address, |s| s.address).is_ok());
+    for surface in &dirty {
+        let dirt = dirts.entry(surface.address).or_insert_with(|| Dirt {
             since: now,
             drawn_by: Vec::new(),
             locked_by: None,
@@ -512,9 +595,7 @@ fn dirty_wide(env: &mut ServiceEnv<'_>, layout: &Layout) -> Vec<Dirty> {
         if !surface.locked {
             dirt.locked_by = None;
         }
-        (surface.address, dirt)
-    });
-    env.ext.get_mut::<Dirts>().0 = dirts.collect();
+    }
     dirty
 }
 
@@ -566,7 +647,8 @@ fn plain(env: &ServiceEnv<'_>, layout: &Layout, address: u64) -> bool {
 /// surface has any dirt.
 fn due(env: &mut ServiceEnv<'_>, layout: &Layout) -> Option<Vec<u64>> {
     if guest::wide(env.ext) {
-        return Some(due_wide(env, layout));
+        let due = due_wide(env, layout);
+        return (!due.is_empty()).then_some(due);
     }
     let users = env.ext.try_get::<native::UserServices>()?;
     if !users.has_dirty_surfaces() {
@@ -583,6 +665,9 @@ fn due(env: &mut ServiceEnv<'_>, layout: &Layout) -> Option<Vec<u64>> {
 fn due_wide(env: &mut ServiceEnv<'_>, layout: &Layout) -> Vec<u64> {
     let context = env.context;
     let mut due = dirty_wide(env, layout);
+    if due.is_empty() {
+        return Vec::new();
+    }
     let dirts = &env.ext.get::<Dirts>().0;
     due.retain(|surface| {
         let dirt = &dirts[&surface.address];
@@ -863,7 +948,7 @@ fn compose_with(
     // A presenter may draw into a child window: its top-level window holds the base.
     let current =
         super::input::frame_window(ext).map(|(hwnd, _)| super::input::top_level(ext, hwnd));
-    ext.get_or_default::<Surfaces>();
+    ext.get_or_default::<Surfaces>().1 = None;
     let Some(base) = choose_base(ext, None) else {
         ext.get_or_default::<Shown>().0.clear();
         return Ok(());
@@ -1258,7 +1343,9 @@ fn place_planes(
 
 fn destroy(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let address = guest::arg(env, 0);
-    if let Some(surface) = env.ext.get_or_default::<Surfaces>().0.remove(&address) {
+    let surfaces = env.ext.get_or_default::<Surfaces>();
+    surfaces.1 = None;
+    if let Some(surface) = surfaces.0.remove(&address) {
         track(env.ext, address, false);
         env.ext.get_or_default::<Dirts>().0.remove(&address);
         if let Some((sid, _, _, _)) = surface.view {

@@ -66,6 +66,11 @@ pub const fn movz(size: Size, rd: Reg, imm: u16, shift: u32) -> u32 {
     wide(0x5280_0000, size, rd, imm, shift)
 }
 
+/// `movn rd, #imm, lsl #shift`.
+pub const fn movn(size: Size, rd: Reg, imm: u16, shift: u32) -> u32 {
+    wide(0x1280_0000, size, rd, imm, shift)
+}
+
 /// `movk rd, #imm, lsl #shift`.
 pub const fn movk(size: Size, rd: Reg, imm: u16, shift: u32) -> u32 {
     wide(0x7280_0000, size, rd, imm, shift)
@@ -2728,6 +2733,13 @@ mod tests {
             assert_eq!(cond.invert(), inverse);
             assert_eq!(inverse.invert(), cond);
         }
+    }
+
+    #[test]
+    fn movn_encodes_inverted_wide_immediates() {
+        assert_eq!(movn(X, r(0), 0, 0), 0x9280_0000);
+        assert_eq!(movn(X, r(1), 0x1234, 16), 0x92a2_4681);
+        assert_eq!(movn(W, r(3), 0x000f, 16), 0x12a0_01e3);
     }
 
     #[test]

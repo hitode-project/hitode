@@ -870,7 +870,9 @@ impl AudioControl {
                 break;
             }
         }
-        if shared.prepare_pending.swap(false, Ordering::AcqRel) {
+        if shared.prepare_pending.load(Ordering::Acquire)
+            && shared.prepare_pending.swap(false, Ordering::AcqRel)
+        {
             let source = shared.prepare_source.load(Ordering::Relaxed);
             let frequency = local.sources.get(&source).map(|entry| entry.frequency);
             if let Some(frequency) = frequency
@@ -1864,7 +1866,9 @@ impl Engine {
         // Sources handed something outside the command queue join the
         // listing. A touch may come before its source's insertion, which
         // lists the source itself.
-        if shared.touch_overflow.swap(false, Ordering::Acquire) {
+        if shared.touch_overflow.load(Ordering::Acquire)
+            && shared.touch_overflow.swap(false, Ordering::Acquire)
+        {
             while self.touches.pop().is_some() {}
             for i in 0..self.voices.len() {
                 if self.voices[i].is_some() {
@@ -1918,11 +1922,13 @@ impl Engine {
             }
         }
         let active = self.active_count();
-        shared.desired_active.store(active, Ordering::Release);
-        shared
-            .counters
-            .active_sources
-            .store(active, Ordering::Relaxed);
+        if shared.desired_active.load(Ordering::Relaxed) != active {
+            shared.desired_active.store(active, Ordering::Release);
+            shared
+                .counters
+                .active_sources
+                .store(active, Ordering::Relaxed);
+        }
         match shared.timeline() {
             Timeline::Idle if active != 0 && shared.output.get().is_some() => {
                 // A source started without a device: it and the device
@@ -1941,9 +1947,11 @@ impl Engine {
             }
             _ => {}
         }
-        shared
-            .pending_commands
-            .fetch_sub(processed, Ordering::Release);
+        if processed != 0 {
+            shared
+                .pending_commands
+                .fetch_sub(processed, Ordering::Release);
+        }
     }
     /// Free what a command that found no source for it carries, off the
     /// callback.
@@ -2106,11 +2114,13 @@ impl Engine {
         }
         self.cursor_us += out.len() as f64 / f64::from(channels) * step;
         let active = self.active_count();
-        shared.desired_active.store(active, Ordering::Release);
-        shared
-            .counters
-            .active_sources
-            .store(active, Ordering::Relaxed);
+        if shared.desired_active.load(Ordering::Relaxed) != active {
+            shared.desired_active.store(active, Ordering::Release);
+            shared
+                .counters
+                .active_sources
+                .store(active, Ordering::Relaxed);
+        }
         if active_before && shared.clock.uses_device_time() {
             shared
                 .active_until_us
@@ -2226,6 +2236,9 @@ impl crate::AudioStream {
         self.shared.suspended.load(Ordering::Acquire)
     }
     fn claim(&self) -> Option<crate::DeviceReader> {
+        if self.shared.engine.load(Ordering::Acquire).is_null() {
+            return None;
+        }
         let ptr = self
             .shared
             .engine

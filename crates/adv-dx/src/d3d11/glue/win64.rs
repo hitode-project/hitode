@@ -54,9 +54,32 @@ pub(super) fn reference_array(
     pointers: &[u32],
 ) -> Result<(), Error> {
     if !at.is_null() {
-        let wide: Vec<u64> = pointers.iter().map(|&p| u64::from(p)).collect();
-        call.write_bytes(at.cast(), bytemuck::cast_slice(&wide))
-            .map_err(|_| Error::InvalidArgument)?;
+        let mut wide = [0u64; 32];
+        if pointers.len() <= wide.len() {
+            for (dst, &p) in wide.iter_mut().zip(pointers) {
+                *dst = u64::from(p);
+            }
+            call.write_bytes(at.cast(), bytemuck::cast_slice(&wide[..pointers.len()]))
+                .map_err(|_| Error::InvalidArgument)?;
+        } else {
+            let bytes = pointers
+                .len()
+                .checked_mul(size_of::<u64>())
+                .ok_or(Error::InvalidArgument)?;
+            call.range(at, bytes, Access::Write)
+                .map_err(|_| Error::InvalidArgument)?;
+            let mut offset = 0usize;
+            while offset < pointers.len() {
+                let n = (pointers.len() - offset).min(wide.len());
+                for (dst, &p) in wide[..n].iter_mut().zip(&pointers[offset..offset + n]) {
+                    *dst = u64::from(p);
+                }
+                let chunk = at.offset(offset as u64).ok_or(Error::InvalidArgument)?;
+                call.write_bytes(chunk.cast(), bytemuck::cast_slice(&wide[..n]))
+                    .map_err(|_| Error::InvalidArgument)?;
+                offset += n;
+            }
+        }
         let env = &mut call.env();
         let table = table(env);
         for &pointer in pointers {
@@ -64,6 +87,56 @@ pub(super) fn reference_array(
                 table.add_ref(&mut env.services.objects, pointer)?;
             }
         }
+    }
+    Ok(())
+}
+
+pub(super) fn read_slice<T: Pod>(
+    call: &mut Call<'_>,
+    at: GuestPtr64<T>,
+    out: &mut [T],
+) -> Result<(), Error> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    call.read_bytes(at.cast(), bytemuck::cast_slice_mut(out))
+        .map_err(|_| Error::InvalidArgument)
+}
+
+pub(super) fn read_interfaces_into(
+    call: &mut Call<'_>,
+    at: Interfaces,
+    out: &mut [u32],
+) -> Result<(), Error> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let len = out.len();
+    let mut raw = [0u64; 32];
+    if len <= raw.len() {
+        call.read_bytes(at.cast(), bytemuck::cast_slice_mut(&mut raw[..len]))
+            .map_err(|_| Error::InvalidArgument)?;
+        for (dst, &bits) in out.iter_mut().zip(&raw[..len]) {
+            *dst = Interface::from(GuestPtr64::<Header64>::new(bits)).0;
+        }
+        return Ok(());
+    }
+    let bytes = out
+        .len()
+        .checked_mul(size_of::<u64>())
+        .ok_or(Error::InvalidArgument)?;
+    call.range(at, bytes, Access::Read)
+        .map_err(|_| Error::InvalidArgument)?;
+    let mut offset = 0usize;
+    while offset < out.len() {
+        let n = (out.len() - offset).min(raw.len());
+        let chunk = at.offset(offset as u64).ok_or(Error::InvalidArgument)?;
+        call.read_bytes(chunk.cast(), bytemuck::cast_slice_mut(&mut raw[..n]))
+            .map_err(|_| Error::InvalidArgument)?;
+        for (dst, &bits) in out[offset..offset + n].iter_mut().zip(&raw[..n]) {
+            *dst = Interface::from(GuestPtr64::<Header64>::new(bits)).0;
+        }
+        offset += n;
     }
     Ok(())
 }

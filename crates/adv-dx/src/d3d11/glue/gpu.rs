@@ -43,13 +43,21 @@ use std::{
 pub(super) struct Execution {
     gpu: Gpu,
     pub(super) wake: Option<adv_sync::WakeEvent>,
-    events: Vec<(u32, std::sync::mpsc::Receiver<()>)>,
+    events: Vec<(u32, Rc<queries::SharedCompletion>)>,
     present_waits: Vec<PresentWait>,
     map_waits: Vec<Rc<MapWait>>,
     pub(super) recording: Recording,
     active_queries: BTreeMap<(u64, u64), u32>,
+    deferred_queries: BTreeMap<(u64, u64), queries::DeferredQuery>,
+    /// True when commands have been encoded onto `gpu` since the last submission boundary.
+    gpu_queued_since_submit: bool,
+    /// Shared completion fence for the most recent submission boundary, while no newer
+    /// GPU commands have been encoded since that submission.
+    last_completion: Option<Rc<queries::SharedCompletion>>,
+    timestamp_disjoint: Option<(u64, bool)>,
     zero_constants: Option<UniformWindow>,
     readback_pool: Vec<Buffer>,
+    samplers: rustc_hash::FxHashMap<adv_gpu::resource::SamplerDesc, adv_gpu::Sampler>,
     present_target: Option<adv_device::gpu::Target>,
     present_surface: Option<(u32, u32)>,
     present_gamma: Option<u64>,
@@ -86,8 +94,13 @@ impl Execution {
             map_waits: Vec::new(),
             recording: Recording::new(verify_frames),
             active_queries: BTreeMap::new(),
+            deferred_queries: BTreeMap::new(),
+            gpu_queued_since_submit: false,
+            last_completion: None,
+            timestamp_disjoint: None,
             zero_constants: None,
             readback_pool: Vec::new(),
+            samplers: rustc_hash::FxHashMap::default(),
             present_target: None,
             present_surface: None,
             present_gamma: None,
@@ -137,21 +150,35 @@ impl Execution {
 
     pub(super) fn completed_events(&mut self) -> Vec<u32> {
         let mut ready = Vec::new();
+        let gpu = &self.gpu;
         self.events
-            .retain(|(event, completion)| match completion.try_recv() {
-                Ok(()) => {
+            .retain(|(event, completion)| match completion.poll(gpu) {
+                Ok(true) => {
                     ready.push(*event);
                     false
                 }
-                Err(TryRecvError::Empty) => true,
-                Err(TryRecvError::Disconnected) => false,
+                Ok(false) => true,
+                Err(_) => false,
             });
         ready
+    }
+
+    pub(super) fn sampler(
+        &mut self,
+        desc: adv_gpu::resource::SamplerDesc,
+    ) -> Result<adv_gpu::Sampler, Error> {
+        if let Some(sampler) = self.samplers.get(&desc) {
+            return Ok(sampler.clone());
+        }
+        let sampler = self.gpu.device().sampler(&desc)?;
+        self.samplers.insert(desc, sampler.clone());
+        Ok(sampler)
     }
 
     pub(super) fn trim(&mut self) {
         self.zero_constants = None;
         self.readback_pool.clear();
+        self.prune_completed_queries();
     }
 
     fn take_readback_buffer(&mut self, size: u64) -> Result<Buffer, Error> {
@@ -280,8 +307,150 @@ impl Execution {
         Ok(())
     }
 
+    fn note_gpu_queued(&mut self) {
+        self.gpu_queued_since_submit = true;
+        self.last_completion = None;
+    }
+
+    fn note_gpu_submitted(&mut self, completion: Option<Rc<queries::SharedCompletion>>) {
+        self.gpu_queued_since_submit = false;
+        self.recording.gpu_dirty = false;
+        self.last_completion = completion;
+    }
+
+    fn has_gpu_queued(&self) -> bool {
+        self.gpu_queued_since_submit || self.recording.gpu_dirty
+    }
+
+    fn last_or_submit_completion(&mut self) -> Result<Rc<queries::SharedCompletion>, Error> {
+        if !self.has_gpu_queued()
+            && let Some(completion) = &self.last_completion
+        {
+            return Ok(completion.clone());
+        }
+        let completion = Rc::new(queries::SharedCompletion::new(self.gpu.completion()?));
+        self.note_gpu_submitted(Some(completion.clone()));
+        Ok(completion)
+    }
+
     fn barrier(&mut self, reason: Boundary) -> Result<(), Error> {
+        if matches!(reason, Boundary::Flush) {
+            self.recording.submit(&mut self.gpu)?;
+            self.mark_queries_queued();
+            if self.has_queued_queries() {
+                self.submit_queued_queries()?;
+            } else if self.has_gpu_queued() {
+                self.gpu.flush()?;
+                self.note_gpu_submitted(None);
+            }
+            return Ok(());
+        }
         self.recording.flush(&mut self.gpu, reason)?;
+        self.mark_queries_queued();
+        Ok(())
+    }
+
+    fn mark_queries_queued(&mut self) {
+        for state in self.deferred_queries.values_mut() {
+            if matches!(state, queries::DeferredQuery::Unsubmitted) {
+                *state = queries::DeferredQuery::Queued;
+            }
+        }
+    }
+
+    fn prune_completed_queries(&mut self) {
+        let gpu = &self.gpu;
+        self.deferred_queries.retain(|_, state| {
+            !matches!(
+                state,
+                queries::DeferredQuery::Submitted(completion)
+                    if matches!(completion.poll(gpu), Ok(true))
+            )
+        });
+    }
+
+    fn complete_queued_queries(&mut self) {
+        let gpu = &self.gpu;
+        self.deferred_queries.retain(|_, state| match state {
+            queries::DeferredQuery::Queued => false,
+            queries::DeferredQuery::Submitted(completion) => {
+                !matches!(completion.poll(gpu), Ok(true))
+            }
+            queries::DeferredQuery::Unsubmitted => true,
+        });
+    }
+
+    fn has_queued_queries(&self) -> bool {
+        self.deferred_queries.values().any(|state| {
+            matches!(
+                state,
+                queries::DeferredQuery::Unsubmitted | queries::DeferredQuery::Queued
+            )
+        })
+    }
+
+    fn submit_deferred_queries(&mut self) -> Result<(), Error> {
+        self.prune_completed_queries();
+        let mut any_unsubmitted = false;
+        let mut any_pending = false;
+        for state in self.deferred_queries.values() {
+            match state {
+                queries::DeferredQuery::Unsubmitted => {
+                    any_unsubmitted = true;
+                    any_pending = true;
+                }
+                queries::DeferredQuery::Queued => any_pending = true,
+                queries::DeferredQuery::Submitted(_) => (),
+            }
+        }
+        if !any_pending {
+            return Ok(());
+        }
+        if any_unsubmitted {
+            self.recording.submit(&mut self.gpu)?;
+        }
+        let completion = self.last_or_submit_completion()?;
+        for state in self.deferred_queries.values_mut() {
+            if matches!(
+                state,
+                queries::DeferredQuery::Unsubmitted | queries::DeferredQuery::Queued
+            ) {
+                *state = queries::DeferredQuery::Submitted(completion.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn attach_completion(&mut self, completion: Rc<queries::SharedCompletion>) {
+        self.note_gpu_submitted(Some(completion.clone()));
+        self.mark_queries_queued();
+        self.prune_completed_queries();
+        for state in self.deferred_queries.values_mut() {
+            if matches!(state, queries::DeferredQuery::Queued) {
+                *state = queries::DeferredQuery::Submitted(completion.clone());
+            }
+        }
+    }
+
+    fn attach_present_completion(&mut self, present_seq: u64) {
+        self.attach_completion(Rc::new(queries::SharedCompletion::present(present_seq)));
+    }
+
+    fn submit_queued_queries(&mut self) -> Result<(), Error> {
+        self.prune_completed_queries();
+        if !self
+            .deferred_queries
+            .values()
+            .any(|state| matches!(state, queries::DeferredQuery::Queued))
+        {
+            return Ok(());
+        }
+        let completion = self.last_or_submit_completion()?;
+        for state in self.deferred_queries.values_mut() {
+            if matches!(state, queries::DeferredQuery::Queued) {
+                *state = queries::DeferredQuery::Submitted(completion.clone());
+            }
+        }
         Ok(())
     }
 }
@@ -337,7 +506,11 @@ pub(super) fn wait_for_present(
 pub(super) fn enqueue_event(ext: &mut Ext, event: u32) -> Result<(), Error> {
     let execution = execution(ext)?;
     execution.recording.submit(&mut execution.gpu)?;
-    let completion = execution.gpu.completion_with_wake(execution.wake.clone())?;
+    execution.mark_queries_queued();
+    let completion = Rc::new(queries::SharedCompletion::new(
+        execution.gpu.completion_with_wake(execution.wake.clone())?,
+    ));
+    execution.attach_completion(completion.clone());
     execution.events.push((event, completion));
     Ok(())
 }
@@ -522,6 +695,7 @@ pub(super) fn backing(
         };
         if let Some(transfer) = transfer {
             execution.gpu.transfer(transfer)?;
+            execution.note_gpu_queued();
         }
     }
     // Keep small index tables for vertex bounds. Index-only buffers cannot
@@ -1120,6 +1294,8 @@ pub(super) fn download(
             .completion()?
             .recv()
             .map_err(|_| Error::Device)?;
+        execution.note_gpu_submitted(None);
+        execution.complete_queued_queries();
         #[cfg(feature = "d3d9-counters")]
         execution.gpu.count_readback(readback_bytes);
         let _ = readback_bytes;
@@ -1220,6 +1396,7 @@ pub(super) fn staging_access(
             source: rb.transfer.clone(),
             destination: resource::region(image, texture, subresource),
         })?;
+        execution.note_gpu_queued();
         execution.recording.replaced(key.0);
         rb.image = StagingImage::UploadQueued;
         object.mapping().unwrap().staging_gpu_overwrite(subresource);
@@ -1324,6 +1501,7 @@ fn upload_shadow(
             _ => unreachable!(),
         };
         execution.gpu.transfer(transfer)?;
+        execution.note_gpu_queued();
     }
     shadow.noted(ext, resource, subresource, parts, MoveKind::Upload);
     Ok(())
@@ -1570,6 +1748,13 @@ impl Location {
         let execution = execution(env.ext)?;
         let wake = readback.as_ref().and_then(|_| execution.wake.clone());
         let completion = execution.gpu.completion_with_wake(wake)?;
+        execution.note_gpu_submitted(None);
+        if execution.has_queued_queries() {
+            // Attach a shared completion to already-queued deferred queries
+            // (reuses `last_submitted` on the GPU owner with no extra submit).
+            let shared = Rc::new(queries::SharedCompletion::new(execution.gpu.completion()?));
+            execution.attach_completion(shared);
+        }
         self.pending(env, Some(completion), readback);
         Ok(())
     }
@@ -2124,19 +2309,70 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
         size,
     } = update;
     let extent = destination.extent();
+    let whole = origin == [0; 3] && size == extent;
     let window = |env: &mut ServiceEnv<'_>| {
         let pixels = source.pixels(env.vm.mem());
         execution(env.ext)?
             .gpu
             .uniform_window(size[0], |out| pixels.write(out.len(), out.len(), out))
     };
-    if destination.resource.bind().contains(Bind::CONSTANT) {
-        let source = window(env)?;
-        if size == extent {
-            replace_constants(env, destination.pointer, source);
+    const MAX_RENAMED_DEFAULT_BUFFER: u32 = 64 * 1024;
+    let is_constant = destination.resource.bind().contains(Bind::CONSTANT);
+    let max_renamed = if is_constant {
+        2 << 20
+    } else {
+        MAX_RENAMED_DEFAULT_BUFFER
+    };
+    let window_buffer = matches!(destination.resource, Resource::Buffer(_))
+        && (is_constant
+            || (!destination.resource.bind().contains(Bind::UNORDERED)
+                && !destination.resource.bind().contains(Bind::STREAM_OUTPUT)
+                && !destination
+                    .resource
+                    .misc()
+                    .contains(crate::d3d11::desc::Misc::INDIRECT)
+                && !destination.resource.misc().shared()));
+    if window_buffer && whole && size[0] > 0 && size[0] <= max_renamed {
+        let len = size[0] as usize;
+        let padded = size[0].next_multiple_of(4);
+        let pixels = source.pixels(env.vm.mem());
+        let fresh = execution(env.ext)?.gpu.uniform_window(padded, |out| {
+            pixels.write(len, len, &mut out[..len])?;
+            out[len..].fill(0);
+            Ok::<_, Error>(())
+        })?;
+        replace_constants(env, destination.pointer, fresh);
+        destination.invalidate_indices(env);
+        let exec = execution(env.ext)?;
+        exec.recording
+            .note_retained(&mut exec.gpu, padded as usize)?;
+        return Ok(());
+    }
+    if is_constant {
+        let backing = destination.acquire(env, true)?;
+        if let Backing::Constant(existing) = &backing
+            && let Some(old) = existing.bytes()
+            && extent[0] <= MAX_RENAMED_DEFAULT_BUFFER
+            && u64::from(size[0]).saturating_mul(2) >= u64::from(extent[0])
+        {
+            let padded = extent[0].next_multiple_of(4);
+            let start = origin[0] as usize;
+            let len = size[0] as usize;
+            let old_len = old.len().min(padded as usize);
+            let pixels = source.pixels(env.vm.mem());
+            let fresh = execution(env.ext)?.gpu.uniform_window(padded, |out| {
+                out[..old_len].copy_from_slice(&old[..old_len]);
+                out[old_len..].fill(0);
+                pixels.write(len, len, &mut out[start..start + len])?;
+                Ok::<_, Error>(())
+            })?;
+            replace_constants(env, destination.pointer, fresh);
+            let exec = execution(env.ext)?;
+            exec.recording
+                .note_retained(&mut exec.gpu, padded as usize)?;
             return Ok(());
         }
-        let backing = destination.acquire(env, true)?;
+        let source = window(env)?;
         let write = key(env, destination.pointer, destination.subresource);
         let range = u64::from(origin[0])..u64::from(origin[0] + size[0]);
         return execution(env.ext)?.append(
@@ -2149,8 +2385,44 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
             write,
         );
     }
-    let whole = origin == [0; 3] && size == extent;
     let backing = destination.acquire(env, !whole)?;
+    if let (Backing::Constant(existing), Resource::Buffer(_)) = (&backing, destination.resource) {
+        if let Some(old) = existing.bytes()
+            && extent[0] <= MAX_RENAMED_DEFAULT_BUFFER
+            && u64::from(size[0]).saturating_mul(2) >= u64::from(extent[0])
+        {
+            let padded = extent[0].next_multiple_of(4);
+            let start = origin[0] as usize;
+            let len = size[0] as usize;
+            let old_len = old.len().min(padded as usize);
+            let pixels = source.pixels(env.vm.mem());
+            let fresh = execution(env.ext)?.gpu.uniform_window(padded, |out| {
+                out[..old_len].copy_from_slice(&old[..old_len]);
+                out[old_len..].fill(0);
+                pixels.write(len, len, &mut out[start..start + len])?;
+                Ok::<_, Error>(())
+            })?;
+            replace_constants(env, destination.pointer, fresh);
+            destination.invalidate_indices(env);
+            let exec = execution(env.ext)?;
+            exec.recording
+                .note_retained(&mut exec.gpu, padded as usize)?;
+            return Ok(());
+        }
+        let source = window(env)?;
+        let write = key(env, destination.pointer, destination.subresource);
+        let range = u64::from(origin[0])..u64::from(origin[0] + size[0]);
+        destination.invalidate_indices(env);
+        return execution(env.ext)?.append(
+            Command::Transfer(ModernTransfer::CopyBufferWindow {
+                source: BufferWindow::Uniform(source),
+                destination: backing.buffer_window(range),
+            }),
+            extent_rect(extent),
+            Some(write),
+            write,
+        );
+    }
     let transfer = match (&backing, destination.resource) {
         (Backing::Buffer(buffer), Resource::Buffer(_)) if size[0] > 0 && size[0] <= 2 << 20 => {
             let source = window(env)?;
@@ -2210,17 +2482,35 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
     }
 }
 
-pub(super) fn stage_backing_view(
-    env: &mut ServiceEnv<'_>,
+pub(super) fn stage_backing_view_with(
+    ext: &mut Ext,
+    table: Table,
+    objects: &mut adv_machine::Objects,
+    view_pointer: u32,
     resource: u32,
     backing: &Backing,
     view: &View,
 ) -> Result<ImageView, Error> {
-    let (resolved, uploads) = backing.view_staged(&execution(env.ext)?.gpu, view)?;
+    if let Backing::Image(image) = backing {
+        let image_id = image.id();
+        if let Some(cached) = table
+            .get(objects, view_pointer)
+            .and_then(|obj| obj.cached_view(image_id))
+        {
+            return Ok(cached);
+        }
+        let (resolved, _) = backing.view_staged(&execution(ext)?.gpu, view)?;
+        if let Some(obj) = table.get_mut(objects, view_pointer) {
+            obj.set_cached_view(image_id, resolved.clone());
+        }
+        return Ok(resolved);
+    }
+    let (resolved, uploads) = backing.view_staged(&execution(ext)?.gpu, view)?;
     for upload in uploads {
-        let write = key(env, resource, upload.subresource);
+        let identity = table.allocation_key(objects, resource).unwrap();
+        let write = ResourceKey(identity, u64::from(upload.subresource), 0);
         let extent = extent_rect([upload.extent[0], upload.extent[1], 1]);
-        execution(env.ext)?.append(Command::Transfer(upload.transfer), extent, None, write)?;
+        execution(ext)?.append(Command::Transfer(upload.transfer), extent, None, write)?;
     }
     Ok(resolved)
 }
@@ -2230,19 +2520,20 @@ fn image_view(
     pointer: u32,
     kind: ViewKind,
 ) -> Result<(ImageView, ResourceKey), Error> {
-    let (resource, view) = context::owned(env, pointer)
-        .and_then(Object::view)
-        .ok_or(Error::InvalidArgument)?;
-    if view.kind() != kind {
-        return Err(Error::InvalidArgument);
-    }
-    let view = view.clone();
+    let table = table(env);
+    let (resource, subresource) = {
+        let (resource, view) = context::owned(env, pointer)
+            .and_then(Object::view)
+            .ok_or(Error::InvalidArgument)?;
+        if view.kind() != kind {
+            return Err(Error::InvalidArgument);
+        }
+        (resource, view.subresources().mips.start)
+    };
     let desc = description(env, resource)?;
-    let subresource = view.subresources().mips.start;
     let key = key(env, resource, subresource);
     let backing = backing(env, resource, desc)?;
     if map::coherent(desc) {
-        let table = table(env);
         let object = table.get_mut(&mut env.services.objects, resource).unwrap();
         if *object.dc().unwrap() != 0 {
             return Err(Error::InvalidArgument);
@@ -2254,7 +2545,33 @@ fn image_view(
         };
         staging_access(env, resource, desc, subresource, &backing, access)?;
     }
-    Ok((stage_backing_view(env, resource, &backing, &view)?, key))
+    if let Backing::Image(image) = &backing {
+        let image_id = image.id();
+        if let Some(cached) = table
+            .get(&env.services.objects, pointer)
+            .and_then(|obj| obj.cached_view(image_id))
+        {
+            return Ok((cached, key));
+        }
+    }
+    let view = table
+        .get(&env.services.objects, pointer)
+        .and_then(Object::view)
+        .unwrap()
+        .1
+        .clone();
+    Ok((
+        stage_backing_view_with(
+            env.ext,
+            table,
+            &mut env.services.objects,
+            pointer,
+            resource,
+            &backing,
+            &view,
+        )?,
+        key,
+    ))
 }
 
 fn view_rect(view: &ImageView) -> Rect {
@@ -2556,7 +2873,16 @@ fn filter_image(
 }
 
 pub(super) fn flush_shared(env: &mut ServiceEnv<'_>) -> Result<(), Error> {
-    execution(env.ext)?.barrier(Boundary::Flush)
+    let exec = execution(env.ext)?;
+    exec.recording.submit(&mut exec.gpu)?;
+    exec.mark_queries_queued();
+    if exec.has_queued_queries() {
+        exec.submit_queued_queries()?;
+    } else if exec.has_gpu_queued() {
+        exec.gpu.flush()?;
+        exec.note_gpu_submitted(None);
+    }
+    Ok(())
 }
 
 pub(super) fn flush(env: &mut Env<'_>) -> Result<(), Error> {
@@ -2795,6 +3121,18 @@ pub(super) fn present(
     } else {
         None
     };
+    if publish {
+        let present_seq = execution.gpu.last_present_seq();
+        execution.attach_present_completion(present_seq);
+    } else {
+        if submitted {
+            execution.note_gpu_submitted(None);
+        }
+        execution.mark_queries_queued();
+        if execution.has_queued_queries() {
+            execution.submit_queued_queries().map_err(error)?;
+        }
+    }
     if let Some(target) = target {
         execution.present_target = Some(target);
         execution.present_gamma = revision;
@@ -2841,6 +3179,7 @@ pub(super) fn copy_capture(
     let key = key(env, pointer, 0);
     let execution = execution(env.ext)?;
     execution.recording.submit(&mut execution.gpu)?;
+    execution.mark_queries_queued();
     execution.recording.replaced(key.0);
     let gpu = &mut execution.gpu;
     let source = gpu.image(frame.width, frame.height)?;
@@ -2855,6 +3194,7 @@ pub(super) fn copy_capture(
         source: resource::region(&converted, texture, 0),
         destination: resource::region(image, texture, 0),
     })?;
+    execution.note_gpu_queued();
     location.written(env, &dest, true)
 }
 

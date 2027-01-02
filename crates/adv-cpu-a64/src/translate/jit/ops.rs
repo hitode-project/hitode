@@ -977,20 +977,27 @@ impl Translator<'_> {
     }
 
     /// Unresolved switch entries and ordinary indirect transfers share this
-    /// probe; resolved switch entries use the site table (A64-CTL-6).
-    /// Branches to the unit for the EIP in w16 through the indirect table,
-    /// from this site's own branch (A64-CTL-6); `link` calls it. A miss records
-    /// a transfer of `kind`.
+    /// 2-way set-associative probe; resolved switch entries use the site table
+    /// (A64-CTL-6). Branches to the unit for the EIP in w16 through the
+    /// indirect table, from this site's own branch (A64-CTL-6); `link` calls
+    /// it. A miss records a transfer of `kind`.
     pub(super) fn probe(&mut self, link: bool, kind: IndirectBranchKind) {
+        let hit = self.asm.label();
         self.emit_all(&[
-            ldr(X, X17, RUNTIME, runtime::TABLE),
-            eor(W, X6, X16, X16, Lsr, 16),
-            ubfx(W, X6, X6, 0, 16),
-            add(X, X17, X17, X6, Lsl, 4),
-            ldp(X, crate::encode::Index::Offset, X6, X17, X17, 0),
+            ldr(X, X15, RUNTIME, runtime::TABLE),
+            eor(W, X6, X16, X16, Lsr, 15),
+            ubfx(W, X6, X6, 0, 15),
+            add(X, X15, X15, X6, Lsl, 5),
+            ldp(X, crate::encode::Index::Offset, X6, X17, X15, 0),
+            sub(X, X6, X6, X16, Lsl, 0),
+        ]);
+        self.asm.cbz(Size::X, false, X6, hit);
+        self.emit_all(&[
+            ldp(X, crate::encode::Index::Offset, X6, X17, X15, 16),
             sub(X, X6, X6, X16, Lsl, 0),
         ]);
         self.miss_cbnz(X6, self.stubs.lookup_slow, kind);
+        self.asm.bind(hit);
         self.emit(if link { blr(X17) } else { br(X17) });
     }
 

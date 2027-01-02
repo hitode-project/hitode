@@ -447,6 +447,25 @@ impl Task<'_> {
         }
     }
 
+    fn is_polling(&self) -> bool {
+        match self {
+            Self::I386(m) => m.has_ready_context(),
+            Self::Native(s) => s.blocks_skip(),
+        }
+    }
+
+    fn step_server(&mut self) -> Result<(), String> {
+        match self {
+            Self::I386(m) => m.visit_context(None, |env| {
+                let _ = adv_nt::server::run(env);
+            }),
+            Self::Native(s) => {
+                let _ = adv_nt::server::run(&mut nt(&mut s.host, s.current as u32));
+                Ok(())
+            }
+        }
+    }
+
     fn deliver(&mut self) -> Result<bool, String> {
         match self {
             Self::I386(m) => {
@@ -741,7 +760,8 @@ impl Mixed {
         }
         self.spawn(&mut root, factory)?;
         let mut clock = root.with_services(|services, _| services.clock.clone());
-        let mut idle = BTreeMap::new();
+        let mut idle: BTreeMap<i32, Option<u64>> = BTreeMap::new();
+        let mut polling_peers: BTreeSet<i32> = BTreeSet::new();
         let mut standing = Standing::default();
         let settings = factory.settings;
         loop {
@@ -762,6 +782,9 @@ impl Mixed {
                 .min_by_key(|id| (*id <= self.cursor, *id))
                 .unwrap();
             self.cursor = id;
+            let total = self.members.len() + usize::from(self.root_live);
+            let single_process = total <= 1;
+            let other_ready = total > idle.len() + 1;
             let mut child = self.members.remove(&id);
             let (mut run, parked_root) = match &mut child {
                 Some(member) => (
@@ -772,28 +795,50 @@ impl Mixed {
             };
             // Never let a single slice advance the shared clock while peers may
             // be runnable, woken during the slice, or waiting on async I/O.
+            // When this is the sole live native process, let `Session64::select`
+            // sleep and skip directly without bouncing out of `run_frame`.
             match &mut run {
                 Task::I386(m) => m.set_time_skip_source(None),
                 Task::Native(s) => {
-                    s.time_skip = None;
+                    s.family_slice = !single_process;
+                    s.time_skip = if single_process {
+                        settings.time_skip.clone()
+                    } else {
+                        None
+                    };
                     s.held_input = settings.held_input.clone();
                 }
             }
-            let (pid, before, visible) = run.with_services(|services, ext| {
+            let (pid, before, visible, server_gen_before) = run.with_services(|services, ext| {
                 services.clock = clock.clone();
                 (
                     services.pid,
                     ext.get::<SurfaceStore>().stats.presentations,
                     project::view(ext).top != 0,
+                    ext.get::<Shared>().driver.borrow().generation,
                 )
             });
-            let end = now + Duration::from_millis(10);
-            let end = until.map_or(end, |limit| limit.min(end));
+            let ntsync_comp_before = adv_nt::ntsync::completions();
+            let wake_gen_before = factory.wake.generation();
+            let end = if single_process {
+                until.unwrap_or_else(|| now + Duration::from_millis(100))
+            } else if !other_ready {
+                let limit = until.unwrap_or_else(|| now + Duration::from_millis(100));
+                let peer_due = idle.values().flatten().copied().min();
+                peer_due.map_or(limit, |at| {
+                    let peer_end = now + Duration::from_micros(at.saturating_sub(clock.now_us()));
+                    limit.min(peer_end)
+                })
+            } else {
+                let slice = now + Duration::from_millis(10);
+                until.map_or(slice, |limit| limit.min(slice))
+            };
             let activity = clock.activity();
             let result = self.run_slice(&mut run, parked_root, factory, end, ui);
+            let run_polling = run.is_polling();
             let native_reader = matches!(&run, Task::Native(s) if s.text.ready);
-            let (presented, dialog, shown, respawned, reader_ready) =
-                run.with_services(|services, ext| {
+            let (presented, dialog, shown, respawned, reader_ready, server_gen_after) = run
+                .with_services(|services, ext| {
                     clock = services.clock.clone();
                     let frame = ext.get::<SurfaceStore>().stats.presentations != before
                         && adv_drv::user::input::presented_window(ext).is_some();
@@ -804,8 +849,12 @@ impl Mixed {
                         shown,
                         adv_nt::hotpatch::respawned(ext),
                         native_reader || ext.try_get::<probes::Provider>().is_some_and(|p| p.ready),
+                        ext.get::<Shared>().driver.borrow().generation,
                     )
                 });
+            let sync_changed = server_gen_after != server_gen_before
+                || adv_nt::ntsync::completions() != ntsync_comp_before;
+            let wake_changed = factory.wake.generation() != wake_gen_before;
             if matches!(result, Ok((Stop::Exited(_), _))) {
                 run.with_services(|_, ext| project::stopped(ext));
             }
@@ -859,6 +908,7 @@ impl Mixed {
                     return Ok(Stop::Paused);
                 }
                 idle.clear();
+                polling_peers.clear();
                 continue;
             }
             let reader = self.handoff(
@@ -868,13 +918,50 @@ impl Mixed {
             if reader || (id == self.foreground.id() && reader_ready) || (ui && presented) {
                 return Ok(Stop::Paused);
             }
+            let worked = clock.activity() != activity;
             if let Some(deadline) = sleep {
                 idle.insert(id, deadline);
-                standing.after_slice(&mut idle, id, clock.activity() != activity);
+                if run_polling {
+                    polling_peers.insert(id);
+                } else {
+                    polling_peers.remove(&id);
+                }
+                // Only members that are actively polling shared memory/objects
+                // (`polling_peers`) need `Standing` re-polls when another
+                // member works (PROC-CLOCK-6); genuinely blocked peers wake on
+                // server/ntsync deliveries or their finite deadlines.
+                let mut polling_idle: BTreeMap<i32, Option<u64>> = idle
+                    .iter()
+                    .filter(|&(&pid, _)| pid == id || polling_peers.contains(&pid))
+                    .map(|(&pid, &d)| (pid, d))
+                    .collect();
+                standing.after_slice(&mut polling_idle, id, worked);
+                idle.retain(|pid, _| {
+                    *pid == id || !polling_peers.contains(pid) || polling_idle.contains_key(pid)
+                });
             } else {
-                idle.clear();
+                polling_peers.remove(&id);
+                let now_us = clock.now_us();
+                idle.retain(|pid, deadline| {
+                    !polling_peers.contains(pid) && deadline.is_none_or(|d| d > now_us)
+                });
             }
-            if idle.len() == self.members.len() + usize::from(self.root_live) {
+            if wake_changed && !idle.is_empty() {
+                // An asynchronous GPU, audio, media, or file delivery may belong
+                // to an idle peer whose own service pump has not run yet.
+                idle.clear();
+            } else if sync_changed && !idle.is_empty() {
+                if self.root_live && idle.contains_key(&self.root) && root.deliver()? {
+                    idle.remove(&self.root);
+                }
+                for (&pid, member) in &mut self.members {
+                    if idle.contains_key(&pid) && member.task().deliver()? {
+                        idle.remove(&pid);
+                    }
+                }
+            }
+            let live_count = self.members.len() + usize::from(self.root_live);
+            if idle.len() == live_count {
                 if self.root_live && root.deliver()? {
                     idle.remove(&self.root);
                 }
@@ -883,33 +970,62 @@ impl Mixed {
                         idle.remove(&pid);
                     }
                 }
-                if idle.len() != self.members.len() + usize::from(self.root_live) {
+                if idle.len() != live_count {
                     continue;
                 }
                 if self.skip_idle(&mut root, &idle, &mut clock, factory) {
                     root.with_services(|services, _| services.clock = clock.clone());
                     idle.clear();
+                    polling_peers.clear();
                     continue;
                 }
-                let guest = idle.values().flatten().min().map(|&deadline| {
-                    Duration::from_micros(deadline.saturating_sub(clock.now_us()))
+                let server_deadline = root.with_services(|services, ext| {
+                    ext.get::<Shared>()
+                        .driver
+                        .borrow()
+                        .guest_deadline
+                        .map(|ticks| services.timer_tick(ticks.div_ceil(10)))
                 });
-                let server =
-                    root.with_services(|_, ext| ext.get::<Shared>().driver.borrow().deadline);
-                let limit = until
-                    .into_iter()
-                    .chain(server)
+                let guest_or_server = idle
+                    .values()
+                    .flatten()
+                    .copied()
+                    .chain(server_deadline)
                     .min()
-                    .map(|end| end.saturating_duration_since(Instant::now()));
-                let wait = guest.into_iter().chain(limit).min();
+                    .map(|deadline| Duration::from_micros(deadline.saturating_sub(clock.now_us())));
+                let limit = until.map(|end| end.saturating_duration_since(Instant::now()));
+                let wait = guest_or_server.into_iter().chain(limit).min();
                 clock.begin_wait(wait.map(|delay| clock.now_us() + delay.as_micros() as u64));
                 let started = Instant::now();
                 let result = factory.wake.wait(wait);
                 let waited = started.elapsed();
                 clock.begin_work();
-                result.map_err(|e| e.to_string())?;
+                let signaled = result.map_err(|e| e.to_string())?;
                 root.with_services(|services, _| services.observe_frame_idle(waited));
-                idle.clear();
+                if signaled {
+                    idle.clear();
+                } else {
+                    let now_us = clock.now_us();
+                    if server_deadline.is_some_and(|at| at <= now_us) {
+                        if self.root_live {
+                            root.step_server()?;
+                        } else if let Some(member) = self.members.values_mut().next() {
+                            member.task().step_server()?;
+                        }
+                    }
+                    idle.retain(|_, deadline| deadline.is_none_or(|d| d > now_us));
+                    if self.root_live && idle.contains_key(&self.root) && root.deliver()? {
+                        idle.remove(&self.root);
+                    }
+                    for (&pid, member) in &mut self.members {
+                        if idle.contains_key(&pid) && member.task().deliver()? {
+                            idle.remove(&pid);
+                        }
+                    }
+                    if idle.len() == live_count {
+                        idle.clear();
+                    }
+                }
             }
         }
     }

@@ -172,8 +172,8 @@ impl Lower<'_> {
     pub fn access(&mut self, word: u32, width: u32) {
         self.sites.push(Site {
             offset: self.a.offset(),
-
             width,
+            write: false,
             resume: 0,
             checked: None,
             tlb_rip: None,
@@ -283,6 +283,19 @@ impl Lower<'_> {
         let access = self.accesses.last_mut().unwrap();
         access.next = Some(i.next_ip());
         access.restore_flags = true;
+    }
+
+    /// Bounded spin-yield for PAUSE: after `PAUSE_BURST` executions in a slice,
+    /// exit cleanly to the owner so ready peer threads and interrupts run
+    /// promptly without distorting instruction counts.
+    pub fn pause(&mut self, exit: Label) {
+        let pauses = offset_of!(super::shadow::Runtime, pauses) as u32;
+        self.a.emit_all(&[
+            a::ldr(W, r(6), RUN, pauses),
+            a::sub_imm(W, r(6), r(6), 1, false),
+            a::str(W, r(6), RUN, pauses),
+        ]);
+        self.a.cbz(W, false, r(6), exit);
     }
 
     pub fn scalar(&mut self, i: &Instruction) {
@@ -409,10 +422,35 @@ impl Lower<'_> {
             }
             return;
         }
+        if bits >= 32
+            && i.op0_kind() == K::Register
+            && i.op1_kind() == K::Register
+            && i.op0_register() == i.op1_register()
+            && matches!(op, M::Xor | M::Sub)
+            && self.keep.is_none()
+        {
+            let dst = abi::pinned(gpr(i.op0_register()).index);
+            self.a.emit(a::movz(size, dst, 0, 0));
+            if self.want != 0 {
+                self.settle_zero(op, self.want);
+            }
+            return;
+        }
         if bits >= 32 && i.op0_kind() == K::Register && matches!(op, M::And | M::Or | M::Xor) {
             let set = self.want & (F::ZF | F::SF) != 0 && nibble(self.want) != 1 << SIGN;
-            self.fast_alu(i, set);
+            self.fast_alu(i, set, false, false);
             return self.logic_flags(op, bits, abi::pinned(gpr(i.op0_register()).index), true);
+        }
+        if bits >= 32
+            && i.op0_kind() == K::Register
+            && op == M::Test
+            && self.keep.is_none()
+            && self.want & (F::ZF | F::SF) != 0
+            && nibble(self.want) != 1 << SIGN
+        {
+            let need_z = self.want & F::PF != 0;
+            self.fast_alu(i, true, !need_z, false);
+            return self.logic_flags(op, bits, if need_z { r(6) } else { Reg::ZR }, true);
         }
         let immediate = super::flags::alu_immediate(i);
         // The bit above a narrow sum with a carry holds the next one. All
@@ -696,6 +734,78 @@ impl Lower<'_> {
                 ]);
             }
             at += width;
+        }
+    }
+
+    /// Settle the status flags of a `cmp`/`sub`/`test`/`and`/`or`/`xor`/`dec`/`inc`
+    /// producer on a branch arm where `ZF == 1` is guaranteed: every defined
+    /// flag is an exact constant, avoiding `mrs nzcv` and operand reads.
+    pub fn settle_zero(&mut self, op: M, bits: u32) {
+        const { assert!(ADJUST == abi::PARITY + 8) };
+        let want = nibble(bits);
+        if want != 0 {
+            let free = want | nibble(self.spare);
+            if want == 1 << ZERO {
+                self.a.emit(a::orr_imm(X, FLAGS, FLAGS, 1 << ZERO));
+            } else if want & (1 << ZERO) == 0 {
+                let mut at = 0;
+                while want >> at != 0 {
+                    at += (want >> at).trailing_zeros();
+                    let w = (free >> at)
+                        .trailing_ones()
+                        .min(u32::BITS - want.leading_zeros() - at);
+                    self.a.emit(a::bfi(X, FLAGS, Reg::ZR, at, w));
+                    at += w;
+                }
+            } else {
+                let mut lo = ZERO;
+                while lo > 0 && free & (1 << (lo - 1)) != 0 {
+                    lo -= 1;
+                }
+                let mut hi = ZERO + 1;
+                while hi < 4 && free & (1 << hi) != 0 {
+                    hi += 1;
+                }
+                let cover = ((1u32 << hi) - 1) & !((1u32 << lo) - 1);
+                let covered = want & cover;
+                let c_lo = covered.trailing_zeros();
+                let c_hi = u32::BITS - covered.leading_zeros();
+                if c_lo == ZERO && c_hi == ZERO + 1 {
+                    self.a.emit(a::orr_imm(X, FLAGS, FLAGS, 1 << ZERO));
+                } else {
+                    self.a.emit_all(&[
+                        a::movz(W, r(3), 1u16 << (ZERO - c_lo), 0),
+                        a::bfi(X, FLAGS, r(3), c_lo, c_hi - c_lo),
+                    ]);
+                }
+                let mut rem = want & !cover;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros();
+                    self.a.emit(a::bfi(X, FLAGS, Reg::ZR, bit, 1));
+                    rem &= rem - 1;
+                }
+            }
+        }
+        let pf = bits & F::PF != 0;
+        let af = bits & F::AF != 0;
+        if pf && af {
+            if op == M::Inc {
+                self.a.emit_all(&[
+                    a::movz(W, r(3), 0x1000, 0),
+                    a::bfi(X, FLAGS, r(3), abi::PARITY, 16),
+                ]);
+            } else {
+                self.a.emit(a::bfi(X, FLAGS, Reg::ZR, abi::PARITY, 16));
+            }
+        } else if pf {
+            self.a.emit(a::bfi(X, FLAGS, Reg::ZR, abi::PARITY, 8));
+        } else if af {
+            if op == M::Inc {
+                self.a
+                    .emit_all(&[a::movz(W, r(3), 0x10, 0), a::bfi(X, FLAGS, r(3), ADJUST, 8)]);
+            } else {
+                self.a.emit(a::bfi(X, FLAGS, Reg::ZR, ADJUST, 8));
+            }
         }
     }
 

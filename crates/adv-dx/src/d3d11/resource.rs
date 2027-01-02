@@ -780,12 +780,24 @@ impl<'a> Pixels<'a> {
     pub fn write(self, row: usize, pitch: usize, out: &mut [u8]) -> Result<(), Error> {
         let (bytes, stride) = match self {
             Self::Guest(mem, source) => {
-                // Padded staging can still borrow a contiguous source just once.
-                if row != pitch
-                    && source.spans(row).0 == source.len()
+                // Borrow contiguous host memory once for tight uploads or
+                // single-slice pitched 2D uploads.
+                if source.spans(row).0 == source.len()
                     && let Some(bytes) = mem.shared_bytes(source.data, source.len())
                 {
                     (bytes, row)
+                } else if source.slices == 1
+                    && source.rows > 0
+                    && source.row == row
+                    && row > 0
+                    && let Ok(stride) = usize::try_from(source.row_pitch)
+                    && stride >= row
+                    && let Some(span_len) = (source.rows - 1)
+                        .checked_mul(stride)
+                        .and_then(|n| n.checked_add(row))
+                    && let Some(bytes) = mem.shared_bytes(source.data, span_len)
+                {
+                    (bytes, stride)
                 } else {
                     return source.read(mem, pitch, out);
                 }
@@ -796,7 +808,7 @@ impl<'a> Pixels<'a> {
         if row == pitch && row == stride {
             out.copy_from_slice(&bytes[..out.len()]);
         } else {
-            for (dst, src) in out.chunks_exact_mut(pitch).zip(bytes.chunks_exact(stride)) {
+            for (dst, src) in out.chunks_exact_mut(pitch).zip(bytes.chunks(stride)) {
                 dst[..row].copy_from_slice(&src[..row]);
             }
         }

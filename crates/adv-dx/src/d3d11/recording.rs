@@ -119,6 +119,8 @@ pub struct Recording {
     /// busy resumes here.
     decided: usize,
     bytes: usize,
+    /// Set whenever `submit` encodes at least one command onto `Gpu`.
+    pub(super) gpu_dirty: bool,
     observer: Observer,
     damage: Option<(ResourceKey, Region, Option<Rect>)>,
     verification: Option<Arc<Verification>>,
@@ -212,6 +214,24 @@ impl Recording {
             }
         }
         Ok(())
+    }
+
+    /// Account for host-renamed upload window bytes outside recorded commands so
+    /// burst updates flush before resident upload memory grows unbounded.
+    pub(super) fn note_retained(&mut self, gpu: &mut Gpu, bytes: usize) -> Result<(), Error> {
+        if self.bytes.saturating_add(bytes) >= BYTES {
+            self.submit(gpu)?;
+            self.commands.clear();
+            (self.submitted, self.decided, self.bytes) = (0, 0, 0);
+            self.observer.rest();
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Whether any recorded commands have not yet been encoded onto `Gpu`.
+    pub(super) fn has_unsubmitted(&self) -> bool {
+        self.submitted < self.commands.len()
     }
 
     /// Whether commands are compared, so their placement can matter.
@@ -447,6 +467,9 @@ impl Recording {
         if self.observer.resting() {
             self.commands.clear();
             (self.submitted, self.decided, self.bytes) = (0, 0, 0);
+        }
+        if executed {
+            self.gpu_dirty = true;
         }
         self.observer.settle(&mut self.commands);
         Ok(executed)

@@ -104,6 +104,8 @@ enum Kind {
         resource: u32,
         #[cfg(feature = "gpu")]
         counter: Option<adv_gpu::Buffer>,
+        #[cfg(feature = "gpu")]
+        cached_view: Option<(u64, adv_gpu::ImageView)>,
     },
     Pipeline(Box<PipelineState>),
 }
@@ -419,6 +421,24 @@ impl Object {
         match &mut self.kind {
             Kind::View { counter, .. } => Some(counter),
             _ => None,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn cached_view(&self, image_id: u64) -> Option<adv_gpu::ImageView> {
+        match &self.kind {
+            Kind::View {
+                cached_view: Some((id, view)),
+                ..
+            } if *id == image_id => Some(view.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn set_cached_view(&mut self, image_id: u64, view: adv_gpu::ImageView) {
+        if let Kind::View { cached_view, .. } = &mut self.kind {
+            *cached_view = Some((image_id, view));
         }
     }
 
@@ -941,6 +961,8 @@ impl Table {
                 resource,
                 #[cfg(feature = "gpu")]
                 counter: None,
+                #[cfg(feature = "gpu")]
+                cached_view: None,
             },
         );
         if attached.is_err() {
@@ -1065,6 +1087,18 @@ impl Table {
                 self.com.identity::<Object>(objects, pointer.into())?,
             )
             .map(|p| p as u32)
+    }
+
+    /// Resolve an alias to both its canonical pointer and payload in one lookup.
+    #[inline]
+    pub(super) fn canonical_object(
+        self,
+        objects: &Objects,
+        pointer: u32,
+    ) -> Option<(u32, &Object)> {
+        let (identity, object) = self.com.resolve_alias::<Object>(objects, pointer.into())?;
+        let canonical = self.com.canonical(objects, identity)? as u32;
+        Some((canonical, object))
     }
 
     #[cfg(feature = "gpu")]

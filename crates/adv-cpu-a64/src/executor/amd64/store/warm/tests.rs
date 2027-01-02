@@ -280,8 +280,16 @@ fn a_withdrawn_last_job_drains_without_waiting_on_the_worker() {
     run(&mut e, G, 1);
     assert!(e.code.native.warm.drafts.is_empty());
     assert!(prepare(&mut e, []));
-    let (rip, ticket, counter, insns) = job.units.into_iter().next().unwrap();
-    let unit = tier1::compile(&insns, job.window, job.features, false, counter, false);
+    let (rip, ticket, counter, insns, exit_live) = job.units.into_iter().next().unwrap();
+    let unit = tier1::compile(
+        &insns,
+        job.window,
+        job.features,
+        false,
+        counter,
+        false,
+        &exit_live,
+    );
     done.send(vec![Done {
         rip,
         ticket,

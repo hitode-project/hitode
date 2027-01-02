@@ -36,6 +36,7 @@ impl Namespace {
 pub struct Identity<T: Any> {
     table: u64,
     id: u64,
+    slot: u32,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -174,8 +175,7 @@ impl NamespaceCounts {
     }
 }
 
-struct Entry {
-    value: Object,
+struct EntryMeta {
     waiters: Vec<crate::CtxId>,
     owners: u32,
     aliases: u32,
@@ -187,10 +187,283 @@ struct Entry {
     indexed_context: Option<crate::CtxId>,
 }
 
-impl Entry {
+impl EntryMeta {
     fn references(&self) -> u32 {
         // All mutations preflight the total, including its arithmetic overflow.
         self.owners + self.aliases
+    }
+}
+
+/// Hot payload cell kept compact (~40 bytes) so frequent alias/identity
+/// lookups stay dense in L1d without pulling in cold waiter/namespace metadata.
+struct HotSlot {
+    id: u64,
+    value: Option<Object>,
+}
+
+/// Dense generational slab of live object entries split into hot payloads
+/// (`slots`) and cold metadata (`meta`). Hot paths index directly by `slot: u32`
+/// without hashing or loading cold metadata.
+#[derive(Default)]
+struct EntrySlab {
+    slots: Vec<HotSlot>,
+    meta: Vec<Option<EntryMeta>>,
+    free: Vec<u32>,
+    by_id: HashMap<u64, u32>,
+    len: usize,
+}
+
+impl EntrySlab {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn insert_slot(&mut self, id: u64, value: Object, meta: EntryMeta) -> u32 {
+        let slot = if let Some(slot) = self.free.pop() {
+            self.slots[slot as usize] = HotSlot {
+                id,
+                value: Some(value),
+            };
+            self.meta[slot as usize] = Some(meta);
+            slot
+        } else {
+            let slot = self.slots.len() as u32;
+            self.slots.push(HotSlot {
+                id,
+                value: Some(value),
+            });
+            self.meta.push(Some(meta));
+            slot
+        };
+        self.by_id.insert(id, slot);
+        self.len += 1;
+        slot
+    }
+
+    #[inline]
+    fn value(&self, slot: u32) -> Option<&Object> {
+        self.slots.get(slot as usize)?.value.as_ref()
+    }
+
+    #[inline]
+    fn value_mut(&mut self, slot: u32) -> Option<&mut Object> {
+        self.slots.get_mut(slot as usize)?.value.as_mut()
+    }
+
+    #[inline]
+    fn value_with_id(&self, slot: u32, id: u64) -> Option<&Object> {
+        let cell = self.slots.get(slot as usize)?;
+        (cell.id == id).then_some(cell.value.as_ref()?)
+    }
+
+    #[inline]
+    fn value_with_id_mut(&mut self, slot: u32, id: u64) -> Option<&mut Object> {
+        let cell = self.slots.get_mut(slot as usize)?;
+        if cell.id != id {
+            return None;
+        }
+        cell.value.as_mut()
+    }
+
+    #[inline]
+    fn meta(&self, slot: u32) -> Option<&EntryMeta> {
+        self.meta.get(slot as usize)?.as_ref()
+    }
+
+    #[inline]
+    fn meta_mut(&mut self, slot: u32) -> Option<&mut EntryMeta> {
+        self.meta.get_mut(slot as usize)?.as_mut()
+    }
+
+    #[inline]
+    fn meta_with_id(&self, slot: u32, id: u64) -> Option<&EntryMeta> {
+        let cell = self.slots.get(slot as usize)?;
+        if cell.id != id || cell.value.is_none() {
+            return None;
+        }
+        self.meta.get(slot as usize)?.as_ref()
+    }
+
+    #[inline]
+    fn slot_of_id(&self, id: u64) -> Option<u32> {
+        self.by_id.get(&id).copied()
+    }
+
+    #[inline]
+    fn get_value(&self, id: &u64) -> Option<&Object> {
+        let &slot = self.by_id.get(id)?;
+        self.value(slot)
+    }
+
+    #[inline]
+    fn get_value_mut(&mut self, id: &u64) -> Option<&mut Object> {
+        let &slot = self.by_id.get(id)?;
+        self.value_mut(slot)
+    }
+
+    #[inline]
+    fn get_meta(&self, id: &u64) -> Option<&EntryMeta> {
+        let &slot = self.by_id.get(id)?;
+        self.meta(slot)
+    }
+
+    #[inline]
+    fn get_meta_mut(&mut self, id: &u64) -> Option<&mut EntryMeta> {
+        let &slot = self.by_id.get(id)?;
+        self.meta_mut(slot)
+    }
+
+    #[inline]
+    fn get_pair_mut(&mut self, id: &u64) -> Option<(&mut Object, &mut EntryMeta)> {
+        let &slot = self.by_id.get(id)?;
+        let value = self.slots.get_mut(slot as usize)?.value.as_mut()?;
+        let meta = self.meta.get_mut(slot as usize)?.as_mut()?;
+        Some((value, meta))
+    }
+
+    fn remove_slot(&mut self, slot: u32, id: u64) -> Option<(Object, EntryMeta)> {
+        let cell = self.slots.get_mut(slot as usize)?;
+        if cell.id != id {
+            return None;
+        }
+        self.by_id.remove(&id);
+        cell.id = 0;
+        let value = cell.value.take();
+        let meta = self.meta[slot as usize].take();
+        if let (Some(value), Some(meta)) = (value, meta) {
+            self.len -= 1;
+            self.free.push(slot);
+            Some((value, meta))
+        } else {
+            None
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, u32, &Object, &EntryMeta)> {
+        self.slots
+            .iter()
+            .zip(&self.meta)
+            .enumerate()
+            .filter_map(|(i, (s, m))| Some((&s.id, i as u32, s.value.as_ref()?, m.as_ref()?)))
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, u32, &mut Object, &mut EntryMeta)> {
+        self.slots
+            .iter_mut()
+            .zip(&mut self.meta)
+            .enumerate()
+            .filter_map(|(i, (s, m))| Some((&s.id, i as u32, s.value.as_mut()?, m.as_mut()?)))
+    }
+
+    fn values(&self) -> impl Iterator<Item = (&Object, &EntryMeta)> {
+        self.slots
+            .iter()
+            .zip(&self.meta)
+            .filter_map(|(s, m)| Some((s.value.as_ref()?, m.as_ref()?)))
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = (&mut Object, &mut EntryMeta)> {
+        self.slots
+            .iter_mut()
+            .zip(&mut self.meta)
+            .filter_map(|(s, m)| Some((s.value.as_mut()?, m.as_mut()?)))
+    }
+}
+
+/// Direct-mapped fast table size for default-namespace kernel handles
+/// (`handle & 3 == 0` and `(handle >> 2) < DEFAULT_FAST_SLOTS`, covering
+/// `0x0004..0x8000` with zero hash lookups).
+const DEFAULT_FAST_SLOTS: usize = 8192;
+
+struct Targets {
+    default_fast: Vec<(u64, u32)>,
+    by_ns: Vec<HashMap<u64, (u64, u32)>>,
+    len: usize,
+}
+
+impl Targets {
+    fn new() -> Self {
+        Self {
+            default_fast: Vec::new(),
+            by_ns: vec![HashMap::default()],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn fast_index(ns: u32, alias: u64) -> Option<usize> {
+        (ns == 0 && alias & 3 == 0 && (alias >> 2) < DEFAULT_FAST_SLOTS as u64)
+            .then_some((alias >> 2) as usize)
+    }
+
+    fn ensure_ns(&mut self, ns: u32) {
+        let needed = ns as usize + 1;
+        if self.by_ns.len() < needed {
+            self.by_ns.resize_with(needed, HashMap::default);
+        }
+    }
+
+    #[inline]
+    fn get_pair(&self, ns: u32, alias: u64) -> Option<(u64, u32)> {
+        if let Some(idx) = Self::fast_index(ns, alias) {
+            let &(id, slot) = self.default_fast.get(idx)?;
+            return (id != 0).then_some((id, slot));
+        }
+        self.by_ns.get(ns as usize)?.get(&alias).copied()
+    }
+
+    #[inline]
+    fn get(&self, &(ns, alias): &(u32, u64)) -> Option<&u64> {
+        if let Some(idx) = Self::fast_index(ns, alias) {
+            let (id, _) = self.default_fast.get(idx)?;
+            return (*id != 0).then_some(id);
+        }
+        self.by_ns.get(ns as usize)?.get(&alias).map(|(id, _)| id)
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &(u32, u64)) -> bool {
+        self.get_pair(key.0, key.1).is_some()
+    }
+
+    fn insert(&mut self, ns: u32, alias: u64, id: u64, slot: u32) {
+        if let Some(idx) = Self::fast_index(ns, alias) {
+            if idx >= self.default_fast.len() {
+                self.default_fast.resize(idx + 1, (0, u32::MAX));
+            }
+            let prev = self.default_fast[idx];
+            self.default_fast[idx] = (id, slot);
+            if prev.0 == 0 {
+                self.len += 1;
+            }
+            return;
+        }
+        self.ensure_ns(ns);
+        if self.by_ns[ns as usize].insert(alias, (id, slot)).is_none() {
+            self.len += 1;
+        }
+    }
+
+    fn remove(&mut self, ns: u32, alias: u64) -> Option<(u64, u32)> {
+        if let Some(idx) = Self::fast_index(ns, alias) {
+            let cell = self.default_fast.get_mut(idx)?;
+            if cell.0 == 0 {
+                return None;
+            }
+            let prev = *cell;
+            *cell = (0, u32::MAX);
+            self.len -= 1;
+            return Some(prev);
+        }
+        let prev = self.by_ns.get_mut(ns as usize)?.remove(&alias)?;
+        self.len -= 1;
+        Some(prev)
     }
 }
 
@@ -200,8 +473,8 @@ pub struct Objects {
     generation: std::cell::Cell<u64>,
     changed: ObjectChanges,
     changes: std::sync::mpsc::Receiver<(u64, crate::WakePriority)>,
-    entries: HashMap<u64, Entry>,
-    targets: HashMap<(u32, u64), u64>,
+    entries: EntrySlab,
+    targets: Targets,
     kernel_identities: HashMap<Handle, u64>,
     /// Armed timer entries, indexed by deadline and stable payload identity.
     timer_deadlines: BTreeSet<(u64, u64)>,
@@ -220,8 +493,8 @@ pub struct Objects {
 
 impl Drop for Objects {
     fn drop(&mut self) {
-        for (&id, entry) in &self.entries {
-            if let Some(completion) = entry.value.completion() {
+        for (&id, _, value, _) in self.entries.iter() {
+            if let Some(completion) = value.completion() {
                 completion.unsubscribe(self.table, id);
             }
         }
@@ -236,8 +509,8 @@ impl Default for Objects {
 
 impl Objects {
     pub(crate) fn register_waiter(&mut self, handle: Handle, context: crate::CtxId) -> Option<u64> {
-        let id = self.object_id(handle)?;
-        let waiters = &mut self.entries.get_mut(&id).unwrap().waiters;
+        let (id, slot) = self.targets.get_pair(0, u64::from(handle))?;
+        let waiters = &mut self.entries.meta_mut(slot).unwrap().waiters;
         if !waiters.contains(&context) {
             waiters.push(context);
         }
@@ -245,17 +518,17 @@ impl Objects {
     }
 
     pub(crate) fn unregister_waiter(&mut self, id: u64, context: crate::CtxId) {
-        if let Some(entry) = self.entries.get_mut(&id) {
-            entry.waiters.retain(|&id| id != context);
+        if let Some(meta) = self.entries.get_meta_mut(&id) {
+            meta.waiters.retain(|&id| id != context);
         }
     }
 
     pub(crate) fn mark_changed(&self, handle: Handle, priority: crate::WakePriority) {
-        if let Some(id) = self.object_id(handle) {
+        if let Some((id, slot)) = self.targets.get_pair(0, u64::from(handle)) {
             self.generation.set(self.generation.get().wrapping_add(1));
             // Standalone schedulers acquire directly. Only registered Sys
             // waiters need a queued change, and registration polls immediately.
-            if !self.entries[&id].waiters.is_empty() {
+            if !self.entries.meta(slot).unwrap().waiters.is_empty() {
                 let _ = self.changed.send((id, priority));
             }
         }
@@ -270,8 +543,8 @@ impl Objects {
         }
         let mut waiters = Vec::new();
         for (id, priority) in changes {
-            if let Some(entry) = self.entries.get(&id) {
-                waiters.extend(entry.waiters.iter().map(|&id| (id, priority)));
+            if let Some(meta) = self.entries.get_meta(&id) {
+                waiters.extend(meta.waiters.iter().map(|&id| (id, priority)));
             }
         }
         waiters
@@ -303,11 +576,11 @@ impl Objects {
     }
 
     fn sync_context_index(&mut self, id: u64) {
-        let Some((old, new)) = self
-            .entries
-            .get(&id)
-            .map(|entry| (entry.indexed_context, Self::object_context(&entry.value)))
-        else {
+        let Some((old, new)) = self.entries.slot_of_id(id).and_then(|slot| {
+            let value = self.entries.value(slot)?;
+            let meta = self.entries.meta(slot)?;
+            Some((meta.indexed_context, Self::object_context(value)))
+        }) else {
             return;
         };
         if old == new {
@@ -319,8 +592,8 @@ impl Objects {
         if let Some(new) = new {
             self.index_context_object(new, id);
         }
-        if let Some(entry) = self.entries.get_mut(&id) {
-            entry.indexed_context = new;
+        if let Some(meta) = self.entries.get_meta_mut(&id) {
+            meta.indexed_context = new;
         }
     }
 
@@ -353,13 +626,13 @@ impl Objects {
         let mut released = false;
         if let Some(ids) = self.context_objects.get_mut(&context) {
             ids.retain(|id| {
-                let entry = self.entries.get_mut(id).unwrap();
-                let Object::Mutex { owner, recursion } = &mut entry.value else {
+                let (value, meta) = self.entries.get_pair_mut(id).unwrap();
+                let Object::Mutex { owner, recursion } = value else {
                     return true;
                 };
                 *owner = None;
                 *recursion = 0;
-                entry.indexed_context = None;
+                meta.indexed_context = None;
                 released = true;
                 false
             });
@@ -370,7 +643,7 @@ impl Objects {
         released
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation.get()
     }
 
@@ -387,8 +660,8 @@ impl Objects {
             generation: std::cell::Cell::new(0),
             changed,
             changes,
-            entries: HashMap::default(),
-            targets: HashMap::default(),
+            entries: EntrySlab::default(),
+            targets: Targets::new(),
             kernel_identities: HashMap::default(),
             timer_deadlines: BTreeSet::new(),
             context_objects: HashMap::default(),
@@ -410,28 +683,29 @@ impl Objects {
         (ns.table == self.table && ns.id <= self.next_namespace).then_some(ns.id)
     }
 
-    fn token<T: Any>(&self, id: u64) -> Identity<T> {
+    #[inline]
+    fn token<T: Any>(&self, id: u64, slot: u32) -> Identity<T> {
         Identity {
             table: self.table,
             id,
+            slot,
             marker: PhantomData,
         }
     }
 
-    fn entry<T: Any>(&self, id: Identity<T>) -> Option<&Entry> {
+    #[inline]
+    fn entry_meta<T: Any>(&self, id: Identity<T>) -> Option<&EntryMeta> {
         if id.table != self.table {
             return None;
         }
-        let entry = self.entries.get(&id.id)?;
-        match &entry.value {
-            Object::Host(value) if value.is::<T>() => Some(entry),
+        match self.entries.value_with_id(id.slot, id.id)? {
+            Object::Host(value) if value.is::<T>() => self.entries.meta(id.slot),
             _ => None,
         }
     }
 
-    fn can_reference(&self, entry: &Entry) -> bool {
-        entry
-            .references()
+    fn can_reference(&self, meta: &EntryMeta) -> bool {
+        meta.references()
             .checked_add(1)
             .is_some_and(|count| count <= self.limits.references)
     }
@@ -480,10 +754,10 @@ impl Objects {
             completion.subscribe(self.table, id, self.changed.clone());
         }
         let indexed_context = Self::object_context(&value);
-        self.entries.insert(
+        let slot = self.entries.insert_slot(
             id,
-            Entry {
-                value,
+            value,
+            EntryMeta {
                 waiters: Vec::new(),
                 owners: 0,
                 aliases: 1,
@@ -495,7 +769,7 @@ impl Objects {
         if let Some(ctx) = indexed_context {
             self.index_context_object(ctx, id);
         }
-        self.targets.insert((ns, alias), id);
+        self.targets.insert(ns, alias, id, slot);
         let state = self.namespaces.get_mut(&ns).unwrap();
         state.aliases += 1;
         if let Some(kernel_identity) = kernel_identity {
@@ -504,51 +778,51 @@ impl Objects {
         Some(())
     }
 
-    fn add_alias(&mut self, ns: u32, alias: u64, id: u64) -> bool {
+    fn add_alias(&mut self, ns: u32, alias: u64, id: u64, slot: u32) -> bool {
         if self.targets.len() >= self.limits.aliases || !self.vacant_alias(ns, alias) {
             return false;
         }
-        let Some(entry) = self.entries.get(&id) else {
+        let Some(meta) = self.entries.meta_with_id(slot, id) else {
             return false;
         };
-        if !self.can_reference(entry) {
+        if !self.can_reference(meta) {
             return false;
         }
-        let entry = self.entries.get_mut(&id).unwrap();
-        entry.aliases += 1;
-        entry.namespaces.increment(ns);
-        if ns == 0 && entry.kernel_identity.is_none() {
+        let meta = self.entries.meta_mut(slot).unwrap();
+        meta.aliases += 1;
+        meta.namespaces.increment(ns);
+        if ns == 0 && meta.kernel_identity.is_none() {
             let handle = u32::try_from(alias).expect("vacant_alias validated kernel handle");
-            entry.kernel_identity = Some(handle);
+            meta.kernel_identity = Some(handle);
             self.kernel_identities.insert(handle, id);
         }
-        self.targets.insert((ns, alias), id);
+        self.targets.insert(ns, alias, id, slot);
         self.namespaces.get_mut(&ns).unwrap().aliases += 1;
         true
     }
 
-    fn take_unreferenced(&mut self, id: u64) -> Option<Object> {
-        if self.entries.get(&id)?.references() != 0 {
+    fn take_unreferenced(&mut self, id: u64, slot: u32) -> Option<Object> {
+        if self.entries.meta_with_id(slot, id)?.references() != 0 {
             return None;
         }
-        let entry = self.entries.remove(&id).unwrap();
-        if let Some(ctx) = entry.indexed_context {
+        let (value, meta) = self.entries.remove_slot(slot, id).unwrap();
+        if let Some(ctx) = meta.indexed_context {
             self.unindex_context_object(ctx, id);
         }
-        if let Some(completion) = entry.value.completion() {
+        if let Some(completion) = value.completion() {
             completion.unsubscribe(self.table, id);
         }
         if let Object::Timer {
             deadline: Some(deadline),
             ..
-        } = &entry.value
+        } = &value
         {
             self.timer_deadlines.remove(&(*deadline, id));
         }
-        if let Some(kernel_identity) = entry.kernel_identity {
+        if let Some(kernel_identity) = meta.kernel_identity {
             self.kernel_identities.remove(&kernel_identity);
         }
-        Some(entry.value)
+        Some(value)
     }
 
     pub fn new_namespace(&mut self) -> Option<Namespace> {
@@ -574,6 +848,7 @@ impl Objects {
                 aliases: 0,
             },
         );
+        self.targets.ensure_ns(id);
         self.next_namespace = id;
         Some(Namespace {
             table: self.table,
@@ -598,8 +873,8 @@ impl Objects {
     pub fn kernel_objects(&self) -> impl Iterator<Item = &Object> {
         self.entries
             .values()
-            .filter(|entry| entry.kernel_identity.is_some())
-            .map(|entry| &entry.value)
+            .filter(|(_, meta)| meta.kernel_identity.is_some())
+            .map(|(value, _)| value)
     }
 
     /// Preflight a default-namespace insertion before external side effects.
@@ -613,7 +888,7 @@ impl Objects {
 
     /// Total anonymous and alias references, for ownership diagnostics.
     pub fn strong_count<T: Any>(&self, id: Identity<T>) -> Option<u32> {
-        Some(self.entry(id)?.references())
+        Some(self.entry_meta(id)?.references())
     }
 
     /// Insert with one anonymous owner, to be explicitly retained or released.
@@ -624,10 +899,10 @@ impl Objects {
         }
         let id = self.next_object.checked_add(1)?;
         self.next_object = id;
-        self.entries.insert(
+        let slot = self.entries.insert_slot(
             id,
-            Entry {
-                value: Object::Host(Box::new(value)),
+            Object::Host(Box::new(value)),
+            EntryMeta {
                 waiters: Vec::new(),
                 owners: 1,
                 aliases: 0,
@@ -636,81 +911,92 @@ impl Objects {
                 indexed_context: None,
             },
         );
-        Some(self.token(id))
+        Some(self.token(id, slot))
     }
 
     /// Retain an anonymous strong reference, after checking table, type and limits.
     pub fn retain<T: Any>(&mut self, id: Identity<T>) -> bool {
-        let Some(entry) = self.entry(id) else {
+        let Some(meta) = self.entry_meta(id) else {
             return false;
         };
-        if !self.can_reference(entry) {
+        if !self.can_reference(meta) {
             return false;
         }
-        self.entries.get_mut(&id.id).unwrap().owners += 1;
+        self.entries.meta_mut(id.slot).unwrap().owners += 1;
         true
     }
 
     /// Release one anonymous owner. A borrowed alias identity without an owner
     /// cannot be released. The last reference returns the payload for cleanup.
     pub fn release<T: Any>(&mut self, id: Identity<T>) -> Option<Option<T>> {
-        if self.entry(id)?.owners == 0 {
+        if self.entry_meta(id)?.owners == 0 {
             return None;
         }
-        self.entries.get_mut(&id.id)?.owners -= 1;
-        Some(self.take_unreferenced(id.id).map(|object| match object {
-            Object::Host(value) => *value.downcast::<T>().ok().unwrap(),
-            _ => unreachable!("typed identity must name a host payload"),
-        }))
+        self.entries.meta_mut(id.slot)?.owners -= 1;
+        Some(
+            self.take_unreferenced(id.id, id.slot)
+                .map(|object| match object {
+                    Object::Host(value) => *value.downcast::<T>().ok().unwrap(),
+                    _ => unreachable!("typed identity must name a host payload"),
+                }),
+        )
     }
 
+    #[inline]
     pub fn owned<T: Any>(&self, id: Identity<T>) -> Option<&T> {
         if id.table != self.table {
             return None;
         }
-        match &self.entries.get(&id.id)?.value {
+        match self.entries.value_with_id(id.slot, id.id)? {
             Object::Host(value) => value.downcast_ref(),
             _ => None,
         }
     }
 
+    #[inline]
     pub fn owned_mut<T: Any>(&mut self, id: Identity<T>) -> Option<&mut T> {
         if id.table != self.table {
             return None;
         }
-        match &mut self.entries.get_mut(&id.id)?.value {
+        match self.entries.value_with_id_mut(id.slot, id.id)? {
             Object::Host(value) => value.downcast_mut(),
             _ => None,
         }
     }
 
     /// Borrow a payload owned by `id` if it has at least one live alias in `ns`.
+    #[inline]
     pub fn owned_in<T: Any>(&self, ns: Namespace, id: Identity<T>) -> Option<&T> {
         let ns = self.namespace_id(ns)?;
         if id.table != self.table {
             return None;
         }
-        let entry = self.entries.get(&id.id)?;
-        if !entry.namespaces.contains(ns) {
+        let value = self.entries.value_with_id(id.slot, id.id)?;
+        if !self.entries.meta(id.slot)?.namespaces.contains(ns) {
             return None;
         }
-        match &entry.value {
+        match value {
             Object::Host(value) => value.downcast_ref(),
             _ => None,
         }
     }
 
     /// Mutably borrow a payload owned by `id` if it has at least one live alias in `ns`.
+    #[inline]
     pub fn owned_in_mut<T: Any>(&mut self, ns: Namespace, id: Identity<T>) -> Option<&mut T> {
         let ns = self.namespace_id(ns)?;
         if id.table != self.table {
             return None;
         }
-        let entry = self.entries.get_mut(&id.id)?;
-        if !entry.namespaces.contains(ns) {
+        if !self
+            .entries
+            .meta_with_id(id.slot, id.id)?
+            .namespaces
+            .contains(ns)
+        {
             return None;
         }
-        match &mut entry.value {
+        match self.entries.value_mut(id.slot)? {
             Object::Host(value) => value.downcast_mut(),
             _ => None,
         }
@@ -722,50 +1008,58 @@ impl Objects {
         let Some(ns) = self.namespace_id(ns) else {
             return false;
         };
-        if self.entry(id).is_none() {
+        if self.entry_meta(id).is_none() {
             return false;
         }
-        self.add_alias(ns, alias, id.id)
+        self.add_alias(ns, alias, id.id, id.slot)
     }
 
     /// Borrow an identity without retaining it; refuses stale, foreign or wrong types.
+    #[inline]
     pub fn lookup_alias<T: Any>(&self, ns: Namespace, alias: u64) -> Option<Identity<T>> {
         let ns = self.namespace_id(ns)?;
-        let token = self.token(*self.targets.get(&(ns, alias))?);
-        self.entry(token)?;
-        Some(token)
+        let (id, slot) = self.targets.get_pair(ns, alias)?;
+        match self.entries.value(slot)? {
+            Object::Host(value) if value.is::<T>() => Some(self.token(id, slot)),
+            _ => None,
+        }
     }
 
     /// `lookup_alias` and `owned` in one pass.
+    #[inline]
     pub fn resolve_alias<T: Any>(&self, ns: Namespace, alias: u64) -> Option<(Identity<T>, &T)> {
         let ns = self.namespace_id(ns)?;
-        let token = self.token(*self.targets.get(&(ns, alias))?);
-        Some((token, self.owned(token)?))
+        let (id, slot) = self.targets.get_pair(ns, alias)?;
+        match self.entries.value(slot)? {
+            Object::Host(value) => Some((self.token(id, slot), value.downcast_ref()?)),
+            _ => None,
+        }
     }
 
     /// Whether `alias` names `id`; equals `lookup_alias(ns, alias) == Some(id)`
     /// for a live identity.
+    #[inline]
     pub fn aliases<T: Any>(&self, ns: Namespace, alias: u64, id: Identity<T>) -> bool {
         id.table == self.table
             && self
                 .namespace_id(ns)
-                .is_some_and(|ns| self.targets.get(&(ns, alias)) == Some(&id.id))
+                .is_some_and(|ns| self.targets.get_pair(ns, alias).map(|p| p.0) == Some(id.id))
     }
 
     /// Release one alias reference in precisely this namespace.
     pub fn close_alias(&mut self, ns: Namespace, alias: u64) -> Option<Option<Object>> {
         let ns = self.namespace_id(ns)?;
-        let id = self.targets.remove(&(ns, alias))?;
+        let (id, slot) = self.targets.remove(ns, alias)?;
         if ns == 0
             && let Ok(handle) = u32::try_from(alias)
         {
             self.handle_flags.remove(&handle);
         }
         self.namespaces.get_mut(&ns).unwrap().aliases -= 1;
-        let entry = self.entries.get_mut(&id).unwrap();
-        entry.aliases -= 1;
-        entry.namespaces.decrement(ns);
-        Some(self.take_unreferenced(id))
+        let meta = self.entries.meta_mut(slot).unwrap();
+        meta.aliases -= 1;
+        meta.namespaces.decrement(ns);
+        Some(self.take_unreferenced(id, slot))
     }
 
     /// Insert a payload with an automatically allocated alias and exactly one
@@ -787,15 +1081,17 @@ impl Objects {
     /// Every typed payload with a live alias in `ns`, once regardless of alias count.
     pub fn hosts_in<T: Any>(&self, ns: Namespace) -> impl Iterator<Item = (Identity<T>, &T)> {
         let ns = self.namespace_id(ns);
-        self.entries.iter().filter_map(move |(&id, entry)| {
-            if !entry.namespaces.contains(ns?) {
-                return None;
-            }
-            match &entry.value {
-                Object::Host(value) => Some((self.token(id), value.downcast_ref()?)),
-                _ => None,
-            }
-        })
+        self.entries
+            .iter()
+            .filter_map(move |(&id, slot, value, meta)| {
+                if !meta.namespaces.contains(ns?) {
+                    return None;
+                }
+                match value {
+                    Object::Host(value) => Some((self.token(id, slot), value.downcast_ref()?)),
+                    _ => None,
+                }
+            })
     }
 
     pub fn hosts_in_mut<T: Any>(
@@ -804,30 +1100,33 @@ impl Objects {
     ) -> impl Iterator<Item = (Identity<T>, &mut T)> {
         let ns = self.namespace_id(ns);
         let table = self.table;
-        self.entries.iter_mut().filter_map(move |(&id, entry)| {
-            if !entry.namespaces.contains(ns?) {
-                return None;
-            }
-            match &mut entry.value {
-                Object::Host(value) => Some((
-                    Identity {
-                        table,
-                        id,
-                        marker: PhantomData,
-                    },
-                    value.downcast_mut()?,
-                )),
-                _ => None,
-            }
-        })
+        self.entries
+            .iter_mut()
+            .filter_map(move |(&id, slot, value, meta)| {
+                if !meta.namespaces.contains(ns?) {
+                    return None;
+                }
+                match value {
+                    Object::Host(value) => Some((
+                        Identity {
+                            table,
+                            id,
+                            slot,
+                            marker: PhantomData,
+                        },
+                        value.downcast_mut()?,
+                    )),
+                    _ => None,
+                }
+            })
     }
 
     /// All typed payloads, including anonymous owners and every namespace, once each.
     pub fn all_hosts<T: Any>(&self) -> impl Iterator<Item = (Identity<T>, &T)> {
         self.entries
             .iter()
-            .filter_map(|(&id, entry)| match &entry.value {
-                Object::Host(value) => Some((self.token(id), value.downcast_ref()?)),
+            .filter_map(|(&id, slot, value, _)| match value {
+                Object::Host(value) => Some((self.token(id, slot), value.downcast_ref()?)),
                 _ => None,
             })
     }
@@ -836,11 +1135,12 @@ impl Objects {
         let table = self.table;
         self.entries
             .iter_mut()
-            .filter_map(move |(&id, entry)| match &mut entry.value {
+            .filter_map(move |(&id, slot, value, _)| match value {
                 Object::Host(value) => Some((
                     Identity {
                         table,
                         id,
+                        slot,
                         marker: PhantomData,
                     },
                     value.downcast_mut()?,
@@ -891,25 +1191,24 @@ impl Objects {
         self.insert(Object::Host(Box::new(value)))
     }
 
+    #[inline]
     pub fn get(&self, handle: Handle) -> Option<&Object> {
-        Some(
-            &self
-                .entries
-                .get(self.targets.get(&(0, u64::from(handle)))?)?
-                .value,
-        )
+        let (_, slot) = self.targets.get_pair(0, u64::from(handle))?;
+        self.entries.value(slot)
     }
 
+    #[inline]
     pub(crate) fn get_mut_preserving_context(&mut self, handle: Handle) -> Option<&mut Object> {
-        let id = self.targets.get(&(0, u64::from(handle)))?;
-        Some(&mut self.entries.get_mut(id)?.value)
+        let (_, slot) = self.targets.get_pair(0, u64::from(handle))?;
+        self.entries.value_mut(slot)
     }
 
+    #[inline]
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut Object> {
-        let id = *self.targets.get(&(0, u64::from(handle)))?;
-        let entry = self.entries.get_mut(&id)?;
+        let (id, slot) = self.targets.get_pair(0, u64::from(handle))?;
+        let value = self.entries.value_mut(slot)?;
         self.dirty_context_index.push(id);
-        Some(&mut entry.value)
+        Some(value)
     }
 
     pub fn host<T: Any>(&self, handle: Handle) -> Option<&T> {
@@ -931,8 +1230,8 @@ impl Objects {
     pub fn hosts<T: Any>(&self) -> impl Iterator<Item = (Handle, &T)> {
         self.entries
             .values()
-            .filter_map(|entry| match &entry.value {
-                Object::Host(value) => Some((entry.kernel_identity?, value.downcast_ref()?)),
+            .filter_map(|(value, meta)| match value {
+                Object::Host(value) => Some((meta.kernel_identity?, value.downcast_ref()?)),
                 _ => None,
             })
     }
@@ -940,8 +1239,8 @@ impl Objects {
     pub fn hosts_mut<T: Any>(&mut self) -> impl Iterator<Item = (Handle, &mut T)> {
         self.entries
             .values_mut()
-            .filter_map(|entry| match &mut entry.value {
-                Object::Host(value) => Some((entry.kernel_identity?, value.downcast_mut()?)),
+            .filter_map(|(value, meta)| match value {
+                Object::Host(value) => Some((meta.kernel_identity?, value.downcast_mut()?)),
                 _ => None,
             })
     }
@@ -954,16 +1253,19 @@ impl Objects {
         self.alias_identity(self.identity(handle)?)
     }
 
+    #[inline]
     pub fn identity(&self, handle: Handle) -> Option<Handle> {
-        self.entries
-            .get(self.targets.get(&(0, u64::from(handle)))?)?
-            .kernel_identity
+        let (_, slot) = self.targets.get_pair(0, u64::from(handle))?;
+        self.entries.meta(slot)?.kernel_identity
     }
 
     /// Borrow the process-local, never-reused owner ID behind a kernel alias.
     /// Looking it up neither retains the object nor creates a handle alias.
+    #[inline]
     pub fn object_id(&self, handle: Handle) -> Option<u64> {
-        self.targets.get(&(0, u64::from(handle))).copied()
+        self.targets
+            .get_pair(0, u64::from(handle))
+            .map(|(id, _)| id)
     }
 
     pub fn has_identity(&self, identity: Handle) -> bool {
@@ -977,8 +1279,9 @@ impl Objects {
 
     pub fn alias_identity(&mut self, identity: Handle) -> Option<Handle> {
         let id = *self.kernel_identities.get(&identity)?;
+        let slot = self.entries.slot_of_id(id)?;
         let alias = self.next_alias(0)?;
-        if !self.add_alias(0, u64::from(alias), id) {
+        if !self.add_alias(0, u64::from(alias), id, slot) {
             return None;
         }
         self.namespaces.get_mut(&0).unwrap().next = alias;
@@ -1112,7 +1415,7 @@ mod tests {
     fn counter_and_reference_overflow_refuse_without_mutation() {
         let mut objects = Objects::default();
         let id = objects.insert_owned(7_u32).unwrap();
-        objects.entries.get_mut(&id.id).unwrap().owners = u32::MAX;
+        objects.entries.get_meta_mut(&id.id).unwrap().owners = u32::MAX;
         assert!(!objects.retain(id));
         assert!(!objects.bind_alias(Namespace::DEFAULT, 0x104, id));
         assert_eq!(objects.strong_count(id), Some(u32::MAX));
@@ -1138,6 +1441,7 @@ mod tests {
         let wrong: Identity<String> = Identity {
             table: id.table,
             id: id.id,
+            slot: id.slot,
             marker: PhantomData,
         };
         assert!(objects.owned(wrong).is_none());
@@ -1215,5 +1519,28 @@ mod tests {
         objects.close(mutex8);
         objects.close(mutated);
         assert!(objects.context_objects.is_empty());
+    }
+
+    #[test]
+    fn slab_slot_reuse_rejects_stale_identities_and_handles_default_fast_overflow() {
+        let mut objects = Objects::default();
+        let first = objects.insert_owned(11_u32).unwrap();
+        assert_eq!(objects.owned(first), Some(&11));
+        assert_eq!(objects.release(first), Some(Some(11)));
+        let second = objects.insert_owned(22_u32).unwrap();
+        assert_eq!(first.slot, second.slot);
+        assert_ne!(first.id, second.id);
+        assert_eq!(objects.owned(first), None);
+        assert_eq!(objects.owned(second), Some(&22));
+        // Overflow default fast table (> 0x8000) and non-aligned handle in default namespace.
+        let high = (DEFAULT_FAST_SLOTS as u32 + 5) * 4;
+        assert!(objects.insert_handle_at(high, Object::Host(Box::new(33_u32))));
+        assert_eq!(objects.host::<u32>(high), Some(&33));
+        assert!(objects.insert_handle_at(0x105, Object::Host(Box::new(44_u32))));
+        assert_eq!(objects.host::<u32>(0x105), Some(&44));
+        assert!(objects.close(high).is_some());
+        assert_eq!(objects.host::<u32>(high), None);
+        assert!(objects.close(0x105).is_some());
+        assert_eq!(objects.host::<u32>(0x105), None);
     }
 }

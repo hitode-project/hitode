@@ -11,10 +11,11 @@ use crate::resource::*;
 use crate::shader::*;
 use crate::{Error, Extent, Format, Rect, Result};
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_foundation::{NSRange, NSString};
+use objc2_foundation::{NSRange, NSString, ns_string};
 use objc2_metal::*;
 use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -57,6 +58,30 @@ struct DeviceState {
     default_depth: Object<dyn MTLDepthStencilState>,
     pipelines: Mutex<pipeline::Pipelines>,
     resolve_pool: Mutex<encode::ResolveScratchPool>,
+}
+
+/// Apply a static debug label without allocating an autoreleased `NSString`
+/// on hot Metal command buffer and encoder paths.
+pub(super) fn set_label(label: &'static str, apply: impl FnOnce(&NSString)) {
+    let static_label = match label {
+        "guest commands" => Some(ns_string!("guest commands")),
+        "guest modern pass" => Some(ns_string!("guest modern pass")),
+        "guest pass" => Some(ns_string!("guest pass")),
+        "guest dispatch" => Some(ns_string!("guest dispatch")),
+        "clear modern color" => Some(ns_string!("clear modern color")),
+        "clear modern depth and stencil" => Some(ns_string!("clear modern depth and stencil")),
+        "display frame" => Some(ns_string!("display frame")),
+        "display target" => Some(ns_string!("display target")),
+        "submission boundary" => Some(ns_string!("submission boundary")),
+        "timestamp marker" => Some(ns_string!("timestamp marker")),
+        _ => None,
+    };
+    if let Some(ns) = static_label {
+        apply(ns);
+    } else {
+        let owned = NSString::from_str(label);
+        apply(&owned);
+    }
 }
 
 impl Device {

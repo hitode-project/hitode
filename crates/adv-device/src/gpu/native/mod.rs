@@ -363,6 +363,52 @@ impl Gpu {
     pub fn count_readback(&self, bytes: u64) {
         self.stream.0.borrow().count_readback(bytes);
     }
+    /// Sequence number assigned to the most recently queued `PresentSwap`.
+    pub fn last_present_seq(&self) -> u64 {
+        self.execution.worker.last_present_seq()
+    }
+    /// Resolve the submission token assigned to `present_seq`, if published.
+    pub fn present_token(&self, seq: u64) -> Result<Option<u64>, Error> {
+        let gate = self.stream.0.borrow();
+        if gate.consumer_closed() {
+            return Err(Error::Device("GPU owner stopped".into()));
+        }
+        Ok(gate.present_token(seq))
+    }
+    /// Whether `token` has completed on the GPU, checking device health after
+    /// observing completion so a failed command buffer that advances the shared
+    /// event is never reported as a successful completion.
+    pub fn token_completed(&self, token: u64) -> Result<bool, Error> {
+        if let Some(completed) = self.device.completed_token() {
+            let done = completed.0 >= token;
+            self.check()?;
+            return Ok(done);
+        }
+        let completed = {
+            let gate = self.stream.0.borrow();
+            if gate.consumer_closed() {
+                return Err(Error::Device("GPU owner stopped".into()));
+            }
+            gate.completed()
+        };
+        if completed >= token {
+            self.check()?;
+            return Ok(true);
+        }
+        self.check()?;
+        if let Some(wake) = &self.execution.owner.wake {
+            wake.poke();
+        }
+        Ok(false)
+    }
+    /// Whether the GPU submission carrying `present_seq` has completed.
+    pub fn present_completed(&self, seq: u64) -> Result<bool, Error> {
+        let Some(token) = self.present_token(seq)? else {
+            self.check()?;
+            return Ok(false);
+        };
+        self.token_completed(token)
+    }
     /// Device loss or per-facade worker error, as reported by `"adv-gfx-worker"` or `"GPU owner"`.
     pub fn check(&self) -> Result<(), Error> {
         if let Some(failure) = self.execution.owner.failure.get() {

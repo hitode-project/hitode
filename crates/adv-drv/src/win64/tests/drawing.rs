@@ -210,3 +210,53 @@ fn window_planes_name_pixels_above_four_gib() {
     // An i386 address names none of them.
     assert_eq!(window_planes(ext), []);
 }
+
+// spec: WINE-GFX-7, WINE-GFX-10
+#[test]
+fn clean_graphics_fronted_surface_throttles_until_expiry_while_gdi_flushes_at_once() {
+    use adv_device::surface::{PixelFormat, SurfaceStore};
+
+    let mut drawn = Drawn::new();
+    // Unfronted GDI window flushes immediately with no throttle.
+    drawn.draw(5000, 1);
+    assert!(drawn.wait(WORKER, 1));
+
+    // Attach an active non-GDI graphics front to the window and present once.
+    let front = {
+        let mut memory = crate::sparse_surface_memory(&mut drawn.world.guest.vm.memory);
+        let store = drawn.world.ext.get_mut::<SurfaceStore>();
+        let id = store
+            .create(4, 2, false, PixelFormat::Bgra32, &mut memory)
+            .unwrap();
+        let rect = store[id].rect();
+        store.present(id, &memory, rect).unwrap();
+        id
+    };
+    crate::user::input::scaled_front_frame(&drawn.world.ext, HWND as u32, front, (4, 2));
+
+    // A clean boundary arms the throttle for exclusively graphics-fronted windows.
+    drawn.lose_cpu(OWNER);
+    assert!(
+        flush_on_wait(
+            &mut drawn.world.guest.vm,
+            &mut drawn.world.services,
+            &mut drawn.world.ext,
+            WORKER,
+        )
+        .is_none()
+    );
+
+    // Even if guest writes into the GDI surface while fronted, expiry rescans cleanly.
+    drawn.draw(5010, 2);
+    std::thread::sleep(std::time::Duration::from_millis(6));
+    assert!(
+        flush_on_wait(
+            &mut drawn.world.guest.vm,
+            &mut drawn.world.services,
+            &mut drawn.world.ext,
+            WORKER,
+        )
+        .is_none()
+    );
+    assert!(!drawn.dirty());
+}

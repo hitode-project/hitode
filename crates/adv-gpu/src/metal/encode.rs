@@ -95,6 +95,7 @@ pub(crate) struct Encoder {
     pub(super) spans: Vec<crate::Span>,
     pub(super) error: Option<Error>,
     pub(super) bindings: Option<Box<Bindings>>,
+    pub(super) vertex_bindings: Option<Box<Bindings>>,
     blit: Option<Object<dyn MTLBlitCommandEncoder>>,
     pub(super) visibility: Option<Object<dyn MTLBuffer>>,
     visibility_needs_zero: bool,
@@ -142,6 +143,10 @@ pub(crate) struct RenderPass<'e> {
     pipeline: Option<Arc<RenderData>>,
     raster: Raster,
     index: Option<(Object<dyn MTLBuffer>, usize, IndexFormat)>,
+    viewport: [f32; 6],
+    scissor: Rect,
+    stencil_reference: u32,
+    blend_constant: [f32; 4],
     depth_bias: (f32, f32, f32),
 }
 pub(crate) struct ComputePass<'e> {
@@ -158,6 +163,7 @@ impl Encoder {
         device: Device,
         command: Object<dyn MTLCommandBuffer>,
         bindings: Box<Bindings>,
+        vertex_bindings: Option<Box<Bindings>>,
         visibility: Option<Object<dyn MTLBuffer>>,
     ) -> Self {
         Self {
@@ -166,6 +172,7 @@ impl Encoder {
             spans: Vec::new(),
             error: None,
             bindings: Some(bindings),
+            vertex_bindings,
             blit: None,
             visibility,
             visibility_needs_zero: true,
@@ -212,6 +219,15 @@ impl Encoder {
         desc: &RenderPassDesc<'_>,
         slots: u8,
     ) -> crate::RenderPass<'e> {
+        self.render_pass_with_occlusion(desc, slots, true)
+    }
+    pub(crate) fn render_pass_with_occlusion<'e>(
+        &'e mut self,
+        desc: &RenderPassDesc<'_>,
+        slots: u8,
+        occlusion: bool,
+    ) -> crate::RenderPass<'e> {
+        let needs_visibility = occlusion;
         let d = MTLRenderPassDescriptor::new();
         let mut size = desc
             .colors
@@ -345,7 +361,7 @@ impl Encoder {
         d.setRenderTargetHeight(size.height as usize);
         // Counting results accumulate; reuse the slots only after the previous
         // pass copied its results out, with tracked hazards ordering the reset.
-        if self.visibility_offset != 0 {
+        if needs_visibility && self.visibility_offset != 0 {
             let offset = self.visibility_offset;
             let visibility = self.visibility.as_ref().unwrap().clone();
             self.blit()
@@ -353,17 +369,19 @@ impl Encoder {
             self.visibility_offset = 0;
         }
         self.finish_blit();
-        // A pass can begin an occlusion query created after it opens.
-        let visibility = self.visibility.get_or_insert_with(|| {
-            self.device
-                .new_buffer(
-                    65536,
-                    MTLResourceOptions::StorageModeShared
-                        | MTLResourceOptions::HazardTrackingModeTracked,
-                )
-                .expect("Metal visibility buffer")
-        });
-        d.setVisibilityResultBuffer(Some(visibility));
+        // Attach Metal visibility buffer only for passes that can issue occlusion queries.
+        if needs_visibility {
+            let visibility = self.visibility.get_or_insert_with(|| {
+                self.device
+                    .new_buffer(
+                        65536,
+                        MTLResourceOptions::StorageModeShared
+                            | MTLResourceOptions::HazardTrackingModeTracked,
+                    )
+                    .expect("Metal visibility buffer")
+            });
+            d.setVisibilityResultBuffer(Some(visibility));
+        }
         if let Some((set, first)) = desc.timestamps
             && let QueryData::Timestamp { raw, .. } = &*set.inner.0
         {
@@ -380,7 +398,8 @@ impl Encoder {
             .command
             .renderCommandEncoderWithDescriptor(&d)
             .expect("Metal render encoder");
-        raw.setLabel(Some(&NSString::from_str(desc.label)));
+        set_label(desc.label, |ns| raw.setLabel(Some(ns)));
+        let viewport = [0.0, 0.0, size.width as f32, size.height as f32, 0.0, 1.0];
         raw.setViewport(MTLViewport {
             originX: 0.0,
             originY: 0.0,
@@ -406,6 +425,10 @@ impl Encoder {
                 pipeline: None,
                 raster: Raster::DEFAULT,
                 index: None,
+                viewport,
+                scissor: area,
+                stencil_reference: 0,
+                blend_constant: [0.0; 4],
                 depth_bias: (0.0, 0.0, 0.0),
             },
         }
@@ -430,7 +453,7 @@ impl Encoder {
             .command
             .computeCommandEncoderWithDescriptor(&d)
             .expect("Metal compute encoder");
-        raw.setLabel(Some(&NSString::from_str(desc.label)));
+        set_label(desc.label, |ns| raw.setLabel(Some(ns)));
         crate::ComputePass {
             inner: ComputePass {
                 pipeline: None,
@@ -788,6 +811,10 @@ impl Drop for RenderPass<'_> {
         }
         self.raw.endEncoding();
         self.encoder.bindings.as_mut().unwrap().clear();
+        if let Some(mut vertex) = self.vertex_bindings.take() {
+            vertex.clear();
+            self.encoder.vertex_bindings = Some(vertex);
+        }
         if self.occlusion.is_empty() && self.resolves.is_empty() {
             return;
         }
@@ -854,6 +881,9 @@ impl RenderPass<'_> {
         }
         self.raster = new;
         self.encoder.bindings.as_mut().unwrap().sizes_dirty |= p.sizes.iter().any(Option::is_some);
+        if let Some(vertex) = &mut self.vertex_bindings {
+            vertex.sizes_dirty |= p.sizes[0].is_some();
+        }
         self.pipeline = Some(p.clone());
     }
     pub(crate) fn bind(&mut self, slot: u32, resource: Bind<'_>) {
@@ -872,7 +902,15 @@ impl RenderPass<'_> {
             Bind::StorageImage(_) | Bind::StorageBuffer(_) => 3,
         };
         let slot = crate::shader::compile::stage_slot(crate::pipeline::Stages::VERTEX, group, slot);
-        let vertex = self.vertex_bindings.get_or_insert_with(Bindings::new);
+        let vertex = self.vertex_bindings.get_or_insert_with(|| {
+            let mut bindings = self
+                .encoder
+                .vertex_bindings
+                .take()
+                .unwrap_or_else(Bindings::new);
+            bindings.sizes_dirty = true;
+            bindings
+        });
         if let Some(remap) = self.pipeline.as_ref().and_then(|p| p.remap[0].as_deref()) {
             vertex.bind_remapped(&remap.layout, slot, resource);
         } else {
@@ -890,7 +928,13 @@ impl RenderPass<'_> {
         let raw = &*self.raw;
         let table = |stage: usize| p.sizes[stage].as_deref().filter(|_| sizes);
         if let Some(vertex) = &mut self.vertex_bindings {
-            vertex.flush(0, p.used[0], p.sizes[0].as_deref(), &Vertex(raw));
+            let vertex_sizes = std::mem::take(&mut vertex.sizes_dirty);
+            vertex.flush(
+                0,
+                p.used[0],
+                p.sizes[0].as_deref().filter(|_| vertex_sizes),
+                &Vertex(raw),
+            );
             if let Some(remap) = p.remap[0].as_deref() {
                 vertex.flush_remapped(0, remap, &self.encoder.device, &Vertex(raw))?;
             }
@@ -988,6 +1032,11 @@ impl RenderPass<'_> {
         min_depth: f32,
         max_depth: f32,
     ) {
+        let next = [x, y, w, h, min_depth, max_depth];
+        if self.viewport.map(f32::to_bits) == next.map(f32::to_bits) {
+            return;
+        }
+        self.viewport = next;
         self.raw.setViewport(MTLViewport {
             originX: f64::from(x),
             originY: f64::from(y),
@@ -998,17 +1047,39 @@ impl RenderPass<'_> {
         });
     }
     pub(crate) fn set_scissor(&mut self, rect: Rect) {
-        self.raw.setScissorRect(scissor(intersect(rect, self.area)));
+        let clamped = intersect(rect, self.area);
+        if self.scissor == clamped {
+            return;
+        }
+        self.scissor = clamped;
+        self.raw.setScissorRect(scissor(clamped));
     }
     pub(crate) fn set_stencil_reference(&mut self, value: u32) {
+        if self.stencil_reference == value {
+            return;
+        }
+        self.stencil_reference = value;
         self.raw.setStencilReferenceValue(value);
     }
     pub(crate) fn set_blend_constant(&mut self, rgba: [f32; 4]) {
+        if self.blend_constant.map(f32::to_bits) == rgba.map(f32::to_bits) {
+            return;
+        }
+        self.blend_constant = rgba;
         self.raw
             .setBlendColorRed_green_blue_alpha(rgba[0], rgba[1], rgba[2], rgba[3]);
     }
     pub(crate) fn set_depth_bias(&mut self, constant: f32, slope: f32, clamp: f32) {
-        self.depth_bias = (constant, slope, clamp);
+        let next = (constant, slope, clamp);
+        if (
+            self.depth_bias.0.to_bits(),
+            self.depth_bias.1.to_bits(),
+            self.depth_bias.2.to_bits(),
+        ) == (next.0.to_bits(), next.1.to_bits(), next.2.to_bits())
+        {
+            return;
+        }
+        self.depth_bias = next;
         if self.raster.depth_bias {
             self.raw
                 .setDepthBias_slopeScale_clamp(constant, slope, clamp);

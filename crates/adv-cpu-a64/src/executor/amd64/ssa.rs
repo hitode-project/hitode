@@ -672,6 +672,7 @@ fn lower(func: &Func, features: HostFeatures, guards: Option<&Guards64>) -> Opti
     let sites = body.sites.iter().map(|site| Site {
         offset: site.offset,
         width: site.width.into(),
+        write: false,
         resume: site.resume,
         checked: None,
         // Its owner has no lookup to join.
@@ -763,14 +764,11 @@ pub(super) unsafe fn recover(
 ) -> Slice {
     let mut runtime = Runtime::slice(state, std::ptr::null(), features);
     let pointer = std::ptr::from_mut(&mut runtime).cast();
-    let active = fault::Active {
-        base: recovery.base,
-        sites: fault::Sites::Private(recovery.sites),
-        runtime: pointer as usize,
-        soft: Default::default(),
-        #[cfg(test)]
-        faults: Default::default(),
-    };
+    let active = fault::Active::new(
+        recovery.base,
+        fault::Sites::Private(recovery.sites),
+        pointer as usize,
+    );
     // SAFETY: a function of the native ABI, which ignores the last argument.
     let leave = active.run(|| unsafe {
         let function = std::mem::transmute::<
