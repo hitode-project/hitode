@@ -768,7 +768,7 @@ pub(super) unsafe fn recover(
         base: recovery.base,
         sites: fault::Sites::Private(recovery.sites),
         runtime: pointer as usize,
-        soft: Default::default(),
+        soft: [const { std::cell::Cell::new(None) }; 64],
         #[cfg(test)]
         faults: Default::default(),
     };

@@ -19,7 +19,7 @@ pub(super) struct Active<'a> {
     pub base: usize,
     pub sites: Sites<'a>,
     pub runtime: usize,
-    pub soft: [Cell<Option<SoftFault<'a>>>; 16],
+    pub soft: [Cell<Option<SoftFault<'a>>>; 64],
     #[cfg(test)]
     pub faults: Cell<usize>,
 }

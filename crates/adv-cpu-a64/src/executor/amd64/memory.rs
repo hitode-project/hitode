@@ -21,7 +21,7 @@ use adv_cpu_core::amd64::{NativeTlb, TLB_BITS};
 use rustc_hash::FxHashMap;
 use std::mem::offset_of;
 
-pub(super) const FAULT_THRESHOLD: u8 = 8;
+pub(super) const FAULT_THRESHOLD: u8 = 3;
 pub(super) const MAX_CHECKED_RESTORES: u8 = 4;
 
 pub(super) const STUB_READ: u8 = 0;

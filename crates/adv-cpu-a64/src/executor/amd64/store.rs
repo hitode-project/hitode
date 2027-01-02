@@ -153,7 +153,6 @@ impl Redirects {
     /// VirtualProtect or clearing PAGE_GUARD on a 16 KiB host granule) and
     /// restore sites whose faulting operand is now directly accessible.
     fn restore_on_mapping_change(&mut self, cache: &mut CodeCache, memory: &SparseMemory) {
-        self.fault_counts.clear();
         if self.originals.is_empty() {
             return;
         }
@@ -173,6 +172,7 @@ impl Redirects {
         for (pc, orig) in restored_pcs {
             self.originals.remove(&pc);
             self.known.remove(&orig.rip);
+            self.fault_counts.remove(&orig.rip);
             *self.mapping_restores.entry(orig.rip).or_default() += 1;
             cache.patch(pc, orig.word);
         }
@@ -1686,7 +1686,7 @@ impl Store {
                     .get(index)
                     .map(|c| (c.sites.as_slice(), c.extra_sites.as_slice()))
             }),
-            soft: Default::default(),
+            soft: [const { std::cell::Cell::new(None) }; 64],
             #[cfg(test)]
             faults: Default::default(),
         };
