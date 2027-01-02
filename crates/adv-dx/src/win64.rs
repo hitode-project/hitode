@@ -101,11 +101,11 @@ pub fn dispatch(entry: Entry, host: &mut dyn Host) -> Option<ServiceOutcome> {
     if let Some((thunk, outcome)) = resume_native(host) {
         return settle(&mut Through { host, thunk }, outcome);
     }
-    if let Some((id, _module, name, entry)) = ComArena64::arrived(host) {
+    if let Some((id, resolved)) = ComArena64::arrived(host) {
         let host = &mut Through { host, thunk: id };
-        return match entry {
-            Some(entry) => answer(entry, host),
-            None => Some(ServiceOutcome::Fail(format!("{name} has no 64-bit entry"))),
+        return match resolved {
+            Ok(entry) => answer(entry, host),
+            Err(message) => Some(ServiceOutcome::Fail(message)),
         };
     }
     answer(entry, host)

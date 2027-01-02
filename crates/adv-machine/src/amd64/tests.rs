@@ -590,3 +590,43 @@ fn set_stack_bounds_isolates_shadow_return_stacks_between_threads() {
     assert_eq!(m.run_until_exit(), Stop64::Breakpoint);
     assert_eq!(m.state.rip, code.0 + 5);
 }
+
+// spec: A64-AMD64-1, PROC-CLOCK-5
+#[test]
+fn reschedule_stop_is_distinct_from_budget_exceeded() {
+    let mut m = Machine64::new(4);
+    assert_eq!(m.stop(Exit64::Reschedule), Stop64::Reschedule);
+    assert_eq!(
+        m.stop(Exit64::BudgetExceeded {
+            rip: GuestVa(0),
+            budget: Duration::ZERO,
+        }),
+        Stop64::Budget
+    );
+
+    let code = m.vm.allocate(Placement::BottomUp, PAGE).unwrap();
+    // dec rcx; pause; jne head; int3
+    m.vm.memory
+        .write(code.0, &[0x48, 0xff, 0xc9, 0xf3, 0x90, 0x75, 0xf9, 0xcc])
+        .unwrap();
+    m.vm.protect(code, PAGE, RX).unwrap();
+    m.state.rip = code.0;
+    m.state.regs[1] = 10_000;
+
+    // A step-bounded run exhausts its step budget as Stop64::Budget.
+    assert_eq!(m.run(2), Stop64::Budget);
+    // A zero host time budget expires as Stop64::Budget.
+    m.set_execution_budget(Some(Duration::ZERO));
+    assert_eq!(m.run_until_exit(), Stop64::Budget);
+
+    // On AArch64, a budgeted PAUSE spin burst yields Stop64::Reschedule before
+    // the host time budget expires.
+    #[cfg(target_arch = "aarch64")]
+    {
+        m.state.rip = code.0;
+        m.state.regs[1] = 10_000;
+        m.set_execution_budget(Some(Duration::from_secs(10)));
+        assert_eq!(m.run_until_exit(), Stop64::Reschedule);
+        assert!(m.state.regs[1] > 9_000);
+    }
+}

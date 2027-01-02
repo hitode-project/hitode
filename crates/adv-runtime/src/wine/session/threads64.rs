@@ -83,6 +83,15 @@ impl FastNow {
 /// host calls on the same thread while staying well below the 1 ms tick rate.
 const KUSER_COALESCE: Duration = Duration::from_micros(250);
 
+/// Cached peer-readiness check for `Stop64::Reschedule` inside `run_frame`.
+#[derive(Clone, Copy)]
+enum PeerWake {
+    Unchecked,
+    None,
+    At(Instant),
+    ReadyNow,
+}
+
 #[derive(Default)]
 pub(super) struct FileQueue {
     writeback: Option<(Option<usize>, mpsc::Receiver<amd64::Writeback>)>,
@@ -747,6 +756,42 @@ impl Session64 {
                 .is_some_and(|frame| self.frames_presented() >= frame)
     }
 
+    /// Check whether any peer thread is runnable now or has a finite wait
+    /// deadline, returning either an immediate yield, the earliest peer
+    /// wake `Instant`, or `None` when no peer can wake before the slice ends.
+    fn peer_wake_at(&self, now: Instant) -> PeerWake {
+        if self.threads.len() <= 1 {
+            return PeerWake::None;
+        }
+        let busy = self.workers.files.busy();
+        let mut earliest: Option<u64> = None;
+        for (id, slot) in self.threads.iter().enumerate() {
+            if id == self.current || slot.exited() || slot.suspended.is_some() || slot.signal_wait {
+                continue;
+            }
+            if slot.runnable(busy) {
+                return PeerWake::ReadyNow;
+            }
+            let deadline = slot.wait().and_then(|wait| match wait {
+                Wait::Until(t) | Wait::ClockPoll(t) => Some(*t),
+                Wait::Object { deadline, .. } | Wait::Objects { deadline, .. } => *deadline,
+                Wait::Yield => None,
+            });
+            earliest = earliest.into_iter().chain(deadline).min();
+        }
+        let Some(until) = earliest else {
+            return PeerWake::None;
+        };
+        let now_us = self.host.services.clock.now_us();
+        if until <= now_us {
+            return PeerWake::ReadyNow;
+        }
+        if self.host.services.clock.is_virtual() {
+            return PeerWake::None;
+        }
+        PeerWake::At(now + Duration::from_micros(until - now_us))
+    }
+
     /// Poll Wine's registered waits without reissuing an acquisition. Only the
     /// waiting slot runs its continuation. Relative timeouts stay absolute.
     fn select(&mut self, deadline: Option<Instant>, fast: &mut FastNow) -> Result<bool, String> {
@@ -780,6 +825,8 @@ impl Session64 {
             }
             let polling = self.polling_until(before != self.stirred());
             let busy = self.workers.files.busy();
+            let now_us = self.host.services.clock.now_us();
+            self.host.services.expire_timers_at(now_us);
             let mut next = None;
             for delta in 1..=self.threads.len() {
                 let id = (self.current + delta) % self.threads.len();
@@ -812,7 +859,7 @@ impl Session64 {
                 }
                 let wake = match &slot.state {
                     State64::Exited | State64::File | State64::Stopping(_) => continue,
-                    State64::Boundary(..) if self.workers.files.busy() => continue,
+                    State64::Boundary(..) if busy => continue,
                     State64::Ready | State64::Boundary(..) => None,
                     State64::Driver(wait, _)
                     | State64::Waiting(wait, ..)
@@ -823,7 +870,7 @@ impl Session64 {
                             Wait::Object { handle, deadline } => (
                                 self.host
                                     .services
-                                    .try_acquire(id as u32, *handle)
+                                    .try_acquire_polled(id as u32, *handle)
                                     .then_some(WakeReason::Signaled),
                                 *deadline,
                             ),
@@ -835,11 +882,11 @@ impl Session64 {
                             } => (
                                 self.host
                                     .services
-                                    .try_acquire_objects(id as u32, handles, *all),
+                                    .try_acquire_objects_polled(id as u32, handles, *all),
                                 *deadline,
                             ),
                         };
-                        let expired = until.is_some_and(|t| t <= self.host.services.clock.now_us());
+                        let expired = until.is_some_and(|t| t <= now_us);
                         if let Some(reason) =
                             reason.or_else(|| expired.then_some(WakeReason::Timeout))
                         {
@@ -1140,16 +1187,21 @@ impl Session64 {
                     let generation = self.shared.driver.borrow().generation;
                     let mut refresh = last_generation.replace(generation) != Some(generation);
                     let mut reentry = false;
+                    let mut peer_wake = PeerWake::Unchecked;
                     let stop = loop {
+                        let limit = match peer_wake {
+                            PeerWake::At(at) => end.min(at),
+                            _ => end,
+                        };
                         if reentry {
                             now = fast.now();
-                            if now >= end {
+                            if now >= limit {
                                 break Stop64::Budget;
                             }
                         }
                         reentry = true;
                         self.machine
-                            .set_execution_budget(Some(end.saturating_duration_since(now)));
+                            .set_execution_budget(Some(limit.saturating_duration_since(now)));
                         let before = self.machine.charged_instructions();
                         let stop = self.process.execute(&mut self.machine, refresh);
                         let retired = self.machine.charged_instructions() - before;
@@ -1167,7 +1219,26 @@ impl Session64 {
                             other => other,
                         };
                         match stop {
-                            Stop64::HostCall(id) if self.handle_direct(id)? => (),
+                            Stop64::Reschedule => {
+                                if self.yields() {
+                                    break Stop64::Budget;
+                                }
+                                if matches!(peer_wake, PeerWake::Unchecked) {
+                                    now = fast.now();
+                                    if now >= end {
+                                        break Stop64::Budget;
+                                    }
+                                    peer_wake = self.peer_wake_at(now);
+                                    if matches!(peer_wake, PeerWake::ReadyNow) {
+                                        break Stop64::Budget;
+                                    }
+                                }
+                                refresh = false;
+                                continue;
+                            }
+                            Stop64::HostCall(id) if self.handle_direct(id)? => {
+                                peer_wake = PeerWake::Unchecked;
+                            }
                             Stop64::Syscall(number) => {
                                 if amd64::try_counter(
                                     &mut self.machine,
@@ -1270,7 +1341,7 @@ impl Session64 {
                 Stop64::HostCall(id) if self.handle_thunk(id)? => {
                     schedule = std::mem::take(&mut self.reschedule);
                 }
-                Stop64::Budget => schedule = true,
+                Stop64::Budget | Stop64::Reschedule => schedule = true,
                 Stop64::Syscall(number) => {
                     let action = amd64::syscall(
                         &mut self.machine,

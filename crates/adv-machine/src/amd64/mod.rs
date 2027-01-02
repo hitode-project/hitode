@@ -53,30 +53,33 @@ impl Cpu64 for Amd64Cpu {
                         u64::try_from(ticks).unwrap_or(u64::MAX),
                     )
                 });
-                let mut exit = Exit64::Reschedule;
+                let mut exit = None;
                 for _ in 0..budget {
                     if let Some((budget, start, ticks)) = limit
                         && (budget.is_zero()
                             || adv_cpu::backend::host_ticks().wrapping_sub(start) >= ticks)
                     {
-                        exit = Exit64::BudgetExceeded {
+                        exit = Some(Exit64::BudgetExceeded {
                             rip: GuestVa(self.executor.state.rip),
                             budget,
-                        };
+                        });
                         break;
                     }
                     if self.host_interrupt_pending() {
-                        exit = Exit64::Interrupted {
+                        exit = Some(Exit64::Interrupted {
                             rip: GuestVa(self.executor.state.rip),
-                        };
+                        });
                         break;
                     }
                     if let Some(stop) = self.executor.step() {
-                        exit = stop;
+                        exit = Some(stop);
                         break;
                     }
                 }
-                exit
+                exit.unwrap_or_else(|| Exit64::BudgetExceeded {
+                    rip: GuestVa(self.executor.state.rip),
+                    budget: deadline.unwrap_or(Duration::ZERO),
+                })
             }
         };
         std::mem::swap(&mut self.executor.memory, memory);
@@ -92,6 +95,7 @@ pub enum Stop64 {
     Breakpoint,
     Fault(Fault),
     Budget,
+    Reschedule,
     Backend(Exit64),
 }
 
@@ -588,7 +592,8 @@ impl<C: Cpu64> Machine64<C> {
     fn stop(&mut self, exit: Exit64) -> Stop64 {
         match exit {
             Exit64::Syscall { .. } => Stop64::Syscall(self.state.regs[0] as u32),
-            Exit64::BudgetExceeded { .. } | Exit64::Reschedule => Stop64::Budget,
+            Exit64::BudgetExceeded { .. } => Stop64::Budget,
+            Exit64::Reschedule => Stop64::Reschedule,
             Exit64::Fault(fault) => {
                 use FaultKind64 as Kind;
                 let access = |address: GuestVa, access| {

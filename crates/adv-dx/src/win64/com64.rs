@@ -35,7 +35,6 @@ enum VtableKey {
 }
 
 struct MethodSlot {
-    module: String,
     name: String,
     entry: Option<Entry>,
 }
@@ -103,7 +102,6 @@ impl ComArena64 {
         }
         let entry = lookup(module, name);
         self.methods.push(MethodSlot {
-            module: key.0.clone(),
             name: key.1.clone(),
             entry,
         });
@@ -342,8 +340,9 @@ impl ComArena64 {
     }
 
     /// Decode the stub method that arrived at the gate, returning its
-    /// `(method_id, module, name, entry)`.
-    pub(crate) fn arrived(host: &mut dyn Host) -> Option<(u32, String, String, Option<Entry>)> {
+    /// `(method_id, Ok(entry))` without allocating on the resolved hot path, or
+    /// `(method_id, Err(message))` when the method has no 64-bit entry.
+    pub(crate) fn arrived(host: &mut dyn Host) -> Option<(u32, Result<Entry, String>)> {
         let parts = host.parts();
         if !Self::is_through_stub(parts.state) {
             return None;
@@ -351,7 +350,11 @@ impl ComArena64 {
         let id = std::mem::take(&mut parts.state.regs[Gpr::R11 as usize]) as u32;
         let arena = parts.ext.try_get::<Self>()?;
         let slot = arena.methods.get(id as usize)?;
-        Some((id, slot.module.clone(), slot.name.clone(), slot.entry))
+        let resolved = match slot.entry {
+            Some(entry) => Ok(entry),
+            None => Err(format!("{} has no 64-bit entry", slot.name)),
+        };
+        Some((id, resolved))
     }
 
     /// Look up a host COM method entry if `target` points directly at one of
