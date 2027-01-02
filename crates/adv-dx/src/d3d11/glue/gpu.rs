@@ -49,6 +49,11 @@ pub(super) struct Execution {
     pub(super) recording: Recording,
     active_queries: BTreeMap<(u64, u64), u32>,
     deferred_queries: BTreeMap<(u64, u64), queries::DeferredQuery>,
+    /// True when commands have been encoded onto `gpu` since the last submission boundary.
+    gpu_queued_since_submit: bool,
+    /// Shared completion fence for the most recent submission boundary, while no newer
+    /// GPU commands have been encoded since that submission.
+    last_completion: Option<Rc<queries::SharedCompletion>>,
     timestamp_disjoint: Option<(u64, bool)>,
     zero_constants: Option<UniformWindow>,
     readback_pool: Vec<Buffer>,
@@ -90,6 +95,8 @@ impl Execution {
             recording: Recording::new(verify_frames),
             active_queries: BTreeMap::new(),
             deferred_queries: BTreeMap::new(),
+            gpu_queued_since_submit: false,
+            last_completion: None,
             timestamp_disjoint: None,
             zero_constants: None,
             readback_pool: Vec::new(),
@@ -299,14 +306,41 @@ impl Execution {
         Ok(())
     }
 
+    fn note_gpu_queued(&mut self) {
+        self.gpu_queued_since_submit = true;
+        self.last_completion = None;
+    }
+
+    fn note_gpu_submitted(&mut self, completion: Option<Rc<queries::SharedCompletion>>) {
+        self.gpu_queued_since_submit = false;
+        self.recording.gpu_dirty = false;
+        self.last_completion = completion;
+    }
+
+    fn has_gpu_queued(&self) -> bool {
+        self.gpu_queued_since_submit || self.recording.gpu_dirty
+    }
+
+    fn last_or_submit_completion(&mut self) -> Result<Rc<queries::SharedCompletion>, Error> {
+        if !self.has_gpu_queued()
+            && let Some(completion) = &self.last_completion
+        {
+            return Ok(completion.clone());
+        }
+        let completion = Rc::new(queries::SharedCompletion::new(self.gpu.completion()?));
+        self.note_gpu_submitted(Some(completion.clone()));
+        Ok(completion)
+    }
+
     fn barrier(&mut self, reason: Boundary) -> Result<(), Error> {
         if matches!(reason, Boundary::Flush) {
             self.recording.submit(&mut self.gpu)?;
             self.mark_queries_queued();
             if self.has_queued_queries() {
                 self.submit_queued_queries()?;
-            } else {
+            } else if self.has_gpu_queued() {
                 self.gpu.flush()?;
+                self.note_gpu_submitted(None);
             }
             return Ok(());
         }
@@ -370,7 +404,7 @@ impl Execution {
         if any_unsubmitted {
             self.recording.submit(&mut self.gpu)?;
         }
-        let completion = Rc::new(queries::SharedCompletion::new(self.gpu.completion()?));
+        let completion = self.last_or_submit_completion()?;
         for state in self.deferred_queries.values_mut() {
             if matches!(
                 state,
@@ -391,7 +425,7 @@ impl Execution {
         {
             return Ok(());
         }
-        let completion = Rc::new(queries::SharedCompletion::new(self.gpu.completion()?));
+        let completion = self.last_or_submit_completion()?;
         for state in self.deferred_queries.values_mut() {
             if matches!(state, queries::DeferredQuery::Queued) {
                 *state = queries::DeferredQuery::Submitted(completion.clone());
@@ -454,6 +488,7 @@ pub(super) fn enqueue_event(ext: &mut Ext, event: u32) -> Result<(), Error> {
     execution.recording.submit(&mut execution.gpu)?;
     execution.mark_queries_queued();
     let completion = execution.gpu.completion_with_wake(execution.wake.clone())?;
+    execution.note_gpu_submitted(None);
     execution.events.push((event, completion));
     Ok(())
 }
@@ -638,6 +673,7 @@ pub(super) fn backing(
         };
         if let Some(transfer) = transfer {
             execution.gpu.transfer(transfer)?;
+            execution.note_gpu_queued();
         }
     }
     // Keep small index tables for vertex bounds. Index-only buffers cannot
@@ -1236,6 +1272,7 @@ pub(super) fn download(
             .completion()?
             .recv()
             .map_err(|_| Error::Device)?;
+        execution.note_gpu_submitted(None);
         execution.complete_queued_queries();
         #[cfg(feature = "d3d9-counters")]
         execution.gpu.count_readback(readback_bytes);
@@ -1337,6 +1374,7 @@ pub(super) fn staging_access(
             source: rb.transfer.clone(),
             destination: resource::region(image, texture, subresource),
         })?;
+        execution.note_gpu_queued();
         execution.recording.replaced(key.0);
         rb.image = StagingImage::UploadQueued;
         object.mapping().unwrap().staging_gpu_overwrite(subresource);
@@ -1441,6 +1479,7 @@ fn upload_shadow(
             _ => unreachable!(),
         };
         execution.gpu.transfer(transfer)?;
+        execution.note_gpu_queued();
     }
     shadow.noted(ext, resource, subresource, parts, MoveKind::Upload);
     Ok(())
@@ -1687,6 +1726,7 @@ impl Location {
         let execution = execution(env.ext)?;
         let wake = readback.as_ref().and_then(|_| execution.wake.clone());
         let completion = execution.gpu.completion_with_wake(wake)?;
+        execution.note_gpu_submitted(None);
         self.pending(env, Some(completion), readback);
         Ok(())
     }
@@ -2723,8 +2763,9 @@ pub(super) fn flush_shared(env: &mut ServiceEnv<'_>) -> Result<(), Error> {
     exec.mark_queries_queued();
     if exec.has_queued_queries() {
         exec.submit_queued_queries()?;
-    } else {
+    } else if exec.has_gpu_queued() {
         exec.gpu.flush()?;
+        exec.note_gpu_submitted(None);
     }
     Ok(())
 }
@@ -2965,6 +3006,9 @@ pub(super) fn present(
     } else {
         None
     };
+    if publish || submitted {
+        execution.note_gpu_submitted(None);
+    }
     execution.mark_queries_queued();
     if execution.has_queued_queries() {
         execution.submit_queued_queries().map_err(error)?;
@@ -3030,6 +3074,7 @@ pub(super) fn copy_capture(
         source: resource::region(&converted, texture, 0),
         destination: resource::region(image, texture, 0),
     })?;
+    execution.note_gpu_queued();
     location.written(env, &dest, true)
 }
 

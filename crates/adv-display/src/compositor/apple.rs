@@ -327,14 +327,20 @@ impl Compositor for LayerCompositor {
         }));
         let released_any = released.len() > before_released;
         // WindowServer provides no push notification when an IOSurface leaves
-        // scanout. While any committed retirement is still in use, schedule
-        // one coalesced adaptive wake (1 ms -> 2 ms -> 4 ms) so a blocked owner
-        // re-drains promptly; stop and reset as soon as retired surfaces clear.
-        if self.retired.iter().any(|(_, by, _, _)| *by <= committed) {
+        // scanout. When multiple committed surfaces are still held (pool
+        // pressure), recheck with fast adaptive backoff (1 ms -> 2 ms -> 4 ms);
+        // when only one surface is retiring in the triple-buffered pool, use a
+        // single 16 ms vsync-cadence recheck so steady 60 fps avoids timer churn.
+        let committed_in_use = self
+            .retired
+            .iter()
+            .filter(|(_, by, _, _)| *by <= committed)
+            .count();
+        if committed_in_use > 0 {
             if committed_advanced || released_any {
                 self.recheck_step = 0;
             }
-            self.schedule_recheck();
+            self.schedule_recheck(committed_in_use >= 2);
         } else {
             self.recheck_step = 0;
         }
@@ -350,15 +356,20 @@ fn recheck_delay_ns(step: u8) -> i64 {
 }
 
 impl LayerCompositor {
-    fn schedule_recheck(&mut self) {
+    fn schedule_recheck(&mut self, pressurized: bool) {
         let mut shared = self.shared.lock().unwrap();
         if shared.recheck_scheduled || shared.wake.is_none() {
             return;
         }
         shared.recheck_scheduled = true;
         drop(shared);
-        let delay_ns = recheck_delay_ns(self.recheck_step);
-        self.recheck_step = self.recheck_step.saturating_add(1).min(2);
+        let delay_ns = if pressurized {
+            let delay = recheck_delay_ns(self.recheck_step);
+            self.recheck_step = self.recheck_step.saturating_add(1).min(2);
+            delay
+        } else {
+            16_000_000
+        };
         let shared = Arc::downgrade(&self.shared);
         // Adaptive 1 ms -> 2 ms -> 4 ms recheck catches scanout release quickly
         // during 60 fps bursts without spinning, and stops once `is_in_use` clears.
@@ -409,6 +420,14 @@ impl Tree {
         mtm: MainThreadMarker,
         done: Box<dyn FnOnce() + Send>,
     ) {
+        if commit.contents.is_empty()
+            && self.background == Some(commit.background)
+            && self.placements == commit.placements
+            && self.scale == scale
+        {
+            done();
+            return;
+        }
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         if self.background != Some(commit.background) {

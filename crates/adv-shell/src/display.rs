@@ -49,13 +49,19 @@ impl Mailbox {
         }
     }
 }
+#[derive(Default)]
+struct FeedbackQueue {
+    items: VecDeque<Result<Feedback, String>>,
+    woken: bool,
+}
+
 pub(crate) struct Shared {
     settings: Mutex<Mailbox>,
     #[cfg(target_os = "macos")]
     pub(crate) damage_hud: display::DamageHud,
     /// Display refreshes the UI's frame clock counted.
     refreshes: AtomicU64,
-    feedback: Mutex<VecDeque<Result<Feedback, String>>>,
+    feedback: Mutex<FeedbackQueue>,
     wake: WakeEvent,
 }
 impl Shared {
@@ -95,17 +101,30 @@ impl Shared {
     }
 
     fn send(&self, value: Result<Feedback, String>) {
-        self.send_batch([value]);
+        self.send_batch_with_wake([value], true);
     }
 
+    #[cfg(test)]
     fn send_batch(&self, values: impl IntoIterator<Item = Result<Feedback, String>>) {
+        self.send_batch_with_wake(values, true);
+    }
+
+    fn send_batch_with_wake(
+        &self,
+        values: impl IntoIterator<Item = Result<Feedback, String>>,
+        wake_now: bool,
+    ) {
         let should_wake = {
             let mut q = self.feedback.lock().unwrap();
-            let was_empty = q.is_empty();
             for value in values {
-                Self::push_coalesced(&mut q, value);
+                Self::push_coalesced(&mut q.items, value);
             }
-            was_empty && !q.is_empty()
+            if wake_now && !q.woken && !q.items.is_empty() {
+                q.woken = true;
+                true
+            } else {
+                false
+            }
         };
         if should_wake {
             self.wake.signal();
@@ -196,7 +215,12 @@ impl Ui {
         m.poke();
     }
     pub(crate) fn poll(&mut self) -> Result<Option<Feedback>, String> {
-        self.shared.feedback.lock().unwrap().pop_front().transpose()
+        let mut q = self.shared.feedback.lock().unwrap();
+        let item = q.items.pop_front();
+        if q.items.is_empty() {
+            q.woken = false;
+        }
+        item.transpose()
     }
     #[cfg(target_os = "android")]
     pub unsafe fn replace_window(
@@ -247,6 +271,8 @@ struct Presenter {
     reported: Option<(u64, u64, bool, bool, bool)>,
     /// Presents the UI has been told of.
     attached: u64,
+    /// Refresh count observed at the last `Feedback::Attached` emission.
+    last_attached_refresh: u64,
     /// The refresh count at which a pending-frame clock request was last sent.
     pending_refresh: Option<u64>,
     pipeline_cache: Option<(Arc<adv_gpu::pipeline::PipelineCache>, std::path::PathBuf)>,
@@ -398,7 +424,7 @@ pub(crate) fn channel_with_cache(
             wake: None,
         }),
         refreshes: AtomicU64::new(0),
-        feedback: Mutex::new(VecDeque::new()),
+        feedback: Mutex::new(FeedbackQueue::default()),
         wake,
     });
     Ok((
@@ -410,6 +436,7 @@ pub(crate) fn channel_with_cache(
                 shared: shared.clone(),
                 reported: None,
                 attached: 0,
+                last_attached_refresh: 0,
                 pending_refresh: None,
                 pipeline_cache: cache_path.map(|path| (cache, path)),
             },
@@ -654,16 +681,22 @@ impl Presenter {
         let refresh = self.shared.refreshes.load(Ordering::Relaxed);
         let needs_refresh = self.display.needs_refresh();
         let notify_pending = needs_refresh && self.pending_refresh != Some(refresh);
+        let mut defer_wake_for_latch = false;
         if presents != self.attached || notify_pending {
+            let clock_running =
+                !notify_pending && self.attached > 0 && refresh > self.last_attached_refresh;
             self.attached = presents;
+            self.last_attached_refresh = refresh;
             self.pending_refresh = needs_refresh.then_some(refresh);
             batch[count] = Some(Ok(Feedback::Attached));
             count += 1;
+            defer_wake_for_latch = clock_running;
         } else if !needs_refresh {
             self.pending_refresh = None;
         }
         let publication = self.display.take_publication();
         if let Some(p) = publication {
+            defer_wake_for_latch = false;
             let record = self.display.recorder().get(p.presentation).unwrap();
             let totals = self.display.totals();
             let stats = statistics(record, totals, self.display.origin());
@@ -723,8 +756,10 @@ impl Presenter {
             }
         }
         if count != 0 {
-            self.shared
-                .send_batch(batch.into_iter().take(count).flatten());
+            self.shared.send_batch_with_wake(
+                batch.into_iter().take(count).flatten(),
+                !defer_wake_for_latch,
+            );
         }
     }
 }
@@ -873,7 +908,7 @@ mod tests {
                 wake: None,
             }),
             refreshes: AtomicU64::new(0),
-            feedback: Mutex::new(VecDeque::new()),
+            feedback: Mutex::new(FeedbackQueue::default()),
             wake: WakeEvent::new().unwrap(),
         })
     }
@@ -1259,6 +1294,36 @@ mod tests {
             }
             _ => panic!("expected Presented superseding trailing Statistics"),
         }
+        assert!(ui.poll().unwrap().is_none());
+
+        // Deferred Attached queues without waking, then Presented wakes once for both.
+        shared.send_batch_with_wake(
+            [Ok(Feedback::Attached), Ok(Feedback::Statistics(stats1))],
+            false,
+        );
+        assert!(!shared.wake.wait(Some(Duration::ZERO)).unwrap());
+        shared.send_batch_with_wake(
+            [Ok(Feedback::Presented(Presented {
+                serial: 4,
+                canvas: (320, 240),
+                placement: Placement {
+                    rectangle: [0., 0., 320., 240.],
+                    nearest: false,
+                },
+                windows: Arc::from([]),
+                cursor_regions: Arc::from([]),
+                elapsed: Duration::from_micros(10),
+                at: Instant::now(),
+                stats: stats2,
+            }))],
+            true,
+        );
+        assert!(shared.wake.wait(Some(Duration::ZERO)).unwrap());
+        assert!(matches!(ui.poll().unwrap(), Some(Feedback::Attached)));
+        assert!(matches!(
+            ui.poll().unwrap(),
+            Some(Feedback::Presented(p)) if p.serial == 4
+        ));
         assert!(ui.poll().unwrap().is_none());
     }
 

@@ -57,6 +57,7 @@ impl Device {
                 default_depth,
                 pipelines: Mutex::new(pipeline::Pipelines::default()),
                 resolve_pool: Mutex::new(encode::ResolveScratchPool::default()),
+                occlusion_queries: AtomicBool::new(false),
             })),
         };
         let queue = crate::Queue {
@@ -90,13 +91,19 @@ impl Queue {
             .raw
             .commandBuffer()
             .expect("Metal command buffer allocation");
-        command.setLabel(Some(&NSString::from_str(label)));
+        set_label(label, |ns| command.setLabel(Some(ns)));
         let bindings = self.bindings.take().unwrap_or_else(encode::Bindings::new);
         let vertex_bindings = self.vertex_bindings.take();
         let visibility = if self
-            .visibility_pool
-            .front()
-            .is_some_and(|(token, _)| *token <= self.event.signaledValue())
+            .device
+            .inner
+            .0
+            .occlusion_queries
+            .load(Ordering::Acquire)
+            && self
+                .visibility_pool
+                .front()
+                .is_some_and(|(token, _)| *token <= self.event.signaledValue())
         {
             self.visibility_pool.pop_front().map(|(_, buf)| buf)
         } else {
@@ -309,14 +316,17 @@ impl Device {
             QueryKind::PipelineStatistics => {
                 return Err(Error::Unavailable("pipeline statistics queries".into()));
             }
-            QueryKind::Occlusion => QueryData::Occlusion(
-                self.new_buffer(
-                    count as usize * 8,
-                    MTLResourceOptions::StorageModePrivate
-                        | MTLResourceOptions::HazardTrackingModeTracked,
+            QueryKind::Occlusion => {
+                self.0.occlusion_queries.store(true, Ordering::Release);
+                QueryData::Occlusion(
+                    self.new_buffer(
+                        count as usize * 8,
+                        MTLResourceOptions::StorageModePrivate
+                            | MTLResourceOptions::HazardTrackingModeTracked,
+                    )
+                    .ok_or(Error::OutOfMemory(None))?,
                 )
-                .ok_or(Error::OutOfMemory(None))?,
-            ),
+            }
             QueryKind::Timestamp => {
                 if !self.caps().features.contains(Features::TIMESTAMPS) {
                     return Err(Error::Invalid(

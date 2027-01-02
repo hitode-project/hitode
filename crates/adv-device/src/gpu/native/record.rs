@@ -452,6 +452,8 @@ pub(super) struct WorkerShared {
     queued_cmds: AtomicUsize,
     queued_bytes: AtomicUsize,
     in_flight_frames: AtomicUsize,
+    cmd_backpressure: AtomicBool,
+    present_backpressure: AtomicBool,
     owner_closed: AtomicBool,
     wakes: Mutex<Vec<(u64, Arc<adv_sync::WakeEvent>)>>,
     #[cfg(test)]
@@ -467,6 +469,8 @@ impl WorkerShared {
             queued_cmds: AtomicUsize::new(0),
             queued_bytes: AtomicUsize::new(0),
             in_flight_frames: AtomicUsize::new(0),
+            cmd_backpressure: AtomicBool::new(false),
+            present_backpressure: AtomicBool::new(false),
             owner_closed: AtomicBool::new(false),
             wakes: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -475,14 +479,16 @@ impl WorkerShared {
     }
 
     pub(super) fn retire_frame(&self) {
-        self.in_flight_frames.fetch_sub(1, Ordering::AcqRel);
+        self.in_flight_frames.fetch_sub(1, Ordering::SeqCst);
         {
             let q = self.queue.lock().unwrap();
             if q.space_waiters > 0 {
                 self.space_cv.notify_all();
             }
         }
-        self.signal_wake();
+        if self.present_backpressure.swap(false, Ordering::SeqCst) {
+            self.signal_wake();
+        }
     }
 
     pub(super) fn close_owner(&self) {
@@ -656,6 +662,11 @@ impl WorkerHandle {
             return Ok(());
         }
         if nonblocking {
+            self.shared.cmd_backpressure.store(true, Ordering::SeqCst);
+            if within_budget() {
+                self.shared.cmd_backpressure.store(false, Ordering::Relaxed);
+                return Ok(());
+            }
             if self.shared.queue.lock().unwrap().closed {
                 return Err(Error::Device("adv-gfx-worker stopped".into()));
             }
@@ -689,6 +700,15 @@ impl WorkerHandle {
             return Ok(());
         }
         if nonblocking {
+            self.shared
+                .present_backpressure
+                .store(true, Ordering::SeqCst);
+            if self.shared.in_flight_frames.load(Ordering::SeqCst) < limit {
+                self.shared
+                    .present_backpressure
+                    .store(false, Ordering::Relaxed);
+                return Ok(());
+            }
             if self.shared.queue.lock().unwrap().closed {
                 return Err(Error::Device("adv-gfx-worker stopped".into()));
             }
@@ -935,7 +955,6 @@ fn worker_loop(
                 shared.space_cv.notify_all();
             }
         }
-        shared.signal_wake();
     }
     // Drop facades (flushing pipeline disk archives) before Producer closes.
     state.facades.clear();
@@ -953,20 +972,26 @@ impl WorkerState {
         let cmds = std::mem::take(&mut self.pending_cmds);
         let bytes = std::mem::take(&mut self.pending_bytes);
         if cmds > 0 {
-            self.shared.queued_cmds.fetch_sub(cmds, Ordering::AcqRel);
+            self.shared.queued_cmds.fetch_sub(cmds, Ordering::SeqCst);
         }
         if bytes > 0 {
-            self.shared.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
         }
         if cmds > 0 || bytes > 0 {
-            let q = self.shared.queue.lock().unwrap();
-            if q.space_waiters > 0 {
-                self.shared.space_cv.notify_all();
+            {
+                let q = self.shared.queue.lock().unwrap();
+                if q.space_waiters > 0 {
+                    self.shared.space_cv.notify_all();
+                }
+            }
+            if self.shared.cmd_backpressure.swap(false, Ordering::SeqCst) {
+                self.shared.signal_wake();
             }
         }
     }
 
     fn process_batch(&mut self, batch: &mut Vec<WorkerItemEntry>) {
+        let mut failed = false;
         for entry in batch.drain(..) {
             self.pending_cmds += 1;
             self.pending_bytes += entry.bytes;
@@ -976,10 +1001,14 @@ impl WorkerState {
                 let mut slot = state.failure.lock().unwrap();
                 if slot.is_none() {
                     *slot = Some(error);
+                    failed = true;
                 }
             }
         }
         self.release_queued();
+        if failed {
+            self.shared.signal_wake();
+        }
     }
 
     fn execute(&mut self, item: WorkerItem) -> Result<(), (u64, Error)> {
@@ -4600,6 +4629,24 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             release_tx.send(()).unwrap();
         }
         gpu.admit_present().unwrap();
+        gpu.set_wake(None);
+    }
+
+    // spec: GFX-REC-1
+    #[test]
+    fn worker_batches_do_not_signal_wake_without_backpressure() {
+        let mut gpu = executor();
+        let wake = Arc::new(adv_sync::WakeEvent::new().unwrap());
+        gpu.set_wake(Some(wake.clone()));
+        let target = gpu.target(2, 2, false).unwrap();
+        let _ = wake.wait(Some(std::time::Duration::ZERO));
+        let gen_before = wake.generation();
+        for _ in 0..(WORKER_BATCH * 3) {
+            gpu.clear(&target, Some([0., 0., 0., 1.]), None).unwrap();
+        }
+        gpu.drain_worker();
+        assert_eq!(wake.generation(), gen_before);
+        assert!(!wake.wait(Some(std::time::Duration::ZERO)).unwrap());
         gpu.set_wake(None);
     }
 

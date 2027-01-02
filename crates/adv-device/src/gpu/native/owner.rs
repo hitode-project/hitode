@@ -389,7 +389,7 @@ impl State {
         self.poll(consumer)
     }
     fn try_modern_batch(&mut self, consumer: &Consumer) -> bool {
-        const MAX_PENDING_TRANSFERS: usize = 32;
+        const MAX_PENDING_TRANSFERS: usize = 128;
         let (chunk, at) = self.cursor;
         let is_clear = |cmd: &Command| {
             matches!(
@@ -408,6 +408,8 @@ impl State {
                 modern::ModernTransfer::Upload { .. }
                     | modern::ModernTransfer::UploadStaged { .. }
                     | modern::ModernTransfer::UploadDepthStencil { .. }
+                    | modern::ModernTransfer::CopyImage { .. }
+                    | modern::ModernTransfer::CopyImageBits { .. }
                     | modern::ModernTransfer::CopyBuffer { .. }
                     | modern::ModernTransfer::CopyBufferWindow { .. }
                     | modern::ModernTransfer::FillBuffer { .. }
@@ -428,19 +430,20 @@ impl State {
             (c, i)
         };
         let mut scan = step_next(&self.chunks, self.cursor);
-        let mut clear_locations = smallvec::SmallVec::<[(usize, usize); 8]>::new();
-        let mut hoisted_transfers = smallvec::SmallVec::<[(usize, usize); 16]>::new();
+        let mut leading_ops = smallvec::SmallVec::<[(usize, usize); 16]>::new();
+        let mut any_leading_clear = false;
         while scan.0 < self.chunks.len() {
             let cmd = &self.chunks[scan.0].commands[scan.1];
-            if is_clear(cmd) {
-                clear_locations.push(scan);
+            if is_clear(cmd) && leading_ops.len() < MAX_PENDING_TRANSFERS {
+                any_leading_clear = true;
+                leading_ops.push(scan);
                 scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
-            } else if !clear_locations.is_empty()
-                && hoisted_transfers.len() < MAX_PENDING_TRANSFERS
+            } else if any_leading_clear
+                && leading_ops.len() < MAX_PENDING_TRANSFERS
                 && let Command::ModernTransfer(transfer) = cmd
                 && is_hoistable(transfer)
             {
-                hoisted_transfers.push(scan);
+                leading_ops.push(scan);
                 scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
             } else {
                 break;
@@ -481,6 +484,26 @@ impl State {
                             render.reads_image(dst_id)
                         })
                 }
+                CopyImage {
+                    source,
+                    destination,
+                }
+                | CopyImageBits {
+                    source,
+                    destination,
+                    ..
+                } => {
+                    let src_id = source.image.id();
+                    let dst_id = destination.image.id();
+                    !touches_attachment(first_draw, src_id)
+                        && !touches_attachment(first_draw, dst_id)
+                        && !prior_draws.iter().any(|&(ci, idx)| {
+                            let Command::DrawModern(render, _) = &chunks[ci].commands[idx] else {
+                                unreachable!()
+                            };
+                            render.reads_image(dst_id)
+                        })
+                }
                 CopyBuffer {
                     source,
                     destination,
@@ -514,21 +537,30 @@ impl State {
                 _ => false,
             }
         };
-        for &(ci, idx) in &hoisted_transfers {
-            let Command::ModernTransfer(transfer) = &self.chunks[ci].commands[idx] else {
-                unreachable!()
-            };
-            if !transfer_safe(transfer, &first.draw, &self.chunks, &[]) {
-                return false;
-            }
-        }
         let mut clears = pass::ModernClears::default();
-        for &(ci, idx) in &clear_locations {
+        let mut fused_clears = false;
+        let mut hoisted_transfers = smallvec::SmallVec::<[(usize, usize); 16]>::new();
+        for &(ci, idx) in &leading_ops {
             let Command::ModernTransfer(transfer) = &self.chunks[ci].commands[idx] else {
                 unreachable!()
             };
-            if !clears.try_fuse(&first.draw, transfer) {
-                return false;
+            match &**transfer {
+                modern::ModernTransfer::ClearColor { view, .. }
+                | modern::ModernTransfer::ClearDepth { view, .. } => {
+                    if clears.try_fuse(&first.draw, transfer) {
+                        fused_clears = true;
+                    } else if !touches_attachment(&first.draw, view.image().id()) {
+                        hoisted_transfers.push((ci, idx));
+                    } else {
+                        return false;
+                    }
+                }
+                _ => {
+                    if !transfer_safe(transfer, &first.draw, &self.chunks, &[]) {
+                        return false;
+                    }
+                    hoisted_transfers.push((ci, idx));
+                }
             }
         }
         let mut draw_locations = smallvec::SmallVec::<[(usize, usize); 32]>::new();
@@ -560,12 +592,20 @@ impl State {
                 _ => break,
             }
         }
-        if clear_locations.is_empty() && draw_locations.len() <= 1 {
+        if !fused_clears && draw_locations.len() <= 1 {
             return false;
         }
+        let batch_depth_read_only = first.draw.depth.as_ref().map(|_| {
+            draw_locations.iter().all(|&(ci, idx)| {
+                let Command::DrawModern(render, _) = &self.chunks[ci].commands[idx] else {
+                    unreachable!()
+                };
+                render.draw.depth.as_ref().is_some_and(|d| d.read_only)
+            })
+        });
         #[cfg(test)]
         self.modern_passes
-            .push((draw_locations.len(), !clear_locations.is_empty()));
+            .push((draw_locations.len(), fused_clears));
         for &(ci, idx) in &hoisted_transfers {
             let Command::ModernTransfer(transfer) =
                 std::mem::replace(&mut self.chunks[ci].commands[idx], Command::Submit)
@@ -587,6 +627,8 @@ impl State {
             first_pipeline,
             (true, true),
             Some(&clears),
+            batch_depth_read_only,
+            false,
         );
         for &(ci, idx) in &draw_locations {
             let Command::DrawModern(render, pipeline) = &self.chunks[ci].commands[idx] else {
@@ -995,7 +1037,7 @@ impl State {
                 } else {
                     self.last_submitted
                 };
-                if token > Token(0) {
+                if token > self.completed {
                     // A producer waiting for a software slot may have no more
                     // commands to publish until this boundary retires.
                     self.queue
@@ -1445,12 +1487,14 @@ fn begin_modern_pass<'a>(
     pipeline: &adv_gpu::RenderPipeline,
     chunk: (bool, bool),
     clears: Option<&pass::ModernClears>,
+    depth_read_only: Option<bool>,
+    occlusion: bool,
 ) -> adv_gpu::RenderPass<'a> {
-    let desc = pass::modern_attachments(draw, chunk, clears);
+    let desc = pass::modern_attachments(draw, chunk, clears, depth_read_only);
     let slots = draw
         .color_slots
         .unwrap_or_else(|| ((1u16 << desc.colors.len()) - 1) as u8);
-    encoder.render_pass_for_pipeline(&desc, slots, pipeline)
+    encoder.render_pass_for_pipeline_with_occlusion(&desc, slots, pipeline, occlusion)
 }
 
 pub(super) fn draw_modern_pass(
@@ -1465,7 +1509,15 @@ pub(super) fn draw_modern_pass(
     for alias in aliases() {
         alias.copy(encoder, false);
     }
-    let mut pass = begin_modern_pass(encoder, draw, pipeline, chunk, None);
+    let mut pass = begin_modern_pass(
+        encoder,
+        draw,
+        pipeline,
+        chunk,
+        None,
+        None,
+        draw.occlusion.is_some(),
+    );
     encode_modern_draw(
         &mut pass,
         (draw, pipeline),

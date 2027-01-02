@@ -132,6 +132,7 @@ pub(in crate::d3d11::glue) fn end_query_args(
             Kind::Timestamp if has_timestamps => {
                 let slot = query_slot(&execution.gpu, QueryKind::Timestamp, 2)?;
                 execution.gpu.timestamp(slot.clone())?;
+                execution.note_gpu_queued();
                 active.slots.push(QuerySlot { index: 1, ..slot });
             }
             Kind::Event => active.counters[0] = 1,
@@ -205,6 +206,7 @@ pub(in crate::d3d11::glue) fn end_query_args(
                         &bindings,
                         DispatchArguments::Direct([1, 1, 1]),
                     )?;
+                    execution.note_gpu_queued();
                 }
             }
             active.samples.push((result.clone(), Sample::Predicate));
@@ -263,6 +265,7 @@ pub(in crate::d3d11::glue) fn end_query_args(
                     &bindings,
                     DispatchArguments::Direct([1, 1, 1]),
                 )?;
+                execution.note_gpu_queued();
             }
             active.samples.push((result.clone(), Sample::Predicate));
             Some(result)
@@ -300,6 +303,7 @@ pub(in crate::d3d11::glue) fn end_query_args(
                 })?;
                 offset += source.range.end - source.range.start;
             }
+            execution.note_gpu_queued();
             Some(buffer)
         };
         #[cfg(feature = "d3d9-counters")]
@@ -308,6 +312,12 @@ pub(in crate::d3d11::glue) fn end_query_args(
         }
         let deferred = if needs_barrier || buffer.is_some() {
             DeferredQuery::Queued
+        } else if !execution.recording.has_unsubmitted() {
+            if !execution.has_gpu_queued() {
+                DeferredQuery::Submitted(execution.last_or_submit_completion()?)
+            } else {
+                DeferredQuery::Queued
+            }
         } else {
             DeferredQuery::Unsubmitted
         };

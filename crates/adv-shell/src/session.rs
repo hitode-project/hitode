@@ -170,6 +170,8 @@ struct Driver {
     on_finished: RefCell<Option<OnFinished>>,
     #[cfg(target_os = "macos")]
     timer: RefCell<Option<CFRetained<CFRunLoopTimer>>>,
+    #[cfg(target_os = "macos")]
+    timer_armed: std::cell::Cell<bool>,
     wake: WakeEvent,
     /// Guest menus and dialogs; borrowed across a nested popup loop.
     #[cfg(target_os = "macos")]
@@ -454,6 +456,8 @@ impl Session {
             on_finished: RefCell::new(Some(on_finished)),
             #[cfg(target_os = "macos")]
             timer: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            timer_armed: std::cell::Cell::new(false),
             #[cfg(target_os = "macos")]
             projection: RefCell::new(Some(projection)),
             #[cfg(target_os = "macos")]
@@ -1018,14 +1022,21 @@ impl Driver {
             }
         }
         #[cfg(target_os = "macos")]
-        if let Some(timer) = self.timer.borrow().as_ref()
-            && timer.is_valid()
-        {
-            let date = next.map_or(f64::MAX, |next| {
-                CFAbsoluteTimeGetCurrent()
-                    + next.saturating_duration_since(Instant::now()).as_secs_f64()
-            });
-            timer.set_next_fire_date(date);
+        if let Some(timer) = self.timer.borrow().as_ref() {
+            match next {
+                Some(next) => {
+                    if timer.is_valid() {
+                        let date = CFAbsoluteTimeGetCurrent()
+                            + next.saturating_duration_since(Instant::now()).as_secs_f64();
+                        timer.set_next_fire_date(date);
+                        self.timer_armed.set(true);
+                    }
+                }
+                None if self.timer_armed.replace(false) && timer.is_valid() => {
+                    timer.set_next_fire_date(f64::MAX);
+                }
+                None => {}
+            }
         }
     }
 }

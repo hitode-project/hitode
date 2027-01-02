@@ -363,7 +363,11 @@ pub(super) fn modern_draws_compatible(
         && match (&draw.depth, &other.depth) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                a.read_only == b.read_only
+                let read_only_ok = a.read_only == b.read_only
+                    || (cfg!(target_vendor = "apple")
+                        && !first.reads_image(a.view.image().id())
+                        && !next.reads_image(b.view.image().id()));
+                read_only_ok
                     && a.depth == b.depth
                     && a.stencil == b.stencil
                     && a.view.same_view(&b.view)
@@ -399,6 +403,7 @@ pub(super) fn modern_attachments<'a>(
     draw: &'a super::modern::ModernDraw,
     chunk: (bool, bool),
     clears: Option<&ModernClears>,
+    depth_read_only: Option<bool>,
 ) -> adv_gpu::encode::RenderPassDesc<'a> {
     use adv_gpu::encode::{ColorAttachment, DepthAttachment, RenderPassDesc};
     fn chunk_access<T: PartialEq>(
@@ -444,7 +449,7 @@ pub(super) fn modern_attachments<'a>(
                 view: &depth.view,
                 depth: chunk_access(depth_load, depth.depth.1, chunk),
                 stencil: chunk_access(stencil_load, depth.stencil.1, chunk),
-                read_only: depth.read_only,
+                read_only: depth_read_only.unwrap_or(depth.read_only),
             }
         }),
         area: draw.area,

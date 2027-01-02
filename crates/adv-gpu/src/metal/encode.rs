@@ -219,6 +219,16 @@ impl Encoder {
         desc: &RenderPassDesc<'_>,
         slots: u8,
     ) -> crate::RenderPass<'e> {
+        let occlusion = self.device.0.occlusion_queries.load(Ordering::Acquire);
+        self.render_pass_with_occlusion(desc, slots, occlusion)
+    }
+    pub(crate) fn render_pass_with_occlusion<'e>(
+        &'e mut self,
+        desc: &RenderPassDesc<'_>,
+        slots: u8,
+        occlusion: bool,
+    ) -> crate::RenderPass<'e> {
+        let needs_visibility = occlusion && self.device.0.occlusion_queries.load(Ordering::Acquire);
         let d = MTLRenderPassDescriptor::new();
         let mut size = desc
             .colors
@@ -352,7 +362,7 @@ impl Encoder {
         d.setRenderTargetHeight(size.height as usize);
         // Counting results accumulate; reuse the slots only after the previous
         // pass copied its results out, with tracked hazards ordering the reset.
-        if self.visibility_offset != 0 {
+        if needs_visibility && self.visibility_offset != 0 {
             let offset = self.visibility_offset;
             let visibility = self.visibility.as_ref().unwrap().clone();
             self.blit()
@@ -360,17 +370,19 @@ impl Encoder {
             self.visibility_offset = 0;
         }
         self.finish_blit();
-        // A pass can begin an occlusion query created after it opens.
-        let visibility = self.visibility.get_or_insert_with(|| {
-            self.device
-                .new_buffer(
-                    65536,
-                    MTLResourceOptions::StorageModeShared
-                        | MTLResourceOptions::HazardTrackingModeTracked,
-                )
-                .expect("Metal visibility buffer")
-        });
-        d.setVisibilityResultBuffer(Some(visibility));
+        // Attach Metal visibility buffer only for passes that can issue occlusion queries.
+        if needs_visibility {
+            let visibility = self.visibility.get_or_insert_with(|| {
+                self.device
+                    .new_buffer(
+                        65536,
+                        MTLResourceOptions::StorageModeShared
+                            | MTLResourceOptions::HazardTrackingModeTracked,
+                    )
+                    .expect("Metal visibility buffer")
+            });
+            d.setVisibilityResultBuffer(Some(visibility));
+        }
         if let Some((set, first)) = desc.timestamps
             && let QueryData::Timestamp { raw, .. } = &*set.inner.0
         {
@@ -387,7 +399,7 @@ impl Encoder {
             .command
             .renderCommandEncoderWithDescriptor(&d)
             .expect("Metal render encoder");
-        raw.setLabel(Some(&NSString::from_str(desc.label)));
+        set_label(desc.label, |ns| raw.setLabel(Some(ns)));
         let viewport = [0.0, 0.0, size.width as f32, size.height as f32, 0.0, 1.0];
         raw.setViewport(MTLViewport {
             originX: 0.0,
@@ -442,7 +454,7 @@ impl Encoder {
             .command
             .computeCommandEncoderWithDescriptor(&d)
             .expect("Metal compute encoder");
-        raw.setLabel(Some(&NSString::from_str(desc.label)));
+        set_label(desc.label, |ns| raw.setLabel(Some(ns)));
         crate::ComputePass {
             inner: ComputePass {
                 pipeline: None,
@@ -870,6 +882,9 @@ impl RenderPass<'_> {
         }
         self.raster = new;
         self.encoder.bindings.as_mut().unwrap().sizes_dirty |= p.sizes.iter().any(Option::is_some);
+        if let Some(vertex) = &mut self.vertex_bindings {
+            vertex.sizes_dirty |= p.sizes[0].is_some();
+        }
         self.pipeline = Some(p.clone());
     }
     pub(crate) fn bind(&mut self, slot: u32, resource: Bind<'_>) {
@@ -889,10 +904,13 @@ impl RenderPass<'_> {
         };
         let slot = crate::shader::compile::stage_slot(crate::pipeline::Stages::VERTEX, group, slot);
         let vertex = self.vertex_bindings.get_or_insert_with(|| {
-            self.encoder
+            let mut bindings = self
+                .encoder
                 .vertex_bindings
                 .take()
-                .unwrap_or_else(Bindings::new)
+                .unwrap_or_else(Bindings::new);
+            bindings.sizes_dirty = true;
+            bindings
         });
         if let Some(remap) = self.pipeline.as_ref().and_then(|p| p.remap[0].as_deref()) {
             vertex.bind_remapped(&remap.layout, slot, resource);
@@ -911,7 +929,13 @@ impl RenderPass<'_> {
         let raw = &*self.raw;
         let table = |stage: usize| p.sizes[stage].as_deref().filter(|_| sizes);
         if let Some(vertex) = &mut self.vertex_bindings {
-            vertex.flush(0, p.used[0], p.sizes[0].as_deref(), &Vertex(raw));
+            let vertex_sizes = std::mem::take(&mut vertex.sizes_dirty);
+            vertex.flush(
+                0,
+                p.used[0],
+                p.sizes[0].as_deref().filter(|_| vertex_sizes),
+                &Vertex(raw),
+            );
             if let Some(remap) = p.remap[0].as_deref() {
                 vertex.flush_remapped(0, remap, &self.encoder.device, &Vertex(raw))?;
             }

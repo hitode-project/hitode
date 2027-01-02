@@ -114,6 +114,35 @@ fn settle(result: Result<ServiceOutcome, Error>) -> ServiceOutcome {
     result.unwrap_or_else(|error| ServiceOutcome::Return(error.hresult()))
 }
 
+fn apply_ref_changes(
+    env: &mut ServiceEnv<'_>,
+    context: u32,
+    is_deferred: bool,
+    changes: impl IntoIterator<Item = (u32, u32)>,
+) -> ServiceOutcome {
+    let table = table(env);
+    let mut released = Release::default();
+    let result = (|| {
+        #[cfg(not(feature = "gpu"))]
+        let _ = (context, is_deferred);
+        for (old, new) in changes {
+            if old != new {
+                if new != 0 {
+                    table.retain_bound(&mut env.services.objects, new)?;
+                    #[cfg(feature = "gpu")]
+                    if is_deferred {
+                        deferred::retain_binding(env, context, new)?;
+                    }
+                }
+                table.drop_binding(&mut env.services.objects, old, &mut released);
+            }
+        }
+        Ok(())
+    })();
+    released.references = result.map_or_else(Error::hresult, |()| 0);
+    retire(env, released)
+}
+
 fn replace(
     env: &mut ServiceEnv<'_>,
     context: u32,
@@ -579,12 +608,11 @@ fn as_view_with(
     if pointer == 0 {
         return None;
     }
-    let object = table.get(objects, pointer)?;
+    let (pointer, object) = table.canonical_object(objects, pointer)?;
     if object.device() != Some(device) {
         return None;
     }
     let (resource, desc) = object.view()?;
-    let pointer = table.canonical(objects, pointer)?;
     Some(BoundView {
         pointer,
         resource,
@@ -608,10 +636,18 @@ pub fn set_srvs(
         }
         let table = table(env);
         let mut pending = smallvec::SmallVec::<[(ViewSlot, Option<BoundView>); 16]>::new();
-        {
+        let is_deferred = {
             let objects = &env.services.objects;
             let ctx = table.get(objects, context).ok_or(Error::InvalidArgument)?;
             let device = ctx.device().ok_or(Error::InvalidArgument)?;
+            #[cfg(feature = "gpu")]
+            let is_deferred = ctx
+                .context_data()
+                .ok_or(Error::InvalidArgument)?
+                .deferred
+                .is_some();
+            #[cfg(not(feature = "gpu"))]
+            let is_deferred = false;
             let current_srvs = &ctx.context().ok_or(Error::InvalidArgument)?.groups().stages
                 [stage as usize]
                 .srvs()[first..first + pointers.len()];
@@ -648,7 +684,8 @@ pub fn set_srvs(
                     }
                 }
             }
-        }
+            is_deferred
+        };
         if pending.is_empty() {
             return Ok(ServiceOutcome::Return(0));
         }
@@ -667,7 +704,7 @@ pub fn set_srvs(
         if changes.is_empty() {
             return Ok(ServiceOutcome::Return(0));
         }
-        Ok(replace(env, context, changes, |_| ()))
+        Ok(apply_ref_changes(env, context, is_deferred, changes))
     })())
 }
 
@@ -680,10 +717,18 @@ pub fn bind_views(
     settle((|| {
         let table = table(env);
         let mut pending = smallvec::SmallVec::<[(ViewSlot, Option<BoundView>); 16]>::new();
-        {
+        let is_deferred = {
             let objects = &env.services.objects;
             let ctx = table.get(objects, context).ok_or(Error::InvalidArgument)?;
             let device = ctx.device().ok_or(Error::InvalidArgument)?;
+            #[cfg(feature = "gpu")]
+            let is_deferred = ctx
+                .context_data()
+                .ok_or(Error::InvalidArgument)?
+                .deferred
+                .is_some();
+            #[cfg(not(feature = "gpu"))]
+            let is_deferred = false;
             let groups = ctx.context().ok_or(Error::InvalidArgument)?.groups();
             let mut any_writable_earlier = false;
             for &(slot, pointer) in binds {
@@ -714,7 +759,8 @@ pub fn bind_views(
                 }
                 pending.push((slot, view));
             }
-        }
+            is_deferred
+        };
         if pending.is_empty() {
             return Ok(ServiceOutcome::Return(0));
         }
@@ -733,7 +779,7 @@ pub fn bind_views(
         if changes.is_empty() {
             return Ok(ServiceOutcome::Return(0));
         }
-        Ok(replace(env, context, changes, |_| ()))
+        Ok(apply_ref_changes(env, context, is_deferred, changes))
     })())
 }
 

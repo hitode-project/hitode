@@ -3033,6 +3033,7 @@ fn read_indirect_draw(
         offset: 0,
     })?;
     exec.gpu.completion()?.recv().map_err(|_| Error::Device)?;
+    exec.note_gpu_submitted(None);
     exec.complete_queued_queries();
     #[cfg(feature = "d3d9-counters")]
     exec.recording
