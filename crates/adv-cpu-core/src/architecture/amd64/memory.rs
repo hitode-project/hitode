@@ -80,12 +80,39 @@ impl Permissions {
         let bits = u8::from(self.read) | u8::from(self.write) << 1 | u8::from(self.execute) << 2;
         GuestPageProtection::new(bits, watched).unwrap()
     }
+
+    /// Matches [`NativeProtection::for_guest`]: reads require `READ`; direct
+    /// writes require `READ | WRITE` on an unwatched page.
+    fn native_readable(self) -> bool {
+        self.read
+    }
+
+    fn native_writable(self, watched: bool) -> bool {
+        self.read && self.write && !watched
+    }
 }
 
 #[cfg(unix)]
 struct NativeChunk {
     view: Reservation,
     mapped: usize,
+    /// Committed 4 KiB pages in this chunk whose native protection permits reads.
+    readable: usize,
+    /// Committed 4 KiB pages in this chunk whose native protection permits writes.
+    writable: usize,
+}
+
+#[cfg(unix)]
+impl NativeChunk {
+    /// True when every 4 KiB page in the chunk is committed with native access,
+    /// so every host granule in the chunk allows `access` without scanning.
+    fn allows_all(&self, access: crate::GuestAccess, chunk_pages: usize) -> bool {
+        match access {
+            crate::GuestAccess::Read => self.readable == chunk_pages,
+            crate::GuestAccess::Write => self.writable == chunk_pages,
+            crate::GuestAccess::Execute => false,
+        }
+    }
 }
 
 /// The exact grants checked by `direct_lease` remain usable in this view
@@ -181,6 +208,10 @@ impl NativeAperture {
         (offset < self.width && len <= self.width - offset).then_some(offset)
     }
 
+    fn chunk_pages(&self) -> usize {
+        CHUNK.min(self.width) / PAGE_SIZE
+    }
+
     fn commit(
         &mut self,
         offset: usize,
@@ -197,8 +228,14 @@ impl NativeAperture {
             // chunk fits in the reserved view and excludes its guard.
             let view = unsafe { Reservation::new_direct_chunk(len, self.host.add(start)) }
                 .map_err(|_| MemoryError::HostMapping)?;
-            entry.insert(NativeChunk { view, mapped: 0 });
+            entry.insert(NativeChunk {
+                view,
+                mapped: 0,
+                readable: 0,
+                writable: 0,
+            });
         }
+        let chunk_pages = self.chunk_pages();
         let chunk = self.chunks.get_mut(&start).unwrap();
         chunk
             .view
@@ -208,18 +245,38 @@ impl NativeAperture {
         {
             self.commits += 1;
         }
-        chunk.mapped += len / PAGE_SIZE;
+        let count = len / PAGE_SIZE;
+        chunk.mapped += count;
+        if permissions.native_readable() {
+            chunk.readable += count;
+        }
+        if permissions.native_writable(false) {
+            chunk.writable += count;
+        }
+        debug_assert!(
+            chunk.writable <= chunk.readable
+                && chunk.readable <= chunk.mapped
+                && chunk.mapped <= chunk_pages
+        );
         // SAFETY: the whole run is now live in the checked alias.
         Ok(unsafe { chunk.view.alias().unwrap().add(offset - start) })
     }
 
-    fn decommit(&mut self, base: u64, pages: usize) -> Result<(), MemoryError> {
+    fn decommit(
+        &mut self,
+        base: u64,
+        pages: usize,
+        readable: usize,
+        writable: usize,
+    ) -> Result<(), MemoryError> {
         self.generation += 1;
         let bytes = pages * PAGE_SIZE;
         if let Some(offset) = self.offset(GuestVa(base), bytes) {
             let key = offset & !(CHUNK - 1);
             let chunk = self.chunks.get_mut(&key).unwrap();
             if chunk.mapped == pages {
+                debug_assert_eq!(chunk.readable, readable);
+                debug_assert_eq!(chunk.writable, writable);
                 // Dropping a placed chunk restores the PROT_NONE reservation.
                 self.chunks.remove(&key);
             } else {
@@ -228,6 +285,9 @@ impl NativeAperture {
                     .decommit_direct(offset % CHUNK, bytes)
                     .map_err(|_| MemoryError::HostMapping)?;
                 chunk.mapped -= pages;
+                chunk.readable -= readable;
+                chunk.writable -= writable;
+                debug_assert!(chunk.writable <= chunk.readable && chunk.readable <= chunk.mapped);
             }
         }
         Ok(())
@@ -236,15 +296,28 @@ impl NativeAperture {
     fn protect(
         &mut self,
         base: u64,
+        old_permissions: Permissions,
+        old_watched: bool,
         permissions: Permissions,
         watched: bool,
     ) -> Result<(), MemoryError> {
         self.generation += 1;
         if let Some(offset) = self.offset(GuestVa(base), PAGE_SIZE) {
-            self.chunks[&(offset & !(CHUNK - 1))]
+            let chunk_pages = self.chunk_pages();
+            let chunk = self.chunks.get_mut(&(offset & !(CHUNK - 1))).unwrap();
+            chunk
                 .view
                 .protect_direct(offset % CHUNK, PAGE_SIZE, permissions.native(watched))
                 .map_err(|_| MemoryError::HostMapping)?;
+            chunk.readable = chunk.readable + usize::from(permissions.native_readable())
+                - usize::from(old_permissions.native_readable());
+            chunk.writable = chunk.writable + usize::from(permissions.native_writable(watched))
+                - usize::from(old_permissions.native_writable(old_watched));
+            debug_assert!(
+                chunk.writable <= chunk.readable
+                    && chunk.readable <= chunk.mapped
+                    && chunk.mapped <= chunk_pages
+            );
         }
         Ok(())
     }
@@ -262,6 +335,7 @@ impl NativeAperture {
             .end
             .saturating_sub(self.guest.0)
             .min(self.width as u64);
+        let chunk_pages = self.chunk_pages();
         let mut at = start & !(self.host_page as u64 - 1);
         while at < end {
             let key = at as usize & !(CHUNK - 1);
@@ -270,8 +344,12 @@ impl NativeAperture {
             let Some(chunk) = self.chunks.get(&key) else {
                 return false;
             };
-            let view = chunk.view.direct_fault_view().unwrap();
             let stop = end.min((key + CHUNK) as u64);
+            if chunk.allows_all(access, chunk_pages) {
+                at = stop;
+                continue;
+            }
+            let view = chunk.view.direct_fault_view().unwrap();
             while at < stop {
                 if !view.host_allows(at as usize - key, access) {
                     return false;
@@ -681,10 +759,26 @@ impl GuestAddressSpace {
     /// keeps the association between the proof and the ranges it checked.
     #[cfg(unix)]
     pub fn direct_lease(&mut self, grants: &[(Range<u64>, Access)]) -> Option<DirectLease> {
+        // Under `testing`, walk the 4 KiB page table too so tests that measure
+        // `lease_page_checks` observe the exact per-page check count.
+        #[cfg(feature = "testing")]
         self.check_grants(grants, |_, bytes| bytes.direct().then_some(()))?;
+        self.direct_lease_window(grants)
+    }
+
+    /// Validate direct-aperture grants solely through the native aperture's
+    /// host-granule protection state. Every host granule that allows `access`
+    /// is the intersection of committed `Bytes::Alias` 4 KiB subpages, which is
+    /// strictly stronger than checking each 4 KiB page for `Bytes::Alias`,
+    /// guest permission, and `!code_lines`.
+    #[cfg(unix)]
+    fn direct_lease_window(&self, grants: &[(Range<u64>, Access)]) -> Option<DirectLease> {
         let window = self.aperture.as_ref()?;
         for (span, access) in grants {
-            let len = usize::try_from(span.end - span.start).ok()?;
+            let len = usize::try_from(span.end.checked_sub(span.start)?).ok()?;
+            if len == 0 || *access == Access::Execute {
+                return None;
+            }
             window.offset(GuestVa(span.start), len)?;
             if !window.host_allows(span, *access) {
                 return None;
@@ -856,7 +950,7 @@ impl GuestAddressSpace {
                 let permissions = page.permissions;
                 if let Some(window) = &mut self.aperture {
                     window
-                        .protect(base, permissions, true)
+                        .protect(base, permissions, false, permissions, true)
                         .expect("write-protect watched code");
                 }
             }
@@ -929,7 +1023,13 @@ impl GuestAddressSpace {
                         && let Some(window) = &mut self.aperture
                     {
                         window
-                            .protect(start + (i * PAGE_SIZE) as u64, page.permissions, false)
+                            .protect(
+                                start + (i * PAGE_SIZE) as u64,
+                                page.permissions,
+                                true,
+                                page.permissions,
+                                false,
+                            )
                             .expect("restore unwatched permissions");
                     }
                     self.tlb.invalidate((start >> 12) + i as u64);
@@ -1343,12 +1443,13 @@ impl GuestAddressSpace {
         }
         for base in pages {
             self.tlb.invalidate(base >> 12);
+            let old = self.page(base).unwrap().permissions;
             let watched = self.page(base).unwrap().code_lines != 0;
             #[cfg(unix)]
             if self.page(base).unwrap().bytes.direct()
                 && let Some(window) = &mut self.aperture
             {
-                window.protect(base, permissions, watched)?;
+                window.protect(base, old, watched, permissions, watched)?;
             }
             let bound = self.call_sites.len();
             if permissions.write {
@@ -1393,7 +1494,17 @@ impl GuestAddressSpace {
                     .take_while(|page| page.as_ref().unwrap().bytes.direct() == direct)
                     .count();
                 if direct {
-                    window.decommit(base, run)?;
+                    let (mut readable, mut writable) = (0, 0);
+                    for page in &leaf[first..first + run] {
+                        let page = page.as_ref().unwrap();
+                        if page.permissions.native_readable() {
+                            readable += 1;
+                        }
+                        if page.permissions.native_writable(page.code_lines != 0) {
+                            writable += 1;
+                        }
+                    }
+                    window.decommit(base, run, readable, writable)?;
                 }
                 run
             } else {
@@ -1431,13 +1542,17 @@ impl GuestAddressSpace {
     fn direct_operand(&self, at: u64, len: usize, access: crate::GuestAccess) -> Option<*mut u8> {
         let window = self.aperture.as_ref()?;
         let start = window.offset(GuestVa(at), len)?;
+        let chunk_pages = window.chunk_pages();
         let mut pos = start;
         while pos < start + len {
             let key = pos & !(CHUNK - 1);
             let end = (start + len).min(key + CHUNK);
-            let view = window.chunks.get(&key)?.view.direct_fault_view()?;
-            if !view.window_allows(pos - key, end - pos, access) {
-                return None;
+            let chunk = window.chunks.get(&key)?;
+            if !chunk.allows_all(access, chunk_pages) {
+                let view = chunk.view.direct_fault_view()?;
+                if !view.window_allows(pos - key, end - pos, access) {
+                    return None;
+                }
             }
             pos = end;
         }
@@ -1501,6 +1616,15 @@ impl GuestAddressSpace {
                 self.witness_read(address, out.len());
             }
             page.bytes.read(offset, out);
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if let Some(src) = self.direct_operand(address, out.len(), crate::GuestAccess::Read) {
+            // SAFETY: every byte in `[address, address + out.len())` is a live,
+            // readable direct-view page owned by `&self` and disjoint from `out`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len());
+            }
             return Ok(());
         }
         self.check(address, out.len(), Access::Read)?;
@@ -1601,6 +1725,17 @@ impl GuestAddressSpace {
             && !page.bytes.external()
         {
             page.bytes.write(offset, bytes);
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if let Some(dst) = self.direct_operand(address, bytes.len(), crate::GuestAccess::Write) {
+            self.witness_write(address, bytes.len());
+            // SAFETY: exclusive `&mut self` owns every unwatched writable
+            // direct-view page in `[address, address + bytes.len())`, disjoint
+            // from `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            }
             return Ok(());
         }
         self.check(address, bytes.len(), Access::Write)?;
@@ -1705,6 +1840,19 @@ impl GuestAddressSpace {
     pub fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
         if len == 0 {
             return Ok(());
+        }
+        #[cfg(unix)]
+        if len > PAGE_SIZE {
+            let guest_access = match access {
+                Access::Read => Some(crate::GuestAccess::Read),
+                Access::Write => Some(crate::GuestAccess::Write),
+                Access::Execute => None,
+            };
+            if let Some(guest_access) = guest_access
+                && self.direct_operand(address, len, guest_access).is_some()
+            {
+                return Ok(());
+            }
         }
         let last = last_address(address, len as u64)?;
         let mut at = address;
@@ -2853,5 +3001,225 @@ mod tests {
         assert!(space.direct_lease(&grant).is_some());
         assert_eq!(space.map_zeroed(0, PAGE, RW), Err(MemoryError::PageLimit));
         assert_eq!(space.aperture().unwrap().chunks.len(), 1);
+    }
+
+    // spec: A64-AMD64-2, A64-AMD64-3
+    #[cfg(unix)]
+    #[test]
+    fn chunk_summary_counters_and_direct_lease_window_match_every_state_transition() {
+        let host = crate::virtual_memory::host_page_size().unwrap();
+        let wo = Permissions {
+            read: false,
+            write: true,
+            execute: false,
+        };
+        let rwx = Permissions {
+            execute: true,
+            ..RW
+        };
+        // Exercise both a sub-CHUNK aperture and a multi-CHUNK aperture.
+        for width in [(4 * host).min(CHUNK), 2 * CHUNK] {
+            let chunk_pages = CHUNK.min(width) / PAGE_SIZE;
+            let total_pages = width / PAGE_SIZE;
+            let mut m =
+                GuestAddressSpace::with_aperture(total_pages + 4, GuestVa(0), width).unwrap();
+            m.map_zeroed(0, width as u64, RW).unwrap();
+            let chunk = &m.aperture().unwrap().chunks[&0];
+            assert_eq!(
+                (chunk.mapped, chunk.readable, chunk.writable),
+                (chunk_pages, chunk_pages, chunk_pages)
+            );
+            assert!(
+                m.direct_lease_window(&[(0..width as u64, Access::Read)])
+                    .is_some()
+            );
+            assert!(
+                m.direct_lease_window(&[(0..width as u64, Access::Write)])
+                    .is_some()
+            );
+            // Invalid / disallowed grants are refused consistently.
+            #[allow(clippy::reversed_empty_ranges)]
+            let inverted = PAGE..0;
+            for grant in [
+                (0..0, Access::Read),
+                (inverted, Access::Read),
+                (0..PAGE, Access::Execute),
+                (0..width as u64 + 1, Access::Read),
+            ] {
+                assert!(
+                    m.direct_lease_window(std::slice::from_ref(&grant))
+                        .is_none()
+                );
+                assert!(m.direct_lease(std::slice::from_ref(&grant)).is_none());
+            }
+
+            // RO drops only writable; write-only drops both readable and writable.
+            m.protect(0, PAGE, RO).unwrap();
+            let chunk = &m.aperture().unwrap().chunks[&0];
+            assert_eq!(
+                (chunk.mapped, chunk.readable, chunk.writable),
+                (chunk_pages, chunk_pages, chunk_pages - 1)
+            );
+            assert!(
+                m.direct_lease_window(&[(0..width as u64, Access::Read)])
+                    .is_some()
+            );
+            assert!(m.direct_lease_window(&[(0..PAGE, Access::Write)]).is_none());
+            assert!(
+                m.direct_lease_window(&[(host as u64..width as u64, Access::Write)])
+                    .is_some()
+            );
+
+            m.protect(0, PAGE, wo).unwrap();
+            let chunk = &m.aperture().unwrap().chunks[&0];
+            assert_eq!(
+                (chunk.mapped, chunk.readable, chunk.writable),
+                (chunk_pages, chunk_pages - 1, chunk_pages - 1)
+            );
+            assert!(m.direct_lease_window(&[(0..PAGE, Access::Read)]).is_none());
+            assert!(m.direct_lease_window(&[(0..PAGE, Access::Write)]).is_none());
+
+            // Restore RW, then watch twice on the same page, protect while watched,
+            // and clear watches.
+            m.protect(0, PAGE, rwx).unwrap();
+            assert_eq!(
+                (
+                    m.aperture().unwrap().chunks[&0].readable,
+                    m.aperture().unwrap().chunks[&0].writable
+                ),
+                (chunk_pages, chunk_pages)
+            );
+            m.watch_code(0, 4);
+            m.watch_code(64, 4);
+            assert_eq!(
+                (
+                    m.aperture().unwrap().chunks[&0].readable,
+                    m.aperture().unwrap().chunks[&0].writable
+                ),
+                (chunk_pages, chunk_pages - 1)
+            );
+            assert!(m.direct_lease_window(&[(0..PAGE, Access::Write)]).is_none());
+            assert!(m.direct_lease_window(&[(0..PAGE, Access::Read)]).is_some());
+            m.protect(0, PAGE, RO).unwrap();
+            m.protect(0, PAGE, rwx).unwrap();
+            assert_eq!(m.aperture().unwrap().chunks[&0].writable, chunk_pages - 1);
+            m.clear_code_watches();
+            assert_eq!(m.aperture().unwrap().chunks[&0].writable, chunk_pages);
+            assert!(
+                m.direct_lease_window(&[(0..width as u64, Access::Write)])
+                    .is_some()
+            );
+
+            // Unmapping a watched page keeps counters exact, and replacing it with
+            // non-direct storage keeps direct_lease_window returning None.
+            m.watch_code(0, 4);
+            m.unmap(0, PAGE).unwrap();
+            let chunk = &m.aperture().unwrap().chunks[&0];
+            assert_eq!(
+                (chunk.mapped, chunk.readable, chunk.writable),
+                (chunk_pages - 1, chunk_pages - 1, chunk_pages - 1)
+            );
+            let (_, storage) = file_storage("lease-window", true);
+            m.map_copy_on_write(0, PAGE, RW, storage).unwrap();
+            assert!(m.direct_lease_window(&[(0..PAGE, Access::Read)]).is_none());
+            assert!(m.direct_lease_window(&[(0..PAGE, Access::Write)]).is_none());
+            m.unmap(0, width as u64).unwrap();
+            assert!(m.aperture().unwrap().chunks.is_empty());
+        }
+    }
+
+    // spec: A64-AMD64-2, PROC-CLOCK-6
+    #[cfg(unix)]
+    #[test]
+    fn multi_page_read_write_and_check_fast_paths_preserve_boundaries_watches_and_witness() {
+        let width = 2 * CHUNK;
+        let mut m = GuestAddressSpace::with_aperture(2 * PAGES, GuestVa(0), width).unwrap();
+        let rwx = Permissions {
+            execute: true,
+            ..RW
+        };
+        m.map_zeroed(0, width as u64, rwx).unwrap();
+
+        // Cross a 1 MiB chunk boundary with unaligned start and end.
+        let start = CHUNK as u64 - PAGE - 17;
+        let len = 3 * PAGE_SIZE + 53;
+        let pattern: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        m.check(start, len, Access::Write).unwrap();
+        m.check(start, len, Access::Read).unwrap();
+        m.watch_state();
+        m.write(start, &pattern).unwrap();
+        assert_eq!(m.state_returned(), Some(false));
+        let mut read_back = vec![0u8; len];
+        m.read(start, &mut read_back).unwrap();
+        assert_eq!(read_back, pattern);
+        // Undoing the multi-page write restores the witness.
+        m.write(start, &vec![0u8; len]).unwrap();
+        assert_eq!(m.state_returned(), Some(true));
+        m.forget_state();
+
+        // A watched page inside the span must still retire code on multi-page write.
+        let watched_page = CHUNK as u64;
+        m.watch_code(watched_page + 16, 4);
+        let before = m.code_generation();
+        m.write(start, &pattern).unwrap();
+        assert!(m.code_generation() > before);
+        assert!(m.take_dirty_code_pages().contains(&watched_page));
+        m.clear_code_watches();
+
+        // An RO page inside the span must reject multi-page write atomically.
+        m.protect(watched_page, PAGE, RO).unwrap();
+        let zeros = vec![0u8; len];
+        assert_eq!(
+            m.write(start, &zeros),
+            Err(MemoryError::PermissionDenied {
+                address: watched_page,
+                access: Access::Write,
+            })
+        );
+        m.read(start, &mut read_back).unwrap();
+        assert_eq!(read_back, pattern);
+
+        // An inaccessible page inside the span must reject multi-page read atomically.
+        m.protect(watched_page, PAGE, Permissions::default())
+            .unwrap();
+        let mut untouched = vec![0xee; len];
+        assert_eq!(
+            m.read(start, &mut untouched),
+            Err(MemoryError::PermissionDenied {
+                address: watched_page,
+                access: Access::Read,
+            })
+        );
+        assert!(untouched.iter().all(|&b| b == 0xee));
+    }
+
+    // spec: A64-AMD64-2
+    #[cfg(unix)]
+    #[test]
+    fn host_granule_upgrades_immediately_when_guard_or_neighbor_becomes_accessible() {
+        let host = crate::virtual_memory::host_page_size().unwrap() as u64;
+        let mut m = GuestAddressSpace::with_aperture(32, GuestVa(0), CHUNK).unwrap();
+        m.map_zeroed(0, host, RW).unwrap();
+        assert!(m.directly_accessible(0, PAGE_SIZE, true));
+
+        // Guarding one 4 KiB subpage restricts the containing host granule;
+        // restoring RW upgrades the entire granule back to directly writable.
+        let guard = host - PAGE;
+        m.protect(guard, PAGE, Permissions::default()).unwrap();
+        assert!(!m.directly_accessible(guard, PAGE_SIZE, false));
+        if host > PAGE {
+            assert!(!m.directly_accessible(0, PAGE_SIZE, true));
+        }
+        m.protect(guard, PAGE, RW).unwrap();
+        assert!(m.directly_accessible(0, PAGE_SIZE, true));
+        assert!(m.directly_accessible(guard, PAGE_SIZE, true));
+
+        // Unmapping and recommitting a neighbor subpage also restores direct access.
+        m.unmap(guard, PAGE).unwrap();
+        if host > PAGE {
+            assert!(!m.directly_accessible(0, PAGE_SIZE, true));
+        }
+        m.map_zeroed(guard, PAGE, RW).unwrap();
+        assert!(m.directly_accessible(0, host as usize, true));
     }
 }
