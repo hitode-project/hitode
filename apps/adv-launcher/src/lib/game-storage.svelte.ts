@@ -6,6 +6,7 @@ import { removeRuntimeComponent } from "./host";
 import { t } from "./i18n.svelte";
 import { library } from "./library.svelte";
 import { storageSize } from "./storage";
+import { containsManagedCopy } from "./managed-copy";
 
 export interface GameCopy {
   id: string;
@@ -204,11 +205,11 @@ class GameStorage {
   }
 
   contains(folder: GameCopy, path: string) {
-    return path === folder.directory || path.startsWith(folder.directory + "/");
+    return containsManagedCopy(folder.directory, path);
   }
 
   linked(folder: GameCopy) {
-    return library.games.filter((game) => !game.offline && this.contains(folder, game.path));
+    return library.games.filter((game) => this.contains(folder, game.path));
   }
 
   linkedFile(file: ImportedFile) {

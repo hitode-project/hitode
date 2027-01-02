@@ -376,6 +376,114 @@ fn rewrite_prefix(path: &Path, old_a: &Path, old_b: &Path, new_base: &Path) -> O
     })
 }
 
+/// Rebind managed copies after iOS re-signing changes the app data container
+/// path. Preserve the relative path inside `imports/<id>` and only accept a
+/// destination whose saved executable still exists.
+#[cfg(any(target_os = "ios", test))]
+fn rebind_managed_copies(data_dir: &Path, games: &mut [LibraryGame]) -> bool {
+    let imports = data_dir.join("imports");
+    let Ok(imports) = fs::canonicalize(&imports) else {
+        return false;
+    };
+    let mut changed = false;
+    for game in games {
+        if game.folder.exists() {
+            continue;
+        }
+        let mut prefix = PathBuf::new();
+        let mut found_imports = None;
+        for component in game.folder.components() {
+            prefix.push(component);
+            if prefix.ends_with(Path::new(
+                "Library/Application Support/org.hitode.launcher/imports",
+            )) {
+                found_imports = Some(prefix.clone());
+            }
+        }
+        let Some(old_imports) = found_imports else {
+            continue;
+        };
+        let Ok(relative) = game.folder.strip_prefix(&old_imports) else {
+            continue;
+        };
+        let mut components = relative.components();
+        let Some(std::path::Component::Normal(id)) = components.next() else {
+            continue;
+        };
+        let Some(id) = id.to_str().filter(|id| valid_import_id(id)) else {
+            continue;
+        };
+        let mut destination = imports.join(id);
+        for component in components {
+            if let std::path::Component::Normal(name) = component {
+                destination.push(name);
+            } else {
+                destination.clear();
+                break;
+            }
+        }
+        let Ok(destination) = fs::canonicalize(destination) else {
+            continue;
+        };
+        if destination.starts_with(&imports)
+            && destination.is_dir()
+            && destination.join(&game.exe).is_file()
+        {
+            let old_folder = game.folder.clone();
+            game.folder = destination;
+            if let Some(program_files) = &game.program_files
+                && !program_files.exists()
+                && let Ok(relative) = program_files.strip_prefix(&old_folder)
+            {
+                game.program_files = Some(game.folder.join(relative));
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+#[test]
+fn load_rebinds_managed_copy_after_container_change() {
+    let dir = std::env::temp_dir().join(format!(
+        "adv-library-{}-container-rebind",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let app = dir.join("current-app-data");
+    let copy = app.join("imports/a1b2c3d4e5f60708/Game");
+    fs::create_dir_all(&copy).unwrap();
+    fs::write(copy.join("game.exe"), b"exe").unwrap();
+    let old = Path::new(
+        "/private/var/mobile/Containers/Data/Application/old-container/Library/Application Support/org.hitode.launcher/imports/a1b2c3d4e5f60708/Game",
+    );
+    let lib = Library {
+        version: 1,
+        track_play_time: true,
+        games: vec![LibraryGame {
+            id: "a1b2c3d4e5f60708".into(),
+            title: "Game".into(),
+            folder: old.into(),
+            exe: "game.exe".into(),
+            codepage: 932,
+            program_files: Some(old.join("Installed")),
+            ..LibraryGame::default()
+        }],
+        records: vec![],
+        path: app.join("library.json"),
+    };
+    lib.save().unwrap();
+    let loaded = Library::load(app.clone()).unwrap();
+    assert_eq!(loaded.games[0].folder, fs::canonicalize(&copy).unwrap());
+    assert_eq!(
+        loaded.games[0].program_files,
+        Some(fs::canonicalize(&copy).unwrap().join("Installed"))
+    );
+    assert_eq!(loaded.games[0].offline, None);
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Moves legacy disc-install folders from `<app_data_dir>/installed/` into
 /// `<app_data_dir>/imports/` so managed storage, Android Files, and game
 /// removal all recognize them (HOST-LIB-7). Returns whether any library entry
@@ -488,6 +596,10 @@ impl Library {
             Err(e) => return Err(e),
         }
         if migrate_installed_dir(&dir, &mut lib.games) {
+            migrated = true;
+        }
+        #[cfg(any(target_os = "ios", test))]
+        if rebind_managed_copies(&dir, &mut lib.games) {
             migrated = true;
         }
         if migrated {

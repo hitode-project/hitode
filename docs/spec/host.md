@@ -403,7 +403,7 @@ A program whose image has a CLR header MUST fail before it starts with `missing_
 Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update one `sessions` entry per run without double-counting. Active play MUST count toward its own local date. Paused and sleeping intervals MUST NOT accrue duration.
 
 ### HOST-LIB-7 Managed game copies
-**Rule**: Game storage MUST enumerate complete copies below `<app_data_dir>/imports`. Deleting a copy MUST retain library entries and separate save data. Export MUST retain the source, and relinking MUST validate every affected executable before updating the library.
+**Rule**: Game storage MUST enumerate complete copies below `<app_data_dir>/imports`. On iOS, startup MUST rebind missing managed-copy paths by relative imports path after confirming the executable, and cleanup MUST treat matching stale paths as linked. Deletion MUST retain entries and saves, export MUST retain its source, and relinking MUST validate affected executables.
 **Applies to**: Launcher
 **Verification**: Test
 
