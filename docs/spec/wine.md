@@ -210,10 +210,10 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 
 ### WINE-SYS-19 Short heap overruns
 
-**Rule**: Every heap block MUST have at least 16 unused bytes behind its data. A write into them MUST leave the heap and other blocks intact. `HeapSize` MUST return the requested size.
+**Rule**: `HeapSize` MUST return the requested size. Writes up to 16 bytes past a block over 16 bytes MUST leave the heap and other blocks intact. Consecutive 16-byte blocks of a fresh 32-bit heap MUST be 24 bytes apart.
 **Verification**: Test
 
-> Note: Translation patches replace a line in the game's buffer with a longer one. Windows places small blocks at random, so such a game crashes there in some runs. Wine's packed blocks made it crash in every run.
+> Note: Translation patches replace a line in the game's buffer with a longer one. Windows places small blocks at random, so such a game crashes there in some runs. Wine's packed blocks made it crash in every run. Another patch writes a font name into the second next 16-byte block, which needs the spacing of Windows.
 
 ### WINE-SYS-20 AMD64 system calls
 
@@ -648,6 +648,7 @@ An installation comes in two kinds: the i386 half of Wine alone, or both halves.
 ### WINE-SES-1 Shared prefix
 
 **Rule**: Every game MUST run on the player's one prefix, kept between runs, with drive C: inside it or where the embedder places it. A host MUST provision system32 and syswow64, the template's module links and its own host modules on the drive C: a session uses. The program directory MUST keep its path on drive C: and support writes in place.
+The command line MUST quote a program name that contains a space.
 External game directories MUST appear under `Games` on the first free drive from D: onward. File handles MUST report that same path. The temporary drive root MUST reject writes.
 Process startup MUST register the prefix's drive letters in the server namespace.
 **Verification**: Test
