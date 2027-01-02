@@ -53,33 +53,44 @@ fn tier1_linked_path_word_budgets() {
 fn first_root_reserves_shared_stubs_in_its_chunk() {
     let mut cache = CodeCache::new(2 * CHUNK).unwrap();
     let mut chunks = Vec::new();
-    let mut unit = tier1::compile(
-        &[decode(&[0x8b, 0x01], 4096)], // mov eax,[rcx]
-        None,
-        HostFeatures::EMPTY,
-        false,
-        0,
-        false,
-    );
-    let bytes = unit.words.len() * 4;
+    let compile_one = || {
+        tier1::compile(
+            &[decode(&[0x8b, 0x01], 4096)], // mov eax,[rcx]
+            None,
+            HostFeatures::EMPTY,
+            false,
+            0,
+            false,
+        )
+    };
+    let mut unit1 = compile_one();
+    let mut unit2 = compile_one();
+    let bytes = unit1.words.len() * 4;
+    let hot_bytes = unit1.hot_end * 4;
+    let cold_bytes = bytes - hot_bytes;
+    assert!(hot_bytes > 0 && cold_bytes > 0);
     // Only the unit would fit in the tail of a chunk of promoted code.
     cache.select(CHUNK - bytes, 2 * CHUNK);
     let mut redirects = Redirects::default();
-    let first = append(&mut cache, &mut chunks, &mut redirects, &mut unit).unwrap();
-    let second = append(&mut cache, &mut chunks, &mut redirects, &mut unit).unwrap();
-    assert_eq!(second, first + bytes);
+    let first = append(&mut cache, &mut chunks, &mut redirects, &mut unit1, true).unwrap();
+    let second = append(&mut cache, &mut chunks, &mut redirects, &mut unit2, true).unwrap();
+    assert_eq!(second.root, first.root + hot_bytes);
+    let first_cold = first.cold.expect("split cold placement");
+    let second_cold = second.cold.expect("split cold placement");
+    assert_eq!(second_cold + cold_bytes, first_cold);
     assert_eq!(chunks[0].stubs, None);
     let (enter, leave, memory, _ret_miss) = chunks[1].stubs.unwrap();
     assert_eq!(enter, cache.base() + CHUNK);
-    assert!(enter < leave && leave < first);
-    for root in [first, second] {
-        let call = root + unit.entry - 4;
-        let exit = root + unit.stubs.as_ref().unwrap().exit;
+    assert!(enter < leave && leave < first.root);
+    for (placed, unit) in [(first, &unit1), (second, &unit2)] {
+        let cold = placed.cold.unwrap();
+        let call = placed.root + unit.entry - 4;
+        let exit = cold + (unit.stubs.as_ref().unwrap().exit - hot_bytes);
         assert_eq!(cache.word(call), a::bl(-((call - enter) as i32)));
         assert_eq!(cache.word(exit), a::b(-((exit - leave) as i32)));
-        let start = root + unit.stubs.as_ref().unwrap().memory.unwrap();
+        let start = cold + (unit.stubs.as_ref().unwrap().memory.unwrap() - hot_bytes);
         for (i, target) in memory.into_iter().enumerate() {
-            assert!(leave < target && target < first);
+            assert!(leave < target && target < placed.root);
             let at = start + i * 4;
             assert_eq!(cache.word(at), a::b(-((at - target) as i32)));
         }
@@ -443,6 +454,28 @@ fn pause_spin_loop_yields_after_burst_with_exact_charge_and_flags() {
     }
     assert_eq!(e.state, oracle.state);
     assert_eq!(e.interpreter_fallbacks(), 0);
+}
+
+// spec: A64-AMD64-1, PROC-CLOCK-5
+#[test]
+fn pause_burst_reschedules_when_budgeted() {
+    use crate::cpu::amd64::Amd64Cpu;
+    use adv_cpu_core::amd64::{Backend64, Exit64};
+    use std::time::Duration;
+
+    const G: u64 = 0x4000;
+    // Spin loop: dec rcx; pause; jne head; int3
+    let code = [0x48, 0xff, 0xc9, 0xf3, 0x90, 0x75, 0xf9, 0xcc];
+    let mut memory = SparseMemory::with_aperture(4, GuestVa(0), 1 << 20).unwrap();
+    memory.map_zeroed(G, 4096, Prot::RWX.into()).unwrap();
+    memory.write(G, &code).unwrap();
+    let mut cpu = Amd64Cpu::new(memory);
+    cpu.executor.state.rip = G;
+    cpu.executor.state.regs[1] = 10_000;
+    cpu.set_execution_budget(Some(Duration::from_secs(10)));
+    let exit = cpu.run(None);
+    assert_eq!(exit, Exit64::Reschedule);
+    assert!(cpu.executor.state.regs[1] > 9_000);
 }
 
 // spec: A64-AMD64-4

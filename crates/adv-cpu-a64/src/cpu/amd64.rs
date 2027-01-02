@@ -179,6 +179,7 @@ impl Backend64 for Amd64Cpu {
     }
 
     fn run(&mut self, mut handler: Option<&mut dyn TrapHandler64>) -> Exit64 {
+        self.executor.reset_pause_budget();
         let mut start: Option<u64> = None;
         let mut slices = 0u32;
         loop {
@@ -197,6 +198,9 @@ impl Backend64 for Amd64Cpu {
             }
             // Each REP element consumes one unit of the native slice.
             let Some(exit) = self.executor.run_slice() else {
+                if self.budget.is_some() && self.executor.take_paused() {
+                    return Exit64::Reschedule;
+                }
                 slices = slices.wrapping_add(1);
                 if self.budget.is_some() && start.is_none() {
                     start = Some(host_ticks());

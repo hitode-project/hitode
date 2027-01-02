@@ -13,10 +13,10 @@ use super::{
     ssa, tier1, tier2,
 };
 use crate::{
-    cache::{CHUNK, CodeCache},
+    cache::{CHUNK, CodeCache, HOT_COLD_ARENA, relocate_split_code},
     encode as a,
     policy::{
-        amd64::{HOT, TRACE},
+        amd64::{HOT, PAUSE_BURST, TRACE},
         tier1::{Heat, LOOP_LIMIT, MAX_CACHE_LEN, MAX_INSTRUCTIONS},
     },
     translate::front::amd64::{
@@ -54,7 +54,10 @@ pub(super) struct Chunk {
     /// Lazy cross-domain veneer slab `(next_pc, end_pc)` reserved once per chunk.
     veneers: Option<(usize, usize)>,
     owners: Vec<Origin>,
+    /// Monotonically ascending hot fault sites from split sub-arena placements.
     sites: Vec<Site>,
+    /// Contiguous (SSA / unsplit) and rare out-of-order fault sites, kept sorted.
+    extra_sites: Vec<Site>,
     // Emitted code names each kernel by address.
     #[allow(clippy::vec_box)]
     kernels: Vec<Box<Kernel>>,
@@ -137,7 +140,10 @@ impl Redirects {
             width: site.width,
             write: site.write,
         });
-        cache.patch(pc, a::b((site.resume - site.offset) as i32));
+        cache.patch(
+            pc,
+            a::b(site.resume.wrapping_sub(site.offset) as isize as i32),
+        );
     }
 
     /// Re-check redirected sites after a mapping/protection change (e.g.
@@ -173,37 +179,62 @@ impl Redirects {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Placement {
+    root: usize,
+    cold: Option<usize>,
+}
+
 fn append(
     cache: &mut CodeCache,
     chunks: &mut Vec<Chunk>,
     redirects: &mut Redirects,
     unit: &mut tier1::Unit,
-) -> Result<usize, usize> {
-    let bytes = unit.words.len() * 4;
-    if !cache.ensure_in_domain(bytes, CHUNK) {
-        return Err(bytes);
-    }
-    let mut index = cache.used() / CHUNK;
-    let mut stubs = chunks.get(index).and_then(|chunk| chunk.stubs);
-    let mut veneers = chunks.get(index).and_then(|chunk| chunk.veneers);
-    let need_stubs = unit.stubs.is_some() && stubs.is_none();
-    let need_veneers = veneers.is_none();
-    if need_stubs || need_veneers {
-        let stub_words = unit
-            .stubs
-            .as_ref()
-            .filter(|_| need_stubs)
-            .map(|bind| abi::stubs(bind.guest));
-        let extra = stub_words.as_ref().map_or(0, |(w, _, _, _)| w.len() * 4)
-            + if need_veneers { VENEER_SLAB_BYTES } else { 0 };
-        let total = bytes + extra;
-        if !cache.ensure_in_domain(total, CHUNK) {
-            return Err(total);
+    split: bool,
+) -> Result<Placement, usize> {
+    let total_bytes = unit.words.len() * 4;
+    let hot_bytes = unit.hot_end * 4;
+    let cold_bytes = total_bytes.saturating_sub(hot_bytes);
+    let use_split = split && hot_bytes > 0 && cold_bytes > 0 && total_bytes <= HOT_COLD_ARENA;
+
+    let active_chunk = (use_split && cache.split_arena_remaining() >= total_bytes)
+        .then(|| (cache.used() - 1) / CHUNK)
+        .filter(|&idx| {
+            chunks
+                .get(idx)
+                .is_some_and(|c| c.veneers.is_some() && (unit.stubs.is_none() || c.stubs.is_some()))
+        });
+
+    let (index, stubs, veneers) = if let Some(idx) = active_chunk {
+        let c = &chunks[idx];
+        (idx, c.stubs, c.veneers)
+    } else {
+        let cur_index = cache.used() / CHUNK;
+        let cur_stubs = chunks.get(cur_index).and_then(|chunk| chunk.stubs);
+        let cur_veneers = chunks.get(cur_index).and_then(|chunk| chunk.veneers);
+        let stub_words = unit.stubs.as_ref().map(|bind| abi::stubs(bind.guest));
+        let stub_bytes = stub_words.as_ref().map_or(0, |(w, _, _, _)| w.len() * 4);
+        let cur_extra = if unit.stubs.is_some() && cur_stubs.is_none() {
+            stub_bytes
+        } else {
+            0
+        } + if cur_veneers.is_none() {
+            VENEER_SLAB_BYTES
+        } else {
+            0
+        };
+        let rem_in_chunk = CHUNK - cache.used() % CHUNK;
+        let need = if rem_in_chunk >= cur_extra + total_bytes {
+            cur_extra + total_bytes
+        } else {
+            stub_bytes + VENEER_SLAB_BYTES + total_bytes
+        };
+        if !cache.ensure_in_domain(need, CHUNK) {
+            return Err(need);
         }
-        index = cache.used() / CHUNK;
-        // Re-check chunk state if ensure_in_domain advanced into a fresh chunk.
-        stubs = chunks.get(index).and_then(|chunk| chunk.stubs);
-        veneers = chunks.get(index).and_then(|chunk| chunk.veneers);
+        let idx = cache.used() / CHUNK;
+        let mut stubs = chunks.get(idx).and_then(|chunk| chunk.stubs);
+        let mut veneers = chunks.get(idx).and_then(|chunk| chunk.veneers);
         if let Some((words, exit, memory, ret_miss)) = stub_words.filter(|_| stubs.is_none()) {
             let enter = cache.append(&words).expect("reserved Tier 1 stubs");
             stubs = Some((
@@ -219,40 +250,135 @@ fn append(
                 .expect("reserved chunk veneer slab");
             veneers = Some((start, start + VENEER_SLAB_BYTES));
         }
-    }
-    if let Some(bind) = &unit.stubs {
-        let (enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
-        let root = cache.next();
-        if let Some(start) = bind.memory {
-            for (i, target) in memory.into_iter().enumerate() {
-                let at = start + i * 4;
-                unit.words[at / 4] = a::b((target as isize - (root + at) as isize) as i32);
+        (idx, stubs, veneers)
+    };
+
+    let (placement, hot_off, cold_off) = if use_split {
+        let split_pos = cache
+            .reserve_split_in_domain(hot_bytes, cold_bytes, CHUNK, HOT_COLD_ARENA)
+            .expect("reserved split AMD64 body");
+        debug_assert_eq!((split_pos.hot - cache.base()) / CHUNK, index);
+        debug_assert_eq!((split_pos.cold - cache.base()) / CHUNK, index);
+        let cold_delta = split_pos.cold as isize - (split_pos.hot + hot_bytes) as isize;
+        let data_ranges = unit.cold_data.as_slice();
+        let (hot_words, cold_words) = unit.words.split_at_mut(unit.hot_end);
+        let relocated = relocate_split_code(hot_words, cold_words, cold_delta, data_ranges);
+        assert!(relocated, "AMD64 Tier-1 split relocation exceeded reach");
+        if let Some(bind) = &unit.stubs {
+            let (enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
+            let addr_of = |at: usize| {
+                if at < hot_bytes {
+                    split_pos.hot + at
+                } else {
+                    split_pos.cold + (at - hot_bytes)
+                }
+            };
+            if let Some(start) = bind.memory {
+                for (i, target) in memory.into_iter().enumerate() {
+                    let at = start + i * 4;
+                    unit.words[at / 4] = a::b((target as isize - addr_of(at) as isize) as i32);
+                }
+            }
+            if let Some(at) = bind.ret_miss {
+                unit.words[at / 4] = a::b((ret_miss as isize - addr_of(at) as isize) as i32);
+            }
+            let call = unit.entry - 4;
+            unit.words[call / 4] = a::bl((enter as isize - addr_of(call) as isize) as i32);
+            unit.words[bind.exit / 4] = a::b((leave as isize - addr_of(bind.exit) as isize) as i32);
+        }
+        cache.write_split(
+            split_pos,
+            &unit.words[..unit.hot_end],
+            &unit.words[unit.hot_end..],
+        );
+        for l in &mut unit.links {
+            if l.offset >= hot_bytes {
+                l.offset = (l.offset as isize + cold_delta) as usize;
+            }
+            if l.cold >= hot_bytes {
+                l.cold = (l.cold as isize + cold_delta) as usize;
             }
         }
-        if let Some(at) = bind.ret_miss {
-            unit.words[at / 4] = a::b((ret_miss as isize - (root + at) as isize) as i32);
+        (
+            Placement {
+                root: split_pos.hot,
+                cold: Some(split_pos.cold),
+            },
+            split_pos.hot - cache.base(),
+            split_pos.cold - cache.base(),
+        )
+    } else {
+        if let Some(bind) = &unit.stubs {
+            let (enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
+            let root = cache.next();
+            if let Some(start) = bind.memory {
+                for (i, target) in memory.into_iter().enumerate() {
+                    let at = start + i * 4;
+                    unit.words[at / 4] = a::b((target as isize - (root + at) as isize) as i32);
+                }
+            }
+            if let Some(at) = bind.ret_miss {
+                unit.words[at / 4] = a::b((ret_miss as isize - (root + at) as isize) as i32);
+            }
+            let call = unit.entry - 4;
+            unit.words[call / 4] = a::bl((enter as isize - (root + call) as isize) as i32);
+            unit.words[bind.exit / 4] = a::b((leave as isize - (root + bind.exit) as isize) as i32);
         }
-        let call = unit.entry - 4;
-        unit.words[call / 4] = a::bl((enter as isize - (root + call) as isize) as i32);
-        unit.words[bind.exit / 4] = a::b((leave as isize - (root + bind.exit) as isize) as i32);
-    }
-    let start = cache.used();
-    let root = cache.append(&unit.words).expect("reserved AMD64 body");
+        let start = cache.used();
+        let root = cache.append(&unit.words).expect("reserved AMD64 body");
+        (Placement { root, cold: None }, start, start + hot_bytes)
+    };
+
     if index >= chunks.len() {
         chunks.resize_with(index + 1, Chunk::default);
     }
     let chunk = &mut chunks[index];
     chunk.stubs = stubs;
     chunk.veneers = veneers;
-    chunk.sites.extend(unit.sites.iter().copied().map(|mut s| {
-        s.offset += start;
-        s.resume += start;
+    for mut s in unit.sites.iter().copied() {
+        let in_cold = s.offset >= hot_bytes;
+        s.offset = if in_cold {
+            cold_off + (s.offset - hot_bytes)
+        } else {
+            hot_off + s.offset
+        };
+        s.resume = if s.resume < hot_bytes {
+            hot_off + s.resume
+        } else {
+            cold_off + (s.resume - hot_bytes)
+        };
         if let Some(&(addr, _, _)) = s.tlb_rip.and_then(|rip| redirects.known.get(&rip)) {
             redirects.redirect(cache, s, addr);
         }
-        s
-    }));
-    Ok(root)
+        chunk.push_site(s, !use_split || in_cold);
+    }
+    Ok(placement)
+}
+
+impl Chunk {
+    fn push_site(&mut self, site: Site, extra: bool) {
+        if !extra
+            && self
+                .sites
+                .last()
+                .is_none_or(|last| site.offset > last.offset)
+        {
+            self.sites.push(site);
+            return;
+        }
+        if self
+            .extra_sites
+            .last()
+            .is_none_or(|last| site.offset > last.offset)
+        {
+            self.extra_sites.push(site);
+        } else {
+            let at = self
+                .extra_sites
+                .partition_point(|existing| existing.offset < site.offset);
+            self.extra_sites.insert(at, site);
+        }
+    }
 }
 
 pub(super) enum Run {
@@ -293,6 +419,8 @@ pub(super) struct Store {
     current: usize,
     warm: warm::Warm,
     pub completed: bool,
+    pub paused: bool,
+    pause_budget: u32,
     #[cfg(test)]
     pub exact_values: usize,
     #[cfg(test)]
@@ -414,6 +542,7 @@ impl Store {
         self.chunks[index].stubs = None;
         self.chunks[index].veneers = None;
         self.chunks[index].sites.clear();
+        self.chunks[index].extra_sites.clear();
         self.chunks[index].kernels.clear();
         self.cache.as_mut().unwrap().select(start, end);
     }
@@ -563,26 +692,29 @@ impl Store {
                 continue;
             };
             let cache = self.cache.as_mut().unwrap();
-            let root = append(
+            let placed = append(
                 cache,
                 &mut self.chunks,
                 &mut self.redirects,
                 &mut result.unit,
+                result.ssa.is_none(),
             )
             .expect("reserved optimized body");
+            let root = placed.root;
             self.chunks[(root - cache.base()) / CHUNK]
                 .owners
                 .push((result.rip, entry.born));
             let ssa = result.ssa.and_then(|ssa| {
                 let offset = cache.used();
                 let start = cache.append(&ssa.words)?;
-                self.chunks[offset / CHUNK]
-                    .sites
-                    .extend(ssa.sites.iter().map(|site| Site {
-                        offset: site.offset + offset,
-                        resume: site.resume + offset,
-                        ..*site
-                    }));
+                let chunk = &mut self.chunks[offset / CHUNK];
+                for site in ssa.sites.iter().map(|site| Site {
+                    offset: site.offset + offset,
+                    resume: site.resume + offset,
+                    ..*site
+                }) {
+                    chunk.push_site(site, true);
+                }
                 let count = result.count as u32;
                 crate::jit_map::record64(start, &ssa.words, result.rip, count, "a64-ssa");
                 Some(ssa.install(start - root))
@@ -593,13 +725,30 @@ impl Store {
                 kernels.push(Box::new(kernel));
             }
             let owned = entry.kernel.is_some() || result.plan.is_some() || ssa.is_some();
-            crate::jit_map::record64(
-                root,
-                &result.unit.words,
-                result.rip,
-                result.count as u32,
-                "a64-opt",
-            );
+            if let Some(cold) = placed.cold {
+                crate::jit_map::record64(
+                    root,
+                    &result.unit.words[..result.unit.hot_end],
+                    result.rip,
+                    result.count as u32,
+                    "a64-opt",
+                );
+                crate::jit_map::record64(
+                    cold,
+                    &result.unit.words[result.unit.hot_end..],
+                    result.rip,
+                    0,
+                    "a64-opt-cold",
+                );
+            } else {
+                crate::jit_map::record64(
+                    root,
+                    &result.unit.words,
+                    result.rip,
+                    result.count as u32,
+                    "a64-opt",
+                );
+            }
             if let Some(runs) = result.runs {
                 entry.promotion = Promotion::Stitched(runs);
                 self.prefixes.retain(|&(head, _), _| head != result.rip);
@@ -1020,8 +1169,14 @@ impl Store {
             kernel
         });
         let cache = self.cache.as_mut()?;
-        let root = match append(cache, &mut self.chunks, &mut self.redirects, &mut unit) {
-            Ok(root) => root,
+        let placed = match append(
+            cache,
+            &mut self.chunks,
+            &mut self.redirects,
+            &mut unit,
+            true,
+        ) {
+            Ok(placed) => placed,
             Err(bytes) => {
                 self.free_counters.extend(reserved);
                 self.rollover(bytes);
@@ -1031,6 +1186,7 @@ impl Store {
                 return self.place(memory, state, checked, fuel);
             }
         };
+        let root = placed.root;
         let body = root + unit.entry;
         for i in &insns {
             if let Some(value) = SimdValue::decode(i) {
@@ -1162,7 +1318,12 @@ impl Store {
                 .arrive(cache, &mut self.chunks, &mut self.entries, rip);
         }
         cache.sync();
-        crate::jit_map::record64(root, &unit.words, rip, count as u32, "a64");
+        if let Some(cold) = placed.cold {
+            crate::jit_map::record64(root, &unit.words[..unit.hot_end], rip, count as u32, "a64");
+            crate::jit_map::record64(cold, &unit.words[unit.hot_end..], rip, 0, "a64-cold");
+        } else {
+            crate::jit_map::record64(root, &unit.words, rip, count as u32, "a64");
+        }
         Some(())
     }
 
@@ -1264,6 +1425,11 @@ impl Store {
         self.identity = key;
     }
 
+    pub fn reset_pause_budget(&mut self) {
+        self.pause_budget = PAUSE_BURST;
+        self.paused = false;
+    }
+
     pub fn run(
         &mut self,
         memory: &mut SparseMemory,
@@ -1271,6 +1437,7 @@ impl Store {
         limit: Option<u64>,
         tier0: &Tier0,
     ) -> Run {
+        self.paused = false;
         if self.unavailable {
             return Run::Interpret;
         }
@@ -1360,7 +1527,7 @@ impl Store {
             let recovery = ssa::Recovery {
                 base: self.cache.as_ref().unwrap().base(),
                 sites: &self.chunks[(region.root - self.cache.as_ref().unwrap().base()) / CHUNK]
-                    .sites,
+                    .extra_sites,
             };
             let attempt = ssa.run(region.root, memory, state, fuel, limit.is_none(), recovery);
             // A caller's partial budget says nothing about the next latch.
@@ -1474,6 +1641,11 @@ impl Store {
         );
         runtime.counts = &mut self.counts;
         runtime.redirects = &mut self.redirects;
+        runtime.pauses = if self.pause_budget == 0 {
+            PAUSE_BURST
+        } else {
+            self.pause_budget
+        };
         let mut chain = Chain {
             runtime,
             entries: &self.entries,
@@ -1483,7 +1655,9 @@ impl Store {
             base: self.cache.as_ref().unwrap().base(),
             runtime: pointer as usize,
             sites: fault::Sites::Linked(&|index| {
-                self.chunks.get(index).map(|c| c.sites.as_slice())
+                self.chunks
+                    .get(index)
+                    .map(|c| (c.sites.as_slice(), c.extra_sites.as_slice()))
             }),
             soft: Default::default(),
             #[cfg(test)]
@@ -1547,6 +1721,8 @@ impl Store {
         runtime.fp.fold(state);
         let remaining = runtime.remaining;
         let paused = runtime.pauses == 0;
+        self.pause_budget = runtime.pauses;
+        self.paused = paused;
         self.charged += fuel - remaining;
         fiber.finish(runtime);
         // Observe only the dispatched root. An entry guard can give the

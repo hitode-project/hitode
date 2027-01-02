@@ -4524,9 +4524,15 @@ fn overflow_relocates_a_blocked_amd64_cache_and_preserves_fault_recovery() {
     let blocker = crate::cache::CodeCache::new(initial_len).unwrap();
     assert_eq!(blocker.base(), initial_base + initial_len);
 
-    // Exhaust the current lease so the next placement must roll over.
+    // Exhaust the current lease (including any open hot/cold sub-arena) so the
+    // next placement must roll over.
     {
         let cache = e.code.native.cache_mut().unwrap();
+        let arena_words = cache.split_arena_remaining() / 4;
+        if arena_words > 0 {
+            let filler = vec![0xd503_201fu32; arena_words];
+            assert!(cache.append_split(&filler, &[]).is_some());
+        }
         let remaining_words = cache.len().saturating_sub(cache.used()) / 4;
         if remaining_words > 16 {
             let filler = vec![0xd503_201fu32; remaining_words - 16];

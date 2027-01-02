@@ -289,9 +289,10 @@ impl Store {
                 return;
             }
             // Never make the cache reclaim a chunk of code that has run.
-            if (self.cache.as_mut())
-                .is_some_and(|cache| !cache.ensure_in_domain(bytes + SLACK, CHUNK))
-            {
+            if (self.cache.as_mut()).is_some_and(|cache| {
+                cache.split_arena_remaining() < bytes
+                    && !cache.ensure_in_domain(bytes + SLACK, CHUNK)
+            }) {
                 return self.stop_warming();
             }
             state.rip = rip;

@@ -7,7 +7,9 @@ use std::cell::Cell;
 /// Linked execution can cross chunks. A private optimizer body cannot.
 pub(super) enum Sites<'a> {
     /// The owner supplies the chunk lookup only for the fault path.
-    Linked(&'a dyn Fn(usize) -> Option<&'a [Site]>),
+    /// Each chunk keeps split-hot sites and contiguous/extra sites in two
+    /// independently sorted streams so placement stays O(1).
+    Linked(&'a dyn Fn(usize) -> Option<(&'a [Site], &'a [Site])>),
     Private(&'a [Site]),
 }
 
@@ -47,19 +49,22 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
                 return 0;
             }
             let offset = pc.wrapping_sub(active.base);
-            let sites = match active.sites {
-                Sites::Private(sites) => sites,
+            let (primary, extra): (&[Site], &[Site]) = match active.sites {
+                Sites::Private(sites) => (sites, &[]),
                 Sites::Linked(chunks) => {
-                    let Some(sites) = chunks(offset / CHUNK) else {
+                    let Some(pair) = chunks(offset / CHUNK) else {
                         return 0;
                     };
-                    sites
+                    pair
                 }
             };
-            let Ok(n) = sites.binary_search_by_key(&offset, |s| s.offset) else {
+            let site = if let Ok(n) = primary.binary_search_by_key(&offset, |s| s.offset) {
+                &primary[n]
+            } else if let Ok(n) = extra.binary_search_by_key(&offset, |s| s.offset) {
+                &extra[n]
+            } else {
                 return 0;
             };
-            let site = &sites[n];
             let start = match site.address {
                 Address::Stack(delta) => {
                     snapshot.gpr[STACK.number() as usize].wrapping_add_signed(delta)

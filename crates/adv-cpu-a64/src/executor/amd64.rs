@@ -382,6 +382,24 @@ impl Amd64Executor {
         }
     }
 
+    pub(crate) fn reset_pause_budget(&mut self) {
+        #[cfg(native)]
+        {
+            self.code.native.reset_pause_budget();
+        }
+    }
+
+    pub(crate) fn take_paused(&mut self) -> bool {
+        #[cfg(native)]
+        {
+            std::mem::take(&mut self.code.native.paused)
+        }
+        #[cfg(not(native))]
+        {
+            false
+        }
+    }
+
     pub fn fault_address(&self) -> Option<GuestVa> {
         #[cfg(native)]
         if self.code.native.completed {
