@@ -672,6 +672,7 @@ fn lower(func: &Func, features: HostFeatures, guards: Option<&Guards64>) -> Opti
     let sites = body.sites.iter().map(|site| Site {
         offset: site.offset,
         width: site.width.into(),
+        write: false,
         resume: site.resume,
         checked: None,
         // Its owner has no lookup to join.

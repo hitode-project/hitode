@@ -3,9 +3,9 @@
 //! A branch only enters its target. When the target retires, the branch gets
 //! its exit to the owner back and waits for the next placement, while its
 //! source stays. A loop head holding a backedge retires with its source.
-use super::{Entry, Origin, Promotion, tier1};
+use super::{Chunk, Entry, Origin, Promotion, tier1};
 use crate::{
-    cache::{CodeCache, DOMAIN, links::Links},
+    cache::{CHUNK, CodeCache, DOMAIN, links::Links},
     encode::{self as a, Reg, Size::X},
     translate::front::amd64::TRACE,
 };
@@ -17,6 +17,8 @@ type Entries = FxHashMap<u64, Entry>;
 pub(super) struct Patch {
     pub at: usize,
     pub cold: usize,
+    /// Lazily allocated veneer PC when a link target exceeds ±128 MiB reach;
+    /// zero until needed.
     pub veneer: usize,
     pub call: bool,
     /// The entry that holds the branch in one of its bodies.
@@ -31,7 +33,7 @@ impl Patch {
         Self {
             at: root + link.offset,
             cold: root + link.cold,
-            veneer: root + link.veneer,
+            veneer: 0,
             call: link.call,
             source,
             latch: None,
@@ -44,22 +46,38 @@ pub(super) fn live(entries: &Entries, (rip, born): Origin) -> bool {
     entries.get(&rip).is_some_and(|entry| entry.born == born)
 }
 
-pub(super) fn link(cache: &mut CodeCache, patch: Patch, target: usize) {
-    let domain = |pc: usize| (pc - cache.base()) / DOMAIN;
-    let destination = if domain(patch.at) == domain(target) {
+pub(super) fn link(cache: &mut CodeCache, chunks: &mut [Chunk], patch: &mut Patch, target: usize) {
+    let delta = target as isize - patch.at as isize;
+    let destination = if (-(DOMAIN as isize)..(DOMAIN as isize)).contains(&delta) {
         target
     } else {
-        let pages = ((target >> 12) as isize - (patch.veneer >> 12) as isize) as u32 & 0x1f_ffff;
+        let veneer = if patch.veneer != 0 {
+            patch.veneer
+        } else {
+            let chunk = (patch.at - cache.base()) / CHUNK;
+            let Some(at) = chunks.get_mut(chunk).and_then(Chunk::alloc_veneer) else {
+                // Keep the local cold exit if this chunk's veneer slab is full.
+                let branch = if patch.call { a::bl } else { a::b };
+                cache.patch(
+                    patch.at,
+                    branch((patch.cold as isize - patch.at as isize) as i32),
+                );
+                return;
+            };
+            patch.veneer = at;
+            at
+        };
+        let pages = ((target >> 12) as isize - (veneer >> 12) as isize) as u32 & 0x1f_ffff;
         let ip = Reg::new(6);
         cache.emit_at(
-            patch.veneer - cache.base(),
+            veneer - cache.base(),
             &[
                 0x9000_0006 | (pages & 3) << 29 | (pages >> 2) << 5,
                 a::add_imm(X, ip, ip, (target & 4095) as u32, false),
                 a::br(ip),
             ],
         );
-        patch.veneer
+        veneer
     };
     let branch = if patch.call { a::bl } else { a::b };
     cache.patch(
@@ -84,6 +102,7 @@ impl Edges {
     pub fn connect(
         &mut self,
         cache: &mut CodeCache,
+        chunks: &mut [Chunk],
         entries: &mut Entries,
         patch: Patch,
         target: u64,
@@ -95,34 +114,50 @@ impl Edges {
             self.pending.push(target, patch);
             return;
         };
-        if patch.latch.is_some() && entry.count == TRACE as u64 && entry.region.is_none() {
+        if patch.latch.is_some()
+            && entry.count <= TRACE as u64
+            && entry.can_discover
+            && entry.region.is_none()
+            && matches!(entry.promotion, Promotion::None | Promotion::Discover)
+        {
             // The head retains a patch into the source until installation.
             // Retiring that source must retire the head as well.
             self.dependents.push(patch.source.0, (target, entry.born));
             entry.back.push(patch);
-            if matches!(entry.promotion, Promotion::None) {
-                entry.promotion = Promotion::Discover;
-            }
+            entry.promotion = Promotion::Discover;
         } else {
-            self.enter(cache, target, patch, entry.body);
+            self.enter(cache, chunks, target, patch, entry.body);
         }
     }
 
     /// Link an exit to a body of its target.
-    pub fn enter(&mut self, cache: &mut CodeCache, target: u64, patch: Patch, body: usize) {
-        link(cache, patch, body);
+    pub fn enter(
+        &mut self,
+        cache: &mut CodeCache,
+        chunks: &mut [Chunk],
+        target: u64,
+        mut patch: Patch,
+        body: usize,
+    ) {
+        link(cache, chunks, &mut patch, body);
         self.linked.push(target, patch);
     }
 
     /// Link the exits that waited for a target. A code write may have retired
     /// a source in the meantime.
-    pub fn arrive(&mut self, cache: &mut CodeCache, entries: &mut Entries, target: u64) {
+    pub fn arrive(
+        &mut self,
+        cache: &mut CodeCache,
+        chunks: &mut [Chunk],
+        entries: &mut Entries,
+        target: u64,
+    ) {
         let mut list = self.pending.take(target);
         let mut waiting: Vec<_> = std::iter::from_fn(|| self.pending.pop(&mut list)).collect();
         waiting.retain(|patch| live(entries, patch.source));
         // The head tries its backedges in the order of their placement.
         for &patch in waiting.iter().rev() {
-            self.connect(cache, entries, patch, target);
+            self.connect(cache, chunks, entries, patch, target);
         }
     }
 
@@ -143,6 +178,7 @@ impl Edges {
     pub fn release(
         &mut self,
         cache: &mut CodeCache,
+        chunks: &mut [Chunk],
         entries: &Entries,
         retired: Vec<(u64, Vec<Patch>)>,
     ) {
@@ -150,9 +186,10 @@ impl Edges {
         for (target, back) in retired {
             let mut linked = self.linked.take(target);
             let linked = std::iter::from_fn(|| self.linked.pop(&mut linked));
-            for patch in linked.chain(back) {
+            for mut patch in linked.chain(back) {
                 if live(entries, patch.source) {
-                    link(cache, patch, patch.cold);
+                    let cold = patch.cold;
+                    link(cache, chunks, &mut patch, cold);
                     self.pending.push(target, patch);
                 }
             }

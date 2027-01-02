@@ -130,8 +130,8 @@ fn a_rewritten_target_gives_its_callers_their_cold_branches_back() {
         if value != 1 {
             assert!(!g.placed(CALLEE));
             assert!(g.linked(CALLEE).is_empty());
-            assert_eq!(g.store.ibt[slot(CALLEE)].body, 0);
-            assert_ne!(g.store.ibt[slot(OTHER)].body, 0);
+            assert_eq!(g.store.ibt.lookup(CALLEE), 0);
+            assert_ne!(g.store.ibt.lookup(OTHER), 0);
             assert_eq!(g.store.depth(), 0);
             for (patch, word) in cold.iter().zip(words) {
                 assert_eq!(g.word(*patch), word);
@@ -218,11 +218,16 @@ fn held() -> Guest {
 fn a_held_backedge_outlives_its_head_but_not_its_source() {
     let mut g = held();
     let latch = g.root(CALLEE);
-    let patch = g.store.entries[&G].back[0];
+    let mut patch = g.store.entries[&G].back[0];
     let cold = g.word(patch);
     // As after the head's form took the backedge over.
     let body = g.store.entries[&G].body;
-    link(g.store.cache.as_mut().unwrap(), patch, body);
+    link(
+        g.store.cache.as_mut().unwrap(),
+        &mut g.store.chunks,
+        &mut patch,
+        body,
+    );
     assert_ne!(g.word(patch), cold);
     g.memory.write(G + 2, &[2]).unwrap();
     g.run(OTHER, 1);
@@ -372,34 +377,34 @@ fn cross_domain_bl_preserves_the_return_pc() {
     let mut cache = CodeCache::new(DOMAIN + (64 << 10)).unwrap();
     let saved = Reg::new(15);
     let root = cache
-        .append(&[
-            a::mov(X, saved, Reg::LR),
-            a::NOP,
-            a::ret(saved),
-            a::NOP,
-            a::NOP,
-            a::NOP,
-        ])
+        .append(&[a::mov(X, saved, Reg::LR), a::NOP, a::ret(saved)])
         .unwrap();
-    cache.select(DOMAIN, cache.len());
+    let veneer_slab = cache.append(&[a::NOP; 3]).unwrap();
+    let mut chunks = vec![Chunk {
+        veneers: Some((veneer_slab, veneer_slab + 12)),
+        ..Chunk::default()
+    }];
+    // Place target beyond ±128 MiB reach from `root + 4` so a lazy veneer is allocated.
+    cache.select(DOMAIN + 8, cache.len());
     let target = cache
         .append(&[a::movz(X, Reg::new(0), 42, 0), a::ret(Reg::LR)])
         .unwrap();
-    link(
-        &mut cache,
-        Patch {
-            at: root + 4,
-            cold: root + 8,
-            veneer: root + 12,
-            call: true,
-            source: (0, 0),
-            latch: None,
-        },
-        target,
-    );
+    let mut patch = Patch {
+        at: root + 4,
+        cold: root + 8,
+        veneer: 0,
+        call: true,
+        source: (0, 0),
+        latch: None,
+    };
+    link(&mut cache, &mut chunks, &mut patch, target);
     cache.sync();
-    assert_eq!(cache.word(root + 4), a::bl(8));
-    assert_eq!(cache.word(root + 20), a::br(Reg::new(6)));
+    assert_eq!(patch.veneer, veneer_slab);
+    assert_eq!(
+        cache.word(root + 4),
+        a::bl((veneer_slab - (root + 4)) as i32)
+    );
+    assert_eq!(cache.word(veneer_slab + 8), a::br(Reg::new(6)));
     // SAFETY: both sequences are synchronized AAPCS64 leaves in this lease.
     let run = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> u64>(root) };
     assert_eq!(unsafe { run() }, 42);

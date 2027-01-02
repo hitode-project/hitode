@@ -31,8 +31,8 @@ const V2: VReg = VReg::new(2);
 pub(super) struct Control {
     allowed: u32,
     desired: u32,
-    active: u32,
-    host_fpcr: u32,
+    pub(super) active: u32,
+    pub(super) host_fpcr: u32,
     host_fpsr: u32,
     guest_fpsr: u32,
     mxcsr: u32,

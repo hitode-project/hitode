@@ -69,7 +69,7 @@ fn first_root_reserves_shared_stubs_in_its_chunk() {
     let second = append(&mut cache, &mut chunks, &mut redirects, &mut unit).unwrap();
     assert_eq!(second, first + bytes);
     assert_eq!(chunks[0].stubs, None);
-    let (enter, leave, memory) = chunks[1].stubs.unwrap();
+    let (enter, leave, memory, _ret_miss) = chunks[1].stubs.unwrap();
     assert_eq!(enter, cache.base() + CHUNK);
     assert!(enter < leave && leave < first);
     for root in [first, second] {
@@ -220,4 +220,335 @@ fn an_access_can_return_to_the_window_without_oscillating() {
         assert_eq!(e.state.regs[0], address as u32 as u64);
         assert_eq!(e.code.native.faults, faults);
     }
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2
+#[test]
+fn tier1_cold_memory_is_compact_and_hot_end_avoids_cross_tbz() {
+    use crate::translate::front::amd64::trace;
+
+    const HEAD: u64 = 0x1_4000_0000;
+    let mut memory = SparseMemory::with_aperture(4, GuestVa(HEAD), 1 << 20).unwrap();
+    memory.map_zeroed(HEAD, 4096, Prot::RWX.into()).unwrap();
+    // Realistic load/store/stack/branch trace:
+    //   push rbp; mov eax,[rcx]; mov edx,[rcx+8]; add eax,edx;
+    //   mov [rcx+16],eax; test eax,eax; jz +0; pop rbp; ret
+    let code = [
+        0x55, // push rbp
+        0x8b, 0x01, // mov eax,[rcx]
+        0x8b, 0x51, 0x08, // mov edx,[rcx+8]
+        0x01, 0xd0, // add eax,edx
+        0x89, 0x41, 0x10, // mov [rcx+16],eax
+        0x85, 0xc0, // test eax,eax
+        0x74, 0x02, // jz +2
+        0x5d, // pop rbp
+        0xc3, // ret
+        0x90, 0xcc, // nop; int3
+    ];
+    memory.write(HEAD, &code).unwrap();
+    let path = trace(&mut memory, HEAD);
+    let window = memory.aperture().map(Into::into);
+    let unit = tier1::compile(&path, window, HostFeatures::get(), false, 0, false);
+    assert!(unit.hot_end > unit.entry / 4);
+    assert!(unit.hot_end < unit.words.len());
+    // Cold section stays compact (chunk-shared read/write/ret_miss stubs, zero eager NOP veneers).
+    let cold_words = unit.words.len() - unit.hot_end;
+    assert!(
+        cold_words <= 140,
+        "unexpectedly bloated cold section: {cold_words} words (total {})",
+        unit.words.len()
+    );
+    // Verify NO TBZ/TBNZ instruction in the hot section branches into the cold section.
+    for (idx, &w) in unit.words[..unit.hot_end].iter().enumerate() {
+        // TBZ/TBNZ encoding: bits [30:25] == 0b011011 (0x36/0x37/0xb6/0xb7).
+        if w & 0x7e00_0000 == 0x3600_0000 {
+            let imm14 = ((w >> 5) & 0x3fff) as i32;
+            let disp = (imm14 << 18) >> 18;
+            let target = (idx as isize + disp as isize) as usize;
+            assert!(
+                target < unit.hot_end,
+                "TBZ/TBNZ at hot word {idx} branches across hot_end ({}) to {target}",
+                unit.hot_end
+            );
+        }
+    }
+}
+
+// spec: A64-AMD64-1
+#[test]
+fn shadow_return_stack_resyncs_three_deep_and_unwinds_stale_entries() {
+    use super::super::ssa_run_tests::{DATA, G, SP, executor};
+
+    // f0: call f1; mov eax,1; int3
+    // f1: call f2; int3
+    // f2: call f3; int3
+    // f3: add rsp, 16; ret 0  (out-of-line return skipping f2 and f1 -> resyncs depth 2!)
+    let mut code = Vec::new();
+    // f0 (G + 0): call f1 (+6 -> G+11)
+    code.extend([0xe8, 6, 0, 0, 0]);
+    code.extend([0xb8, 1, 0, 0, 0, 0xcc]); // G+5: mov eax,1; int3
+    // f1 (G + 11): call f2 (G+17)
+    code.extend([0xe8, 1, 0, 0, 0, 0xcc]);
+    // f2 (G + 17): call f3 (G+23)
+    code.extend([0xe8, 1, 0, 0, 0, 0xcc]);
+    // f3 (G + 23): add rsp, 16; ret 0 (prevents stitching so shadow::pop runs)
+    code.extend([0x48, 0x83, 0xc4, 16, 0xc2, 0, 0]);
+
+    let mut e = executor(&code);
+    e.set_stack_bounds(DATA..SP);
+    // Warm up and run the 2-frame skip (depth 3 -> matches entry at depth -2).
+    while e.state.rip != G + 10 {
+        assert_eq!(e.dispatch(32), None);
+    }
+    assert_eq!(e.state.regs[0], 1);
+    assert_eq!(e.state.regs[4], SP);
+    assert_eq!(e.code.native.depth(), 0);
+
+    // Repeat with all units already placed and linked: should complete in ONE slice!
+    e.state.rip = G;
+    e.state.regs[0] = 0;
+    e.state.regs[4] = SP;
+    assert_eq!(e.dispatch(64), None);
+    assert_eq!(
+        (e.state.rip, e.state.regs[0], e.state.regs[4]),
+        (G + 10, 1, SP)
+    );
+    assert_eq!(e.code.native.depth(), 0);
+
+    // Now test >3-frame unwind (5 nested calls, innermost does `add rsp, 32; ret 0`
+    // back to the outermost caller): must unwind stale entries so depth returns to 0!
+    let mut deep = Vec::new();
+    for _ in 0..5 {
+        deep.extend([0xe8, 1, 0, 0, 0, 0xcc]); // call next; int3 (6 bytes each)
+    }
+    // At G + 30: add rsp, 32; ret 0 -> returns to G + 5!
+    deep.extend([0x48, 0x83, 0xc4, 32, 0xc2, 0, 0]);
+    let mut e2 = executor(&deep);
+    e2.set_stack_bounds(DATA..SP);
+    while e2.state.rip != G + 5 {
+        assert_eq!(e2.dispatch(32), None);
+    }
+    assert_eq!(e2.state.regs[4], SP);
+    assert_eq!(e2.code.native.depth(), 0);
+}
+
+// spec: A64-AMD64-1
+#[test]
+fn two_way_ibt_keeps_colliding_targets_and_populates_on_place() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    // Indirect jump dispatcher at G: jmp rax
+    let mut e = executor(&[0xff, 0xe0]);
+    let t1 = G + 0x1000;
+    // Collides with t1 in 15-bit folded set index: delta 0x8008 has bit 15 and bit 3,
+    // wait: (0x8008 ^ (0x8008 >> 12)) & 0x7fff == (0x8008 ^ 0x8) & 0x7fff == 0!
+    let t2 = t1 + 0x8008;
+    assert_eq!(
+        super::super::shadow::slot(t1),
+        super::super::shadow::slot(t2)
+    );
+    e.memory
+        .map_zeroed(t2 & !4095, 4096, Prot::RWX.into())
+        .unwrap();
+    e.memory.write(t1, &[0xb8, 1, 0, 0, 0, 0xcc]).unwrap();
+    e.memory.write(t2, &[0xb8, 2, 0, 0, 0, 0xcc]).unwrap();
+    // Place both targets.
+    for target in [t1, t2] {
+        e.state.rip = target;
+        assert_eq!(e.dispatch(1), None);
+    }
+    assert_ne!(e.code.native.ibt.lookup(t1), 0);
+    assert_ne!(e.code.native.ibt.lookup(t2), 0);
+    // Both colliding targets must hit inline through the 2-way IBT in a single slice!
+    for (target, expected) in [(t1, 1), (t2, 2), (t1, 1), (t2, 2)] {
+        e.state.rip = G;
+        e.state.regs[0] = target;
+        e.state.regs[0] = target;
+        assert_eq!(e.dispatch(2), None);
+        assert_eq!((e.state.rip, e.state.regs[0]), (target + 5, expected));
+    }
+    // Retiring t1 clears only t1, keeping t2 live in the same set.
+    e.memory.write(t1 + 1, &[9]).unwrap();
+    e.code.native.sync(&e.memory);
+    assert_eq!(e.code.native.ibt.lookup(t1), 0);
+    assert_ne!(e.code.native.ibt.lookup(t2), 0);
+}
+
+// spec: A64-AMD64-2
+#[test]
+fn mapping_generation_change_restores_sticky_16k_redirect() {
+    use super::super::ssa_run_tests::{DATA, G, executor};
+    if adv_cpu_core::virtual_memory::host_page_size().unwrap() == 4096 {
+        return;
+    }
+    // mov eax,[rsi]; int3
+    let mut e = executor(&[0x8b, 0x06, 0xcc]);
+    // Restrict neighbor 4 KiB page in the same 16 KiB granule so DATA faults once.
+    e.memory
+        .protect(DATA + 4096, 4096, Default::default())
+        .unwrap();
+    e.memory.write(DATA, &0x1234_5678u32.to_le_bytes()).unwrap();
+    e.state.regs[6] = DATA;
+    e.state.rip = G;
+    assert_eq!(e.dispatch(1), None);
+    assert_eq!(e.state.regs[0], 0x1234_5678);
+    assert_eq!(e.code.native.faults, 1);
+    assert!(!e.code.native.redirects.originals.is_empty());
+
+    // Simulate clearing PAGE_GUARD / VirtualProtect upgrading the granule back to RW.
+    e.memory
+        .protect(DATA + 4096, 4096, Prot::RW.into())
+        .unwrap();
+    // Next dispatch sees mapping_generation change, restores the site to the direct fast path,
+    // and executes with zero additional faults!
+    e.state.rip = G;
+    e.state.regs[0] = 0;
+    assert_eq!(e.dispatch(1), None);
+    assert_eq!(e.state.regs[0], 0x1234_5678);
+    assert_eq!(e.code.native.faults, 1);
+    assert!(e.code.native.redirects.originals.is_empty());
+}
+
+// spec: A64-AMD64-1, PROC-CLOCK-5
+#[test]
+fn pause_spin_loop_yields_after_burst_with_exact_charge_and_flags() {
+    use super::super::ssa_run_tests::{G, executor};
+    use crate::policy::amd64::PAUSE_BURST;
+
+    // Spin loop: dec rcx; pause; jne head; int3 (3 instructions per iteration)
+    let code = [0x48, 0xff, 0xc9, 0xf3, 0x90, 0x75, 0xf9, 0xcc];
+    let mut e = executor(&code);
+    let mut oracle = executor(&code);
+    // Warm up until the loop is promoted and its backedge runs natively.
+    e.state.regs[1] = 1000;
+    for _ in 0..2 * u32::from(tier2::HOT) {
+        e.state.rip = G;
+        assert_eq!(e.dispatch(3), None);
+    }
+    e.code.native.finish_compilation();
+    assert!(e.code.native.optimized(G));
+    // Reset to clean state and run a large fuel slice (65536): PAUSE burst must
+    // exit early cleanly after PAUSE_BURST iterations with exact charge & flags!
+    e.state.rip = G;
+    e.state.regs[1] = 1000;
+    oracle.state = e.state.clone();
+    let before = e.charged_instructions();
+    assert_eq!(e.dispatch(65536), None);
+    let charged = e.charged_instructions() - before;
+    let expected_steps = 3 * u64::from(PAUSE_BURST) - 1;
+    assert_eq!(charged, expected_steps);
+    assert_eq!(e.state.rip, G + 5);
+    for _ in 0..expected_steps {
+        oracle.state.step(&mut oracle.memory).unwrap();
+    }
+    assert_eq!(e.state, oracle.state);
+    assert_eq!(e.interpreter_fallbacks(), 0);
+}
+
+// spec: A64-AMD64-4
+#[test]
+fn join_relinks_existing_callers_for_promoted_tier2_loop() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    // Caller at G+0x1000 jumps into loop head at G.
+    // Loop at G: add eax, 1; dec ecx; jne G; int3
+    let loop_code = [0x83, 0xc0, 1, 0xff, 0xc9, 0x75, 0xf9, 0xcc];
+    let mut e = executor(&loop_code);
+    let caller = G + 0x1000;
+    let mut jmp = vec![0xe9];
+    jmp.extend((G.wrapping_sub(caller + 5) as i32).to_le_bytes());
+    e.memory.write(caller, &jmp).unwrap();
+    // Place caller first, then loop head so caller links to Tier-1 loop head.
+    e.state.regs[1] = 1;
+    e.state.rip = caller;
+    assert_eq!(e.dispatch(1), None);
+    assert_eq!(e.state.rip, G);
+    assert_eq!(e.dispatch(3), None);
+    assert_eq!(e.state.rip, G + 7);
+    let tier1_body = e.code.native.entries[&G].body;
+    // Warm loop head until promoted and compiled.
+    for _ in 0..2 * u32::from(tier2::HOT) {
+        e.state.regs[1] = 2;
+        e.state.rip = G;
+        assert_eq!(e.dispatch(10), None);
+    }
+    e.code.native.finish_compilation();
+    assert!(e.code.native.optimized(G));
+    // Force plain Tier-2 join (without private SSA body) to test Promotion::None relinking.
+    if !e.code.native.joined(G) {
+        e.code
+            .native
+            .entries
+            .get_mut(&G)
+            .unwrap()
+            .region
+            .as_mut()
+            .unwrap()
+            .ssa = None;
+        e.code.native.join(G);
+    }
+    let tier2_body = e.code.native.entries[&G].body;
+    assert_ne!(tier2_body, tier1_body);
+    assert_eq!(e.code.native.ibt.lookup(G), tier2_body);
+    // Verify caller's linked branch was patched to jump directly to tier2_body!
+    let patch = e
+        .code
+        .native
+        .edges
+        .linked
+        .of(G)
+        .into_iter()
+        .find(|p| p.source.0 == caller)
+        .expect("caller linked to loop head");
+    let cache = e.code.native.cache.as_ref().unwrap();
+    assert_eq!(
+        cache.word(patch.at),
+        a::b((tier2_body as isize - patch.at as isize) as i32)
+    );
+}
+
+// spec: A64-AMD64-4
+#[test]
+fn grow_skips_recompiling_identical_call_unit() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    // Indirect call to an unseen target: extend() cannot inline anything beyond
+    // the original 2-instruction unit, so grow() must NOT queue a zero-gain build.
+    let code = [0x90, 0xff, 0xd0, 0xcc]; // nop; call rax; int3
+    let mut e = executor(&code);
+    e.state.regs[0] = G + 0x1000;
+    e.memory.write(G + 0x1000, &[0xc3]).unwrap();
+    assert_eq!(e.dispatch(2), None);
+    assert!(e.code.native.entries.contains_key(&G));
+    assert!(e.code.native.compiler.is_none());
+    e.state.rip = G;
+    e.code.native.grow(&mut e.memory, &e.state);
+    assert!(e.code.native.entries[&G].sampled);
+    assert!(e.code.native.compiler.is_none());
+}
+
+// spec: A64-AMD64-4
+#[test]
+fn short_loop_head_below_trace_limit_enters_discover_on_external_backedge() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    // Head at G has < TRACE instructions (ends at a cross-page forward jump so
+    // it is not stitched); a block on the next page jumps back to G. Connecting
+    // that backedge must mark G Promotion::Discover even though count < TRACE.
+    let tail = G + 0x1000;
+    let mut head = vec![0x83, 0xc0, 1, 0xe9]; // add eax,1; jmp tail
+    head.extend((tail.wrapping_sub(G + 8) as i32).to_le_bytes());
+    let mut e = executor(&head);
+    let mut back = vec![0xff, 0xc9, 0x0f, 0x85]; // dec ecx; jne G
+    back.extend((G.wrapping_sub(tail + 8) as i32).to_le_bytes());
+    back.push(0xcc);
+    e.memory.write(tail, &back).unwrap();
+    e.state.regs[1] = 2;
+    assert_eq!(e.dispatch(2), None); // places G (count == 2 < TRACE)
+    assert!(e.code.native.entries[&G].count < TRACE as u64);
+    assert_eq!(e.dispatch(2), None); // places tail with backedge to G
+    assert!(matches!(
+        e.code.native.entries[&G].promotion,
+        Promotion::Discover
+    ));
 }

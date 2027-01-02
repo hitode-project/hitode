@@ -359,3 +359,68 @@ fn every_flag_image_crosses_native_code_with_all_its_readers() {
         assert_eq!(native.interpreter_fallbacks(), 0);
     }
 }
+
+// spec: A64-FLAG-2, A64-FLAG-3
+#[test]
+fn fused_memory_alu_and_input_overwriting_cmov_match_reference() {
+    // Tests:
+    // 1. add eax, [rdi]; jnz +2; inc edx   (memory-operand ALU producer + branch)
+    // 2. cmp eax, ebx; cmovl eax, ebx      (input-overwriting cmov with live flags)
+    // 3. pushfq; pop r8                    (observes flags from cmp across cmov!)
+    // 4. and eax, [rdi+8]; cmove eax, ecx  (memory-operand logic producer + overwriting cmov)
+    // 5. pushfq; pop r9                    (observes flags from and across cmov!)
+    // 6. int3
+    let code = [
+        0x03, 0x07, // add eax, [rdi]
+        0x75, 0x02, // jnz +2
+        0xff, 0xc2, // inc edx
+        0x39, 0xd8, // cmp eax, ebx
+        0x0f, 0x4c, 0xc3, // cmovl eax, ebx
+        0x9c, 0x41, 0x58, // pushfq; pop r8
+        0x23, 0x47, 0x08, // and eax, [rdi+8]
+        0x0f, 0x44, 0xc1, // cmove eax, ecx
+        0x9c, 0x41, 0x59, // pushfq; pop r9
+        0xcc, // int3
+    ];
+    let insns = crate::translate::front::amd64::trace(&mut cpu(&code).memory, CODE);
+    let (writes, _) = crate::translate::front::amd64::register_facts(&insns);
+    let plan = super::flags::analyze(&insns, &writes, false);
+    // Verify all three fusions are actually active!
+    assert!(
+        plan.ops[1].condition.is_some(),
+        "add eax,[rdi] + jnz should fuse"
+    );
+    assert!(
+        plan.ops[4].condition.is_some(),
+        "cmp eax,ebx + cmovl eax,ebx should fuse"
+    );
+    assert!(
+        plan.ops[8].condition.is_some(),
+        "and eax,[rdi+8] + cmove eax,ecx should fuse"
+    );
+
+    for (a, b, m0, m1) in [
+        (0u32, 5u32, 0u32, 0xffu32),
+        (10, 3, 5, 0),
+        (0xffff_ffff, 1, 1, 0xffff_ffff),
+        (0x8000_0000, 0x7fff_ffff, 0, 0x8000_0000),
+    ] {
+        let (mut native, mut reference) = (cpu(&code), cpu(&code));
+        for c in [&mut native, &mut reference] {
+            c.memory.write(DATA, &m0.to_le_bytes()).unwrap();
+            c.memory.write(DATA + 8, &m1.to_le_bytes()).unwrap();
+            c.state.rip = CODE;
+            c.state.regs[0] = u64::from(a);
+            c.state.regs[1] = 42;
+            c.state.regs[3] = u64::from(b);
+            c.state.regs[4] = STACK;
+            c.state.regs[7] = DATA;
+        }
+        assert_eq!(native.dispatch(32), None);
+        while reference.state.rip != CODE + code.len() as u64 - 1 {
+            reference.state.step(&mut reference.memory).unwrap();
+        }
+        assert_eq!(native.state, reference.state);
+        assert_eq!(native.interpreter_fallbacks(), 0);
+    }
+}

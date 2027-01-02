@@ -25,6 +25,7 @@ pub(super) enum Address {
 pub(super) struct Site {
     pub offset: usize,
     pub width: u32,
+    pub write: bool,
     pub resume: usize,
     pub checked: Option<crate::asm::Label>,
     pub tlb_rip: Option<u64>,
@@ -262,10 +263,13 @@ fn enter_body(a: &mut Asm, guest: u64) {
 }
 
 /// The BL in the owner entry returns directly to the linked entry.
-pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize, [usize; 3]) {
+pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize, [usize; 2], usize) {
     let mut a = Asm::new();
     enter_body(&mut a, guest);
     a.emit(a::ret(Reg::LR));
+    let exit_zero = a.label();
+    a.bind(exit_zero);
+    a.emit(a::movz(X, r(0), 0, 0));
     let exit = a.offset();
     a.emit(a::str(
         X,
@@ -276,20 +280,36 @@ pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize, [usize; 3]) {
     super::fp::restore(&mut a);
     leave(&mut a);
     let memory = super::memory::stubs(&mut a);
-    (a.finish(), exit, memory)
+    let ret_miss = super::shadow::ret_miss_stub(&mut a, exit_zero);
+    (a.finish(), exit, memory, ret_miss)
 }
 
 /// Call `f(state, runtime, fuel, argument) -> remaining fuel` between two
 /// linked bodies. The guest registers live in the state during the call. The
 /// flags compare the remaining fuel with the fuel before it.
-pub(super) fn call(a: &mut Asm, f: usize, argument: u64) {
+///
+/// When `fp_clean` is true, `f` never touches FPCR/FPSR so host FP state
+/// save/restore is omitted completely. Otherwise FPCR/FPSR are saved and
+/// restored only when `Runtime::fp.active != 0`.
+pub(super) fn call(a: &mut Asm, f: usize, argument: u64, fp_clean: bool) {
     // The registers of the first three guest integers survive the call.
     let (fpcr, fpsr, fuel) = (pinned(0), pinned(1), pinned(2));
     publish_linked(a);
+    if !fp_clean {
+        let active = offset_of!(super::shadow::Runtime, fp.active) as u32;
+        let host_fpcr = offset_of!(super::shadow::Runtime, fp.host_fpcr) as u32;
+        let skip = a.label();
+        a.emit(a::ldr(W, r(4), RUN, active));
+        a.cbz(W, false, r(4), skip);
+        a.emit_all(&[
+            a::mrs_fpcr(fpcr),
+            a::mrs_fpsr(fpsr),
+            a::ldr(W, r(4), RUN, host_fpcr),
+            a::msr_fpcr(r(4)),
+        ]);
+        a.bind(skip);
+    }
     a.emit_all(&[
-        a::mrs_fpcr(fpcr),
-        a::mrs_fpsr(fpsr),
-        a::msr_fpcr(Reg::ZR),
         a::mov(X, fuel, FUEL),
         a::mov(X, r(0), STATE),
         a::mov(X, r(1), RUN),
@@ -297,13 +317,16 @@ pub(super) fn call(a: &mut Asm, f: usize, argument: u64) {
     ]);
     imm(a, r(3), argument);
     imm(a, r(4), f as u64);
-    a.emit_all(&[
-        a::blr(r(4)),
-        a::msr_fpcr(fpcr),
-        a::msr_fpsr(fpsr),
-        a::mov(X, FUEL, r(0)),
-        a::cmp(X, FUEL, fuel, Lsl, 0),
-    ]);
+    a.emit(a::blr(r(4)));
+    if !fp_clean {
+        let active = offset_of!(super::shadow::Runtime, fp.active) as u32;
+        let skip = a.label();
+        a.emit(a::ldr(W, r(4), RUN, active));
+        a.cbz(W, false, r(4), skip);
+        a.emit_all(&[a::msr_fpcr(fpcr), a::msr_fpsr(fpsr)]);
+        a.bind(skip);
+    }
+    a.emit_all(&[a::mov(X, FUEL, r(0)), a::cmp(X, FUEL, fuel, Lsl, 0)]);
     reload_linked(a);
 }
 
@@ -312,7 +335,7 @@ pub(super) fn call(a: &mut Asm, f: usize, argument: u64) {
 pub(super) fn cached_loop(rip: u64, helper: usize) -> Vec<u32> {
     let mut a = Asm::new();
     let exit = a.label();
-    call(&mut a, helper, rip);
+    call(&mut a, helper, rip, false);
     a.emit(a::ldr(X, NEXT, STATE, RIP));
     a.b_cond(a::Cond::Eq, exit);
     super::shadow::indirect(&mut a, exit);

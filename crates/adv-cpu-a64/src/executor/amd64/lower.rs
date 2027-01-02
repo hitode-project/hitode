@@ -172,8 +172,8 @@ impl Lower<'_> {
     pub fn access(&mut self, word: u32, width: u32) {
         self.sites.push(Site {
             offset: self.a.offset(),
-
             width,
+            write: false,
             resume: 0,
             checked: None,
             tlb_rip: None,
@@ -283,6 +283,19 @@ impl Lower<'_> {
         let access = self.accesses.last_mut().unwrap();
         access.next = Some(i.next_ip());
         access.restore_flags = true;
+    }
+
+    /// Bounded spin-yield for PAUSE: after `PAUSE_BURST` executions in a slice,
+    /// exit cleanly to the owner so ready peer threads and interrupts run
+    /// promptly without distorting instruction counts.
+    pub fn pause(&mut self, exit: Label) {
+        let pauses = offset_of!(super::shadow::Runtime, pauses) as u32;
+        self.a.emit_all(&[
+            a::ldr(W, r(6), RUN, pauses),
+            a::sub_imm(W, r(6), r(6), 1, false),
+            a::str(W, r(6), RUN, pauses),
+        ]);
+        self.a.cbz(W, false, r(6), exit);
     }
 
     pub fn scalar(&mut self, i: &Instruction) {

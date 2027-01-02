@@ -15,7 +15,7 @@ pub(super) struct Active<'a> {
     pub base: usize,
     pub sites: Sites<'a>,
     pub runtime: usize,
-    pub soft: [Cell<Option<&'a Site>>; 16],
+    pub soft: [Cell<Option<(&'a Site, u64)>>; 16],
     #[cfg(test)]
     pub faults: Cell<usize>,
 }
@@ -78,11 +78,12 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
             #[cfg(test)]
             active.faults.set(active.faults.get().wrapping_add(1));
             if site.tlb_rip.is_some() {
+                let guest_addr = start.wrapping_sub(snapshot.gpr[BASE.number() as usize]);
                 // Signal context: bounded, allocation-free, one slot per PC.
                 for slot in &active.soft {
                     match slot.get() {
-                        Some(previous) if previous.offset != offset => continue,
-                        None => slot.set(Some(site)),
+                        Some((previous, _)) if previous.offset != offset => continue,
+                        None => slot.set(Some((site, guest_addr))),
                         _ => {}
                     }
                     break;

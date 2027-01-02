@@ -397,11 +397,11 @@ impl Analysis<'_> {
                         owed |= taken.1;
                     }
                 }
-                if stores(i) {
+                if stores(i) || i.mnemonic() == M::Pause {
                     owed |= ALL;
                 }
                 self.behind[n] = (needed, owed);
-                self.ops[n].condition = self.fuse(n, needed | owed);
+                self.ops[n].condition = self.fuse(n);
                 let reads = if self.ops[n].condition.is_some() {
                     0
                 } else {
@@ -428,11 +428,15 @@ impl Analysis<'_> {
     }
 
     /// Can this instruction use the host flags of the one before?
-    fn fuse(&self, n: usize, live: u32) -> Option<Cond> {
+    fn fuse(&self, n: usize) -> Option<Cond> {
         let j = &self.insns[n];
         let i = &self.insns[n.checked_sub(1)?];
         let op = i.mnemonic();
         let compare = matches!(op, M::Cmp | M::Test);
+        let same_reg_add_or_partial = matches!(op, M::Add | M::Sub)
+            && i.op1_kind() == K::Register
+            && i.op1_register().full_register() == i.op0_register().full_register()
+            && !(op == M::Sub && i.op1_register() == i.op0_register());
         if self.joins[n]
             || j.op_kinds().any(|k| k == K::Memory)
             || !compare
@@ -440,8 +444,8 @@ impl Analysis<'_> {
                     op,
                     M::Add | M::Sub | M::Inc | M::Dec | M::And | M::Or | M::Xor
                 ) || width(i) < 32
-                    || i.op_kinds().any(|k| k == K::Memory)
-                    || recipe(i).1.is_none())
+                    || i.op0_kind() == K::Memory
+                    || same_reg_add_or_partial)
         {
             return None;
         }
@@ -453,12 +457,7 @@ impl Analysis<'_> {
         {
             return None;
         }
-        // Later observers still need the inputs which the select replaces.
-        let inputs = (0..i.op_count())
-            .filter(|&n| i.op_kind(n) == K::Register)
-            .fold(0, |m, n| m | 1u16 << gpr(i.op_register(n)).index);
-        (j.is_jcc_short_or_near() || live & definitions(i).1 == 0 || self.writes[n] & inputs == 0)
-            .then_some(cond)
+        Some(cond)
     }
 
     /// Reserve inputs only while the definition can reach a recovery.
@@ -631,10 +630,14 @@ impl Analysis<'_> {
                         && self.insns[n].is_jcc_short_or_near()
                         && i.op0_kind() == K::Register
                         && width(i) >= 32
+                        && !(matches!(i.mnemonic(), M::Add | M::Sub) && i.op1_kind() == K::Memory)
                         && (!matches!(i.mnemonic(), M::Cmp | M::Test) || zero_test(i));
                 let rest = bits & owed & !settle;
                 if rest != 0 {
-                    pending.push(self.pending(from, rest));
+                    let mut p = self.pending(from, rest);
+                    let inputs = recipe(&self.insns[from]).1.unwrap_or(0);
+                    p.lost |= p.owed.slot.is_none() && self.writes[n] & inputs != 0;
+                    pending.push(p);
                 }
             } else {
                 if possibly != 0 && !self.fused(n) {
@@ -657,7 +660,7 @@ impl Analysis<'_> {
                             self.repeat(&pending);
                         }
                     }
-                    _ if stores(i) => after = self.observe(&pending),
+                    _ if stores(i) || i.mnemonic() == M::Pause => after = self.observe(&pending),
                     _ => {}
                 }
             }
@@ -882,6 +885,8 @@ impl Lower<'_> {
             self.a
                 .emit(a::fmov_from_v(X, r(1), a::VReg::new(v.number() as u8 + 1)));
             r(1)
+        } else if fresh {
+            Self::alu_register(i, 1, true)
         } else {
             self.alu_input(i, 1, false)
         };

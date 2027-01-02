@@ -25,8 +25,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-/// Room for a chunk's shared routines and for a kernel's backedge.
-const SLACK: usize = 4096;
+/// Room for a chunk's shared routines, lazy veneer slab, and a kernel's backedge.
+const SLACK: usize = 8192;
 
 /// RIP, ticket, counter and decoded instructions.
 type Unplaced = (u64, u64, usize, Vec<Instruction>);
