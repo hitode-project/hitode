@@ -210,10 +210,10 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 
 ### WINE-SYS-19 Short heap overruns
 
-**Rule**: Every heap block MUST have at least 16 unused bytes behind its data. A write into them MUST leave the heap and other blocks intact. `HeapSize` MUST return the requested size.
+**Rule**: `HeapSize` MUST return the requested size. Writes up to 16 bytes past a block over 16 bytes MUST leave the heap and other blocks intact. Consecutive 16-byte blocks of a fresh 32-bit heap MUST be 24 bytes apart.
 **Verification**: Test
 
-> Note: Translation patches replace a line in the game's buffer with a longer one. Windows places small blocks at random, so such a game crashes there in some runs. Wine's packed blocks made it crash in every run.
+> Note: Translation patches replace a line in the game's buffer with a longer one. Windows places small blocks at random, so such a game crashes there in some runs. Wine's packed blocks made it crash in every run. Another patch writes a font name into the second next 16-byte block, which needs the spacing of Windows.
 
 ### WINE-SYS-20 AMD64 system calls
 

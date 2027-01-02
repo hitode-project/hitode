@@ -1,5 +1,6 @@
-/* A write up to 16 bytes past a heap block leaves the heap and the other
- * blocks intact, inside and outside the low-fragmentation heap.
+/* A write up to 16 bytes past a heap block over 16 bytes leaves the heap and
+ * the other blocks intact, inside and outside the low-fragmentation heap.
+ * Consecutive 16-byte blocks of a fresh heap are 24 bytes apart.
  * Build: i686-w64-mingw32-gcc -O2 -Wall -o heap_overrun.exe heap_overrun.c */
 #include <windows.h>
 #include <stdio.h>
@@ -42,8 +43,23 @@ static int survives(HANDLE heap, SIZE_T size)
     return intact && HeapValidate(heap, 0, NULL);
 }
 
+/* Few enough blocks to stay outside the low-fragmentation heap. */
+static int packs_small_blocks(void)
+{
+    HANDLE heap = HeapCreate(0, 0x1000, 0);
+    unsigned char *last = HeapAlloc(heap, 0, 16);
+    int packed = last != NULL;
+    for (int i = 0; i < 7; i++) {
+        unsigned char *next = HeapAlloc(heap, 0, 16);
+        packed &= next - last == 24;
+        last = next;
+    }
+    return HeapDestroy(heap) && packed;
+}
+
 int main(void)
 {
+    check("packed", packs_small_blocks());
     HANDLE heap = HeapCreate(0, 0x1000, 0);
     /* Too large for a bin to fill up before the first overruns. */
     check("plain", survives(heap, 0x1e80));

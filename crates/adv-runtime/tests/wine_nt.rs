@@ -751,7 +751,7 @@ fn heap_blocks_absorb_short_overruns() {
     assert_checks(
         &text,
         "=ok",
-        &["plain", "small", "lfh_enabled", "lfh", "resized"],
+        &["packed", "plain", "small", "lfh_enabled", "lfh", "resized"],
     );
 }
 
