@@ -81,12 +81,43 @@ pub(super) const fn xmm(index: usize) -> VReg {
 }
 
 pub(super) fn imm(a: &mut Asm, rd: Reg, value: u64) {
-    let start = (value.trailing_zeros() / 16 * 16).min(48);
-    a.emit(a::movz(X, rd, (value >> start) as u16, start));
-    for shift in (start + 16..64).step_by(16) {
-        let part = (value >> shift) as u16;
-        if part != 0 {
-            a.emit(a::movk(X, rd, part, shift))
+    let parts = [
+        value as u16,
+        (value >> 16) as u16,
+        (value >> 32) as u16,
+        (value >> 48) as u16,
+    ];
+    let zeros = parts.iter().filter(|&&p| p == 0).count();
+    let ones = parts.iter().filter(|&&p| p == u16::MAX).count();
+    if zeros >= 3 {
+        let idx = parts.iter().position(|&p| p != 0).unwrap_or(0);
+        a.emit(a::movz(X, rd, parts[idx], (idx * 16) as u32));
+        return;
+    }
+    if ones >= 3 {
+        let idx = parts.iter().position(|&p| p != u16::MAX).unwrap_or(0);
+        a.emit(a::movn(X, rd, !parts[idx], (idx * 16) as u32));
+        return;
+    }
+    if a::bitmask(X, value).is_some() {
+        a.emit(a::orr_imm(X, rd, Reg::ZR, value));
+        return;
+    }
+    if ones > zeros {
+        let first = parts.iter().position(|&p| p != u16::MAX).unwrap();
+        a.emit(a::movn(X, rd, !parts[first], (first * 16) as u32));
+        for (idx, &part) in parts.iter().enumerate().skip(first + 1) {
+            if part != u16::MAX {
+                a.emit(a::movk(X, rd, part, (idx * 16) as u32));
+            }
+        }
+    } else {
+        let first = parts.iter().position(|&p| p != 0).unwrap();
+        a.emit(a::movz(X, rd, parts[first], (first * 16) as u32));
+        for (idx, &part) in parts.iter().enumerate().skip(first + 1) {
+            if part != 0 {
+                a.emit(a::movk(X, rd, part, (idx * 16) as u32));
+            }
         }
     }
 }

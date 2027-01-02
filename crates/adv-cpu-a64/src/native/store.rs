@@ -258,8 +258,12 @@ impl Chunk {
     /// Emission-time targets shared by several local instructions. Repointing
     /// one such instruction later uses its own slot.
     fn local(&mut self, cache: &mut CodeCache, target: usize) -> usize {
+        self.local_at(cache, cache.next(), target)
+    }
+
+    fn local_at(&mut self, cache: &mut CodeCache, from: usize, target: usize) -> usize {
         let base = cache.base();
-        if (cache.next() - base) / DOMAIN == (target - base) / DOMAIN {
+        if (from - base) / DOMAIN == (target - base) / DOMAIN {
             return target;
         }
         let offset = self.allocate();
@@ -744,7 +748,7 @@ impl<R> CodeStore<R> {
             }
             (self.cache.next(), false)
         };
-        let fallback = self.chunks[self.current].local(&mut self.cache, fallback);
+        let fallback = self.chunks[self.current].local_at(&mut self.cache, base, fallback);
         let mut entry = ingress::emit(
             (eip, index),
             &site.sample,
@@ -1047,7 +1051,7 @@ impl<R> CodeStore<R> {
         }
         let at = self.cache.next();
         let fallback = self.resident_fallback(eip).unwrap();
-        let fallback = self.chunks[self.current].local(&mut self.cache, fallback);
+        let fallback = self.chunks[self.current].local_at(&mut self.cache, at, fallback);
         let (words, points) = ingress::row_retry(eip, at, fallback);
         let Some(entry) = self.cache.append(&words) else {
             return false;
@@ -2336,9 +2340,30 @@ impl Faults {
         if index >= self.sites.len() {
             self.sites.resize_with(index + 1, Vec::new);
         }
+        let min_key = sites
+            .iter()
+            .map(|&(offset, _)| (base + offset) as u32)
+            .min()
+            .unwrap();
+        let prev_max = self.sites[index].last().map(|&(at, _)| at);
+        if prev_max.is_some_and(|max| min_key <= max) {
+            if index >= self.extra_sites.len() {
+                self.extra_sites.resize_with(index + 1, Vec::new);
+            }
+            let extra = &mut self.extra_sites[index];
+            for &(offset, site) in sites {
+                let key = (base + offset) as u32;
+                if extra.last().is_none_or(|&(last, _)| key > last) {
+                    extra.push((key, site));
+                } else {
+                    let at = extra.partition_point(|&(existing, _)| existing < key);
+                    extra.insert(at, (key, site));
+                }
+            }
+            return;
+        }
         let chunk = &mut self.sites[index];
         let prev_len = chunk.len();
-        let prev_max = chunk.last().map(|&(at, _)| at);
         // Doubling would leave up to half of a table of several megabytes
         // unused. A quarter still copies each site a bounded number of times.
         if chunk.capacity() - prev_len < sites.len() {
@@ -2352,9 +2377,6 @@ impl Faults {
         let suffix = &mut chunk[prev_len..];
         if !suffix.is_sorted_by_key(|&(at, _)| at) {
             suffix.sort_unstable_by_key(|&(at, _)| at);
-        }
-        if prev_max.is_some_and(|max| chunk[prev_len].0 < max) {
-            chunk.sort_unstable_by_key(|&(at, _)| at);
         }
     }
 

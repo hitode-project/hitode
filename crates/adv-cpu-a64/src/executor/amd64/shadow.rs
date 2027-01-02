@@ -340,16 +340,17 @@ pub(super) fn check_target(a: &mut Asm, fault: Label) {
     a.b_cond(Cond::Ne, fault);
 }
 
-/// 2-way set-associative indirect branch target table (131,072 sets × 2 ways,
-/// 262,144 total slots = 4 MiB).
-const SET_BITS: u32 = 17;
+/// 2-way set-associative indirect branch target table (32,768 sets × 2 ways,
+/// 65,536 total slots = 1 MiB, 64 × 16 KiB pages to stay inside Apple Silicon
+/// L1 dTLB while retaining low conflict rate).
+const SET_BITS: u32 = 15;
 pub(super) const SETS: usize = 1 << SET_BITS;
 pub(super) const WAYS: usize = 2;
 pub(super) const SLOTS: usize = SETS * WAYS;
 const HASH_SHIFT: u32 = 13;
 
 /// Fold high address bits and drop bit 0 so 16-byte aligned functions spread
-/// evenly across the 17-bit set index.
+/// evenly across the 15-bit set index.
 pub(super) const fn slot(rip: u64) -> usize {
     (((rip ^ (rip >> HASH_SHIFT)) >> 1) as usize) & (SETS - 1)
 }

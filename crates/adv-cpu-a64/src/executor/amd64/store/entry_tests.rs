@@ -133,7 +133,7 @@ fn linked_entry_refunds_short_fuel_and_a_refused_stack_guard() {
     e.state.rip = 4098;
     e.state.regs[4] = END - 8;
     assert_eq!(e.dispatch(2), None);
-    assert!(!e.code.native.entries[&4098].checked);
+    assert!(!e.code.native.checked(4098));
     e.state.regs[0] = 42;
     e.state.regs[4] -= 1;
     e.state.rflags = 0xad7;
@@ -145,7 +145,7 @@ fn linked_entry_refunds_short_fuel_and_a_refused_stack_guard() {
         assert_eq!(e.dispatch(fuel), None);
         assert_eq!(e.state, expected);
         assert_eq!(e.charged_instructions() - charged, 1);
-        assert_eq!(e.code.native.entries[&4098].checked, fuel == 3);
+        assert_eq!(e.code.native.checked(4098), fuel == 3);
         assert_eq!(e.code.native.counters[0], 1);
     }
     assert_eq!(e.dispatch(2), None);
@@ -933,7 +933,7 @@ fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
             .is_some()
     );
     assert_eq!(e.code.native.entries[&mid].born, mid_born);
-    assert!(e.code.native.entries[&mid].checked);
+    assert!(e.code.native.entries[&mid].guards.checked);
     let checked_body = e.code.native.entries[&mid].body;
     assert_ne!(checked_body, mid_body);
     let cache = e.code.native.cache.as_ref().unwrap();
@@ -959,4 +959,65 @@ fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
         assert_eq!(e.dispatch(6), None);
     }
     assert_eq!((e.state.rip, e.state.regs[0]), (mid + 8, 22));
+}
+
+// spec: A64-AMD64-4
+#[test]
+fn rejected_loop_discovery_stays_linked_across_hot_compaction() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    // Head at G jumps across a page to `tail`, which branches back to G.
+    // Because the head includes `int3`? No, make the loop exceed LOOP_LIMIT or
+    // contain an unrecoverable indirect jump so tier2::recover returns None.
+    // Here head jumps to tail (on next page), tail has an indirect jump / non-loop
+    // pattern: use `head` with `jmp tail`, and `tail` with `push rbp; pop rbp; dec ecx; jnz head`
+    // where head has `sub rsp, 8` (unbalanced RSP -> tier2::recover rejects it!).
+    let tail = G + 0x1000;
+    let mut head = vec![0x48, 0x83, 0xec, 0x08, 0xe9]; // sub rsp, 8; jmp tail
+    head.extend((tail.wrapping_sub(G + 9) as i32).to_le_bytes());
+    let mut e = executor(&head);
+    // tail: add rsp, 8; dec ecx; jne G; int3  (cross-page jump inside makes recover fail)
+    let mut back = vec![0x48, 0x83, 0xc4, 0x08, 0xff, 0xc9, 0x0f, 0x85];
+    back.extend((G.wrapping_sub(tail + 12) as i32).to_le_bytes());
+    back.push(0xcc);
+    e.memory.write(tail, &back).unwrap();
+
+    // Place head and tail so head enters Promotion::Discover.
+    e.state.regs[1] = 2;
+    assert_eq!(e.dispatch(2), None);
+    assert_eq!(e.dispatch(3), None);
+    assert!(matches!(
+        e.code.native.entries[&G].promotion,
+        Promotion::Discover
+    ));
+
+    // Warm head past HOT so promote() tries tier2::recover, rejects it, links
+    // the backedge, and clears `can_discover`.
+    for _ in 0..=u32::from(tier2::HOT) {
+        e.state.rip = G;
+        e.state.regs[1] = 2;
+        assert_eq!(e.dispatch(5), None);
+    }
+    assert!(matches!(
+        e.code.native.entries[&G].promotion,
+        Promotion::None
+    ));
+    assert!(!e.code.native.entries[&G].can_discover);
+
+    // Compact `tail` into ArenaKind::Hot: `G` must NOT re-enter Discover and
+    // `tail`'s backedge must stay linked directly to `G.body`!
+    {
+        let cache = e.code.native.cache.as_mut().unwrap();
+        let pad_words = vec![a::NOP; HOT_COLD_ARENA / 2];
+        assert!(cache.append(&pad_words).is_some());
+    }
+    e.state.rip = tail;
+    e.code.native.grow(&mut e.memory, &e.state);
+    e.code.native.finish_compilation();
+    assert!(e.code.native.entries[&tail].compacted);
+    assert!(matches!(
+        e.code.native.entries[&G].promotion,
+        Promotion::None
+    ));
+    assert!(e.code.native.entries[&G].back.is_empty());
 }

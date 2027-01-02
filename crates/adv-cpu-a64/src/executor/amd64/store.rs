@@ -13,7 +13,7 @@ use super::{
     ssa, tier1, tier2,
 };
 use crate::{
-    cache::{ArenaKind, CHUNK, CodeCache, HOT_COLD_ARENA, relocate_split_code},
+    cache::{ArenaKind, CHUNK, CodeCache, DOMAIN, HOT_COLD_ARENA, relocate_split_code},
     encode as a,
     policy::{
         amd64::{HOT, PAUSE_BURST, TRACE},
@@ -45,9 +45,9 @@ const VENEER_WORDS: usize = 3;
 const VENEER_SLOTS: usize = 256;
 const VENEER_SLAB_BYTES: usize = VENEER_SLOTS * VENEER_WORDS * 4;
 /// Cap on cumulative hot-section bytes compacted into `ArenaKind::Hot` since
-/// the last cache clear so steady-state hot working sets pack into a few
-/// 512 KiB sub-arenas without unbounded background recompilation.
-const COMPACT_BUDGET: usize = 4 << 20;
+/// the last cache clear so steady-state hot working sets pack into at most two
+/// 512 KiB sub-arenas (64 × 16 KiB pages, within Apple Silicon L1 iTLB).
+const COMPACT_BUDGET: usize = 1 << 20;
 
 /// One independently reusable range. An older body can still be linked
 /// after a checked rebuild, so record every placement, not just the last.
@@ -125,8 +125,10 @@ struct Entry {
     /// Guest IP of the final instruction (used to preserve loop-discovery
     /// `latch` metadata if this entry is compacted into `ArenaKind::Hot`).
     tail_ip: u64,
+    /// Bitmask of guest GPRs (`0..16`, bit 4 = `RSP`) guarded at the entry.
+    entry_guarded_regs: u16,
+    guards: tier1::GuardPolicy,
     can_discover: bool,
-    checked: bool,
     sampled: bool,
     /// True once placed into `CodeCache`'s dedicated `ArenaKind::Hot` sub-arena
     /// (or excluded from compaction), preventing redundant re-compaction.
@@ -721,7 +723,14 @@ impl Store {
     }
 
     fn drain(&mut self) {
-        while let Some(mut result) = self.compiler.as_mut().and_then(Compiler64::poll) {
+        let Some(first) = self.compiler.as_mut().and_then(Compiler64::poll) else {
+            return;
+        };
+        let _batch = crate::cache::write_batch();
+        let mut dirty = false;
+        let mut next = Some(first);
+        while let Some(mut result) = next {
+            next = self.compiler.as_mut().and_then(Compiler64::poll);
             // A surviving ticket still owns the same watched instructions
             // even if a write changed another page in this address space.
             if result.identity.0 != self.identity.0 {
@@ -815,6 +824,7 @@ impl Store {
                 .owners
                 .push((result.rip, entry.born));
             let hot_bytes = result.unit.hot_end * 4;
+            dirty = true;
             if compact_only {
                 let previous = match std::mem::replace(&mut entry.promotion, Promotion::None) {
                     Promotion::Compacting(_, runs) => runs,
@@ -827,6 +837,7 @@ impl Store {
                 } else {
                     Promotion::Stitched(previous)
                 };
+                entry.entry_guarded_regs = result.unit.entry_guarded_regs;
                 entry.compacted = true;
                 self.compacted_bytes += hot_bytes;
                 if let Some(cold) = placed.cold {
@@ -912,6 +923,7 @@ impl Store {
                 entry.promotion = Promotion::None;
                 self.async_tier2_compilations += 1;
             }
+            entry.entry_guarded_regs = result.unit.entry_guarded_regs;
             entry.count = result.count;
             entry.region = Some(Box::new(Region {
                 root,
@@ -921,16 +933,18 @@ impl Store {
                 bridge: bridge.map_or(Bridge::None, Bridge::Pending),
                 links: Some((result.unit.entry, result.unit.links)),
             }));
-            cache.sync();
             if !owned {
-                self.join(result.rip);
+                self.join_inner(result.rip, false);
             }
+        }
+        if dirty && let Some(cache) = self.cache.as_mut() {
+            cache.sync();
         }
     }
 
     /// Repoints an identical Tier-1 entry whose code was compacted into
     /// `ArenaKind::Hot`, preserving `fast_flags` direct callers, loop-discovery
-    /// `latch` metadata, and `entry.region`.
+    /// `latch` metadata, and `entry.region`. Caller synchronizes icache.
     fn compact_relink(&mut self, rip: u64, root: usize, start: usize, links: Vec<tier1::Link>) {
         let entry = self.entries.get_mut(&rip).unwrap();
         let cache = self.cache.as_mut().unwrap();
@@ -944,10 +958,10 @@ impl Store {
         if !matches!(entry.promotion, Promotion::MonoSha256) {
             self.ibt.update(rip, body);
         }
-        let mut cursor = self.edges.linked.walk(rip);
-        while let Some(mut patch) = self.edges.linked.next(&mut cursor) {
+        let mut list = self.edges.linked.take(rip);
+        while let Some(patch) = self.edges.linked.pop(&mut list) {
             if links::live(&self.entries, patch.source) {
-                link(cache, &mut self.chunks, &mut patch, body);
+                self.edges.enter(cache, &mut self.chunks, rip, patch, body);
             }
         }
         if !discovering {
@@ -968,13 +982,17 @@ impl Store {
             self.edges
                 .connect(cache, &mut self.chunks, &mut self.entries, patch, l.target);
         }
-        cache.sync();
     }
 
     /// Runs a region between its neighbors without the owner. The owner
     /// tries a kernel, a split or a private body at every arrival,
     /// so a region with one of these stays apart.
     fn join(&mut self, rip: u64) {
+        let _batch = crate::cache::write_batch();
+        self.join_inner(rip, true);
+    }
+
+    fn join_inner(&mut self, rip: u64, sync: bool) {
         let entry = self.entries.get_mut(&rip).unwrap();
         let region = entry.region.as_mut().unwrap();
         let Some((start, links)) = region.links.take() else {
@@ -988,28 +1006,35 @@ impl Store {
         if !matches!(entry.promotion, Promotion::MonoSha256) {
             self.ibt.update(rip, body);
         }
-        let mut cursor = self.edges.linked.walk(rip);
-        while let Some(mut patch) = self.edges.linked.next(&mut cursor) {
+        let mut list = self.edges.linked.take(rip);
+        while let Some(mut patch) = self.edges.linked.pop(&mut list) {
             if links::live(&self.entries, patch.source) {
-                let to = if patch.fast_flags { patch.cold } else { body };
-                link(cache, &mut self.chunks, &mut patch, to);
+                if patch.fast_flags {
+                    let cold = patch.cold;
+                    link(cache, &mut self.chunks, &mut patch, cold);
+                } else {
+                    self.edges.enter(cache, &mut self.chunks, rip, patch, body);
+                }
             }
         }
         let entry = self.entries.get_mut(&rip).unwrap();
-        for patch in std::mem::take(&mut entry.back) {
-            let to = if patch.fast_flags {
-                patch.cold
+        for mut patch in std::mem::take(&mut entry.back) {
+            if patch.fast_flags {
+                let cold = patch.cold;
+                link(cache, &mut self.chunks, &mut patch, cold);
             } else {
-                entry.body
-            };
-            self.edges.enter(cache, &mut self.chunks, rip, patch, to);
+                self.edges
+                    .enter(cache, &mut self.chunks, rip, patch, entry.body);
+            }
         }
         for l in &links {
             let patch = Patch::new(l, root, origin);
             self.edges
                 .connect(cache, &mut self.chunks, &mut self.entries, patch, l.target);
         }
-        cache.sync();
+        if sync {
+            cache.sync();
+        }
     }
 
     /// Whether the region runs between its neighbors without the owner.
@@ -1021,7 +1046,18 @@ impl Store {
 
     #[cfg(test)]
     pub fn checked(&self, rip: u64) -> bool {
-        self.entries[&rip].checked
+        let g = self.entries[&rip].guards;
+        g.checked || g.rejected_regs != 0
+    }
+
+    #[cfg(test)]
+    pub fn guard_state(&self, rip: u64) -> (u16, bool, u16) {
+        let e = &self.entries[&rip];
+        (
+            e.guards.rejected_regs,
+            e.guards.checked,
+            e.entry_guarded_regs,
+        )
     }
 
     #[cfg(test)]
@@ -1224,7 +1260,11 @@ impl Store {
         let Some(entry) = self.entries.get(&rip) else {
             return;
         };
+        let same_domain = self.cache.as_ref().is_some_and(|c| {
+            (entry.root - c.base()) / DOMAIN == c.used().saturating_sub(1) / DOMAIN
+        });
         if entry.compacted
+            || !same_domain
             || entry.sampled
             || entry.region.is_some()
             || entry.kernel.is_some()
@@ -1249,7 +1289,7 @@ impl Store {
             window: memory.aperture().map(Into::into),
             features: self.features.unwrap_or_else(HostFeatures::get),
             counter: entry.counter,
-            checked: entry.checked,
+            guards: entry.guards,
             exit_live,
             pointer: 0,
         }) else {
@@ -1271,10 +1311,16 @@ impl Store {
                 .cache
                 .as_ref()
                 .is_some_and(|c| c.used() > 2 * HOT_COLD_ARENA);
+        let cache_domain = self
+            .cache
+            .as_ref()
+            .map(|c| (c.base(), c.used().saturating_sub(1) / DOMAIN));
         let Some(entry) = self.entries.get_mut(&rip) else {
             return;
         };
-        let want_compact = can_compact && !entry.compacted;
+        let same_domain =
+            cache_domain.is_some_and(|(base, dom)| (entry.root - base) / DOMAIN == dom);
+        let want_compact = can_compact && same_domain && !entry.compacted;
         if (entry.sampled && !want_compact)
             || entry.region.is_some()
             || entry.kernel.is_some()
@@ -1388,7 +1434,7 @@ impl Store {
             window: memory.aperture().map(Into::into),
             features: self.features.unwrap_or_else(HostFeatures::get),
             counter: entry.counter,
-            checked: entry.checked,
+            guards: entry.guards,
             exit_live,
             pointer: state.regs[5].wrapping_sub(state.regs[4]),
         }) else {
@@ -1477,14 +1523,16 @@ impl Store {
         &mut self,
         memory: &mut SparseMemory,
         state: &Amd64State,
-        checked: bool,
+        guards: impl Into<tier1::GuardPolicy>,
         fuel: u64,
     ) -> Option<()> {
+        let guards = guards.into();
         let rip = state.rip;
         // Only the owner requests a bounded prefix. It can extend beyond
         // the original cold unit once the region has been installed.
         let prefix = fuel != u64::MAX;
-        let mut warm = if checked || prefix {
+        let rebuild = guards.checked || guards.rejected_regs != 0;
+        let mut warm = if rebuild || prefix {
             None
         } else {
             self.claim(memory, rip)
@@ -1493,10 +1541,10 @@ impl Store {
             (std::mem::take(&mut ready.insns), ready.kernel.take())
         } else if prefix {
             (trace_until(memory, rip, fuel as usize, u64::MAX), None)
-        } else if checked && let Some(entry) = self.entries.get(&rip).filter(|e| e.region.is_some())
+        } else if rebuild && let Some(entry) = self.entries.get(&rip).filter(|e| e.region.is_some())
         {
             // A guard failure must rebuild the installed loop, including
-            // its latch, so the checked body can earn its own region.
+            // its latch, so the rebuilt body can earn its own region.
             let insns = trace_until(memory, rip, entry.count as usize, u64::MAX);
             let kernel = Kernel::detect(&insns);
             (insns, kernel)
@@ -1523,11 +1571,17 @@ impl Store {
         }
         let reserved = warm.as_ref().map(|ready| ready.counter);
         let existing = self.entries.get(&rip).map(|e| e.counter);
+        let keep_hot = !prefix && self.entries.get(&rip).is_some_and(|e| e.compacted);
         let counter = reserved.or(existing).unwrap_or_else(|| {
             let free = self.free_counters.last().copied();
             free.unwrap_or(self.counters.len())
         });
         let mut promotion = Promotion::None;
+        let effective_guards = if prefix {
+            tier1::GuardPolicy::CHECKED
+        } else {
+            guards
+        };
         let mut unit = if let Some(ready) = warm {
             ready.unit
         } else {
@@ -1542,7 +1596,7 @@ impl Store {
                 self.features.unwrap_or_else(HostFeatures::get),
                 false,
                 counter,
-                checked || prefix,
+                effective_guards,
                 &exit_live,
             )
         };
@@ -1552,6 +1606,12 @@ impl Store {
             kernel.attach(&mut unit, rip);
             kernel
         });
+        let arena = if keep_hot {
+            ArenaKind::Hot
+        } else {
+            ArenaKind::Cold
+        };
+        let _batch = crate::cache::write_batch();
         let cache = self.cache.as_mut()?;
         let placed = match append(
             cache,
@@ -1559,20 +1619,22 @@ impl Store {
             &mut self.redirects,
             &mut unit,
             true,
-            ArenaKind::Cold,
+            arena,
         ) {
             Ok(placed) => placed,
             Err(bytes) => {
+                drop(_batch);
                 self.free_counters.extend(reserved);
                 self.rollover(bytes);
                 if prefix && !self.entries.contains_key(&rip) {
                     self.place(memory, state, false, u64::MAX)?;
                 }
-                return self.place(memory, state, checked, fuel);
+                return self.place(memory, state, guards, fuel);
             }
         };
         let root = placed.root;
         let body = root + unit.entry;
+        let entry_guarded_regs = unit.entry_guarded_regs;
         for i in &insns {
             if let Some(value) = SimdValue::decode(i) {
                 self.values.insert(i.ip(), value);
@@ -1622,11 +1684,15 @@ impl Store {
         let mut back = Vec::new();
         let mut born = cache.emitted();
         let mut replacing = false;
+        let mut prev_sampled = false;
+        let mut prev_compacted = false;
         if let Some(old) = self.entries.get_mut(&rip) {
             replacing = true;
             born = old.born;
+            prev_sampled = old.sampled;
+            prev_compacted = old.compacted;
             self.warm.release(old.ahead);
-            // External latches still own live patches after a checked rebuild.
+            // External latches still own live patches after a guard rebuild.
             // This head stays a dependent of each of them.
             back = std::mem::take(&mut old.back);
             back.retain(|patch| patch.latch.is_some());
@@ -1671,29 +1737,38 @@ impl Store {
                 kernel,
                 count,
                 tail_ip: latch,
+                entry_guarded_regs,
+                guards: effective_guards,
                 can_discover,
-                checked,
-                sampled: false,
-                compacted: false,
+                sampled: prev_sampled,
+                compacted: prev_compacted,
                 fast_flag_entry: false,
                 ahead: 0,
             },
         );
         if replacing && !waiting {
-            // Relink existing live callers to the checked body, and redirect
-            // any fast-flag shortcuts back to their settlement stubs so a
-            // checked rebuild can never observe deferred caller flags.
+            // Relink existing live callers to the rebuilt body. A full checked
+            // rebuild redirects `fast_flags` shortcuts to their settlement stubs;
+            // a partial per-register revocation keeps the same flag-killing
+            // prefix and preserves `fast_flag_entry` for any linked shortcut.
+            let mut has_fast_flag_caller = false;
             let mut list = self.edges.linked.take(rip);
             while let Some(mut patch) = self.edges.linked.pop(&mut list) {
                 if !links::live(&self.entries, patch.source) {
                     continue;
                 }
-                if patch.fast_flags {
+                if patch.fast_flags && effective_guards.checked {
                     let cold = patch.cold;
                     link(cache, &mut self.chunks, &mut patch, cold);
                 } else {
+                    if patch.fast_flags {
+                        has_fast_flag_caller = true;
+                    }
                     self.edges.enter(cache, &mut self.chunks, rip, patch, body);
                 }
+            }
+            if has_fast_flag_caller {
+                self.entries.get_mut(&rip).unwrap().fast_flag_entry = true;
             }
         }
         if !waiting {
@@ -1758,6 +1833,7 @@ impl Store {
                 self.compiler = Compiler64::new().ok();
             }
             let Some(insns) = insns.filter(|_| self.compiler.is_some()) else {
+                let _batch = crate::cache::write_batch();
                 let cache = self.cache.as_mut().unwrap();
                 let body = entry.body;
                 for patch in std::mem::take(&mut entry.back) {
@@ -1765,6 +1841,7 @@ impl Store {
                 }
                 cache.sync();
                 entry.promotion = Promotion::None;
+                entry.can_discover = false;
                 return;
             };
             // A forward edge can skip bytes that Tier 1 never placed.
@@ -1807,7 +1884,7 @@ impl Store {
                 window: memory.aperture().map(Into::into),
                 features: self.features.unwrap_or_else(HostFeatures::get),
                 counter: entry.counter,
-                checked: entry.checked,
+                guards: entry.guards,
                 exit_live,
                 pointer: state.regs[5].wrapping_sub(state.regs[4]),
             }) {
@@ -1959,6 +2036,7 @@ impl Store {
                     state.rip != rip && self.ibt.lookup(state.rip) != 0
                 });
                 if let Some(relink) = relink {
+                    let _batch = crate::cache::write_batch();
                     let cache = self.cache.as_mut().unwrap();
                     for patch in &mut entry.back {
                         let to = match relink {
@@ -2114,6 +2192,7 @@ impl Store {
         let runtime = chain.runtime;
         // Patch all recorded sites once the owner has the cache back.
         if active.has_soft_faults() || !self.redirects.ready.is_empty() {
+            let _batch = crate::cache::write_batch();
             let cache = self.cache.as_mut().unwrap();
             let mut patched = false;
             for (pc, rip, word) in self.redirects.ready.drain(..) {
@@ -2167,11 +2246,20 @@ impl Store {
         if ordinary && remaining < fuel && !plan::hot(self.counters[counter]) {
             self.counters[counter] += 1;
         }
-        if result == abi::GUARD_MID {
-            if self.entries.get(&guard_entry).is_some_and(|e| !e.checked) {
+        if result & 0xff == abi::GUARD_MID {
+            let reg = ((result >> 8) & 0xf) as u8;
+            if let Some(entry) = self.entries.get(&guard_entry)
+                && !entry.guards.checked
+            {
+                let mut next = entry.guards;
+                if next.allows_reg(reg) {
+                    next.rejected_regs |= 1u16 << reg;
+                } else {
+                    next = tier1::GuardPolicy::CHECKED;
+                }
                 let saved_rip = state.rip;
                 state.rip = guard_entry;
-                self.place(memory, state, true, u64::MAX)
+                self.place(memory, state, next, u64::MAX)
                     .expect("guarded executable entry");
                 state.rip = saved_rip;
             }
@@ -2182,11 +2270,43 @@ impl Store {
             };
         }
         if result == abi::GUARD {
-            let retry = remaining == fuel
-                || self.entries[&state.rip].fast_flag_entry
-                    && remaining >= self.entries[&state.rip].count;
-            if !self.entries[&state.rip].checked {
-                self.place(memory, state, true, u64::MAX)
+            let entry = &self.entries[&state.rip];
+            let retry = remaining == fuel || entry.fast_flag_entry && remaining >= entry.count;
+            if !entry.guards.checked {
+                let mut next = entry.guards;
+                if !super::fp::exceptions_masked(state.mxcsr) {
+                    next = tier1::GuardPolicy::CHECKED;
+                } else if let Some(w) = memory.aperture() {
+                    let base = w.guest_base().0;
+                    let width = w.width() as u64;
+                    let guarded = entry.entry_guarded_regs & !next.rejected_regs;
+                    for r in 0..16u8 {
+                        if r == 4 || guarded & (1u16 << r) == 0 {
+                            continue;
+                        }
+                        if state.regs[usize::from(r)].wrapping_sub(base) >= width {
+                            next.rejected_regs |= 1u16 << r;
+                        }
+                    }
+                    if guarded & (1u16 << 4) != 0 {
+                        let rsp = state.regs[4];
+                        let rsp_off = rsp.wrapping_sub(base);
+                        let bad_rsp = rsp_off < 4096
+                            || rsp_off >= width.saturating_sub(4096)
+                            || (rsp & 7) != 0
+                            || (next.rejected_regs == entry.guards.rejected_regs
+                                && (rsp & 15) != 0);
+                        if bad_rsp {
+                            next.rejected_regs |= 1u16 << 4;
+                        }
+                    }
+                    if next.rejected_regs == entry.guards.rejected_regs {
+                        next = tier1::GuardPolicy::CHECKED;
+                    }
+                } else {
+                    next = tier1::GuardPolicy::CHECKED;
+                }
+                self.place(memory, state, next, u64::MAX)
                     .expect("guarded executable entry");
             }
             return if retry {

@@ -47,6 +47,25 @@ pub(super) fn alu_immediate(i: &Instruction) -> Option<(u32, bool)> {
     }
 }
 
+pub(super) fn neg_alu_immediate(i: &Instruction) -> Option<(u32, bool)> {
+    match i.mnemonic() {
+        M::Add | M::Sub | M::Cmp if !matches!(i.op1_kind(), K::Register | K::Memory) => {
+            match width(i) {
+                64 => (i.immediate(1) as i64)
+                    .checked_neg()
+                    .filter(|&v| v > 0)
+                    .and_then(|v| immediate(v as u64)),
+                32 => (i.immediate(1) as i32)
+                    .checked_neg()
+                    .filter(|&v| v > 0)
+                    .and_then(|v| immediate(v as u64)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn zero_test(i: &Instruction) -> bool {
     match i.mnemonic() {
         M::Test => i.op1_register() == i.op0_register(),
@@ -79,6 +98,9 @@ pub(super) struct Demand {
     /// Take the condition from the NZCV of the preceding instruction.
     pub condition: Option<Cond>,
     pub zero_branch: bool,
+    /// Fuse `test reg, (1<<bit); jz/jnz` or sign-bit `test`/`cmp 0; js/jns/jl/jge`
+    /// directly into `tbz`/`tbnz` `(bit_in_gpr64, branch_if_nonzero)`.
+    pub bit_branch: Option<(u8, bool)>,
     /// Bits of that instruction needed in FLAGS after this one.
     pub settle: u32,
     /// The same on a taken edge to a place in this unit.
@@ -92,6 +114,47 @@ pub(super) struct Demand {
     pub cold_after: Vec<Owed>,
     /// Whether `cold_after` may still read fresh NZCV/scratch inputs from `n - 1`.
     pub cold_after_fresh: bool,
+}
+
+impl Demand {
+    /// True when the fused producer must actually set host NZCV flags.
+    #[inline]
+    pub fn needs_nzcv(&self) -> bool {
+        self.condition.is_some() && !self.zero_branch && self.bit_branch.is_none()
+    }
+
+    /// True when a fused `CMP`/`TEST` at `producer` must materialize its result
+    /// in `r(6)` for a fresh consumer on this instruction; false lets `fast_alu`
+    /// emit `Reg::ZR` (`cmp`/`tst`) without clobbering `Reuse::guard` (`x6`).
+    pub fn compare_needs_z(&self, op: M, producer: usize, bits: u32, keep: Option<u8>) -> bool {
+        if !self.needs_nzcv() {
+            return false;
+        }
+        if (op == M::Test && keep.is_some()) || bits < 32 {
+            return true;
+        }
+        let reads_z = |mask: u32, known_zero: bool| -> bool {
+            if mask == 0 || known_zero {
+                return false;
+            }
+            if op == M::Test {
+                mask & F::PF != 0 || super::lower::nibble(mask) == 1 << abi::SIGN
+            } else {
+                mask & (F::PF | F::AF) != 0
+            }
+        };
+        let fallthrough_zero = self.condition == Some(Cond::Ne);
+        let taken_zero = self.condition == Some(Cond::Eq);
+        if reads_z(self.settle, fallthrough_zero) || reads_z(self.taken, taken_zero) {
+            return true;
+        }
+        let fresh_owed = |list: &[Owed]| {
+            list.iter()
+                .filter(|o| o.at == producer && !o.carried)
+                .any(|o| reads_z(o.bits, taken_zero))
+        };
+        fresh_owed(&self.after) || (self.cold_after_fresh && fresh_owed(&self.cold_after))
+    }
 }
 
 pub(super) struct Plan {
@@ -1010,6 +1073,44 @@ impl Analysis<'_> {
                         && width(i) >= 32
                         && !(matches!(i.mnemonic(), M::Add | M::Sub) && i.op1_kind() == K::Memory)
                         && (!matches!(i.mnemonic(), M::Cmp | M::Test) || zero_test(i));
+                self.ops[n].bit_branch = if !self.ops[n].zero_branch
+                    && self.insns[n].is_jcc_short_or_near()
+                    && i.op0_kind() == K::Register
+                    && self.ops[from].keep.is_none()
+                {
+                    let cond = self.ops[n].condition;
+                    if i.mnemonic() == M::Test
+                        && !matches!(i.op1_kind(), K::Register | K::Memory)
+                        && matches!(cond, Some(Cond::Eq | Cond::Ne))
+                    {
+                        let bits = width(i);
+                        let imm = if bits == 64 {
+                            i.immediate(1)
+                        } else {
+                            i.immediate(1) & ((1u64 << bits) - 1)
+                        };
+                        imm.is_power_of_two().then(|| {
+                            let reg = gpr(i.op0_register());
+                            (
+                                (reg.shift + imm.trailing_zeros()) as u8,
+                                cond == Some(Cond::Ne),
+                            )
+                        })
+                    } else if matches!(i.mnemonic(), M::Test | M::Cmp)
+                        && width(i) >= 32
+                        && zero_test(i)
+                    {
+                        match cond {
+                            Some(Cond::Mi | Cond::Lt) => Some(((width(i) - 1) as u8, true)),
+                            Some(Cond::Pl | Cond::Ge) => Some(((width(i) - 1) as u8, false)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let rest = bits & owed & !settle;
                 if rest != 0 {
                     let mut p = self.pending(from, rest);
@@ -1110,7 +1211,7 @@ impl Lower<'_> {
 
     /// Emit the instruction in its architectural destination and leave at
     /// most NZCV. An observer of its flags computes them from the inputs.
-    pub fn fast_alu(&mut self, i: &Instruction, set: bool) {
+    pub fn fast_alu(&mut self, i: &Instruction, set: bool, discard_z: bool) {
         let op = i.mnemonic();
         let size = if width(i) == 64 { X } else { W };
         let compare = matches!(op, M::Cmp | M::Test);
@@ -1119,10 +1220,28 @@ impl Lower<'_> {
         if compare && !set && self.keep.is_none() && !i.op_kinds().any(|k| k == K::Memory) {
             return;
         }
+        // `xor r, r` / `sub r, r` with dead flags: break false read dependency.
+        if !set
+            && self.keep.is_none()
+            && matches!(op, M::Xor | M::Sub)
+            && i.op0_kind() == K::Register
+            && i.op1_kind() == K::Register
+            && i.op0_register() == i.op1_register()
+            && width(i) >= 32
+        {
+            let x = abi::pinned(gpr(i.op0_register()).index);
+            self.a.emit(a::movz(size, x, 0, 0));
+            return;
+        }
         let x = self.alu_input(i, 0, true);
-        // A fused select can use x2. Keep the comparison result in x6
-        // until its immediate observers have read it and NZCV.
-        let z = if compare { r(6) } else { x };
+        // A fused select can use x2. Keep the comparison result in x6 only
+        // when an immediate observer reads it; otherwise target ZR so x6
+        // (`Reuse::guard`) survives across fused comparisons.
+        let z = if compare {
+            if discard_z { Reg::ZR } else { r(6) }
+        } else {
+            x
+        };
         let sub = matches!(op, M::Sub | M::Dec | M::Cmp);
         if let Some((v, shift)) = short {
             self.keep_inputs(i, x, r(1));
@@ -1136,6 +1255,21 @@ impl Lower<'_> {
                 self.a.emit(f(size, z, x, v, shift));
             }
             return;
+        }
+        if self.keep.is_none()
+            && let Some((v, shift)) = neg_alu_immediate(i)
+        {
+            if !set && matches!(op, M::Add | M::Sub) {
+                let f = if op == M::Add { a::sub_imm } else { a::add_imm };
+                self.a.emit(f(size, x, x, v, shift));
+                return;
+            }
+            if set && op == M::Cmp && discard_z {
+                // `ADDS ZR, x, #k` sets identical N, Z, C, V to `SUBS ZR, x, #-k`
+                // for all `1 <= k < 2^24` (and `discard_z` guarantees AF/PF are dead).
+                self.a.emit(a::adds_imm(size, Reg::ZR, x, v, shift));
+                return;
+            }
         }
         let mask = if !arithmetic && !matches!(i.op1_kind(), K::Register | K::Memory) {
             let value = i.immediate(1);

@@ -884,6 +884,12 @@ impl Translator<'_> {
             self.emit(movz(W, rd, low, 0));
         } else if low == 0 {
             self.emit(movz(W, rd, high, 16));
+        } else if high == u16::MAX {
+            self.emit(movn(W, rd, !low, 0));
+        } else if low == u16::MAX {
+            self.emit(movn(W, rd, !high, 16));
+        } else if bitmask(W, u64::from(value)).is_some() {
+            self.emit(orr_imm(W, rd, Reg::ZR, u64::from(value)));
         } else {
             self.emit(movz(W, rd, low, 0));
             self.emit(movk(W, rd, high, 16));

@@ -424,8 +424,19 @@ impl Lower<'_> {
         }
         if bits >= 32 && i.op0_kind() == K::Register && matches!(op, M::And | M::Or | M::Xor) {
             let set = self.want & (F::ZF | F::SF) != 0 && nibble(self.want) != 1 << SIGN;
-            self.fast_alu(i, set);
+            self.fast_alu(i, set, false);
             return self.logic_flags(op, bits, abi::pinned(gpr(i.op0_register()).index), true);
+        }
+        if bits >= 32
+            && i.op0_kind() == K::Register
+            && op == M::Test
+            && self.keep.is_none()
+            && self.want & (F::ZF | F::SF) != 0
+            && nibble(self.want) != 1 << SIGN
+        {
+            let need_z = self.want & F::PF != 0;
+            self.fast_alu(i, true, !need_z);
+            return self.logic_flags(op, bits, if need_z { r(6) } else { Reg::ZR }, true);
         }
         let immediate = super::flags::alu_immediate(i);
         // The bit above a narrow sum with a carry holds the next one. All

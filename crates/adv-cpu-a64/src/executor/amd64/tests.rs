@@ -2205,7 +2205,7 @@ fn emitted_hot_path_costs() {
             );
             let body = |n: usize| &unit.words[unit.offsets[n]..unit.offsets[n + 1]];
             assert_eq!(body(0), [a::add_imm(W, pinned(0), pinned(0), 1, false)]);
-            assert_eq!(body(1), [a::subs_imm(W, r(6), pinned(1), 3, false)]);
+            assert_eq!(body(1), [a::cmp_imm(W, pinned(1), 3, false)]);
             assert_eq!(body(2).len(), 1);
             assert_eq!(body(2)[0] & 0xff00_001f, a::b_cond(Cond::Lt, 0));
             assert_eq!(body(5), [a::ldr(X, pinned(3), STACK, 8)]);

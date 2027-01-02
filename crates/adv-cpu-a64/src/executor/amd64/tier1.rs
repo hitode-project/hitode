@@ -40,6 +40,46 @@ pub(super) struct Stubs {
     pub ret_miss: Option<usize>,
 }
 
+/// Per-entry speculative guard policy. A single register's guard miss revokes
+/// only that register so stack proofs, other base guards, and FP preheader
+/// arming remain intact instead of deoptimizing the entire unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GuardPolicy {
+    /// Guest GPR bitmask (`0..16`, bit 4 = `RSP`) whose speculative aperture
+    /// guards failed and must stay on ordinary per-access checks.
+    pub rejected_regs: u16,
+    /// Full checked mode: disables all speculative proofs and FP preheader.
+    pub checked: bool,
+}
+
+impl GuardPolicy {
+    pub const CHECKED: Self = Self {
+        rejected_regs: u16::MAX,
+        checked: true,
+    };
+
+    #[inline]
+    pub fn allows_reg(self, reg: u8) -> bool {
+        !self.checked && (self.rejected_regs & (1u16 << reg)) == 0
+    }
+
+    #[inline]
+    pub fn allows_stack(self) -> bool {
+        self.allows_reg(4)
+    }
+}
+
+impl From<bool> for GuardPolicy {
+    #[inline]
+    fn from(checked: bool) -> Self {
+        if checked {
+            Self::CHECKED
+        } else {
+            Self::default()
+        }
+    }
+}
+
 pub(super) struct Unit {
     pub stubs: Option<Stubs>,
     pub words: Vec<u32>,
@@ -50,6 +90,8 @@ pub(super) struct Unit {
     /// 64-bit literals, passed as `cold_data_ranges` to `CodeCache::relocate_split_code`.
     #[allow(dead_code)]
     pub cold_data: Option<std::ops::Range<usize>>,
+    /// Bitmask of guest GPRs (`0..16`, bit 4 = `RSP`) guarded at the unit entry.
+    pub entry_guarded_regs: u16,
     #[cfg(test)]
     pub offsets: Vec<usize>,
     pub entry: usize,
@@ -372,9 +414,10 @@ pub(super) fn compile(
     features: adv_cpu_core::HostFeatures,
     optimize: bool,
     counter: usize,
-    checked: bool,
+    guards: impl Into<GuardPolicy>,
     exit_live: &[(u64, u32)],
 ) -> Unit {
+    let guards = guards.into();
     let mut layout = Asm::new();
     loop {
         match emit_site(
@@ -383,7 +426,7 @@ pub(super) fn compile(
             features,
             (layout, optimize),
             counter,
-            checked,
+            guards,
             exit_live,
         ) {
             Ok(unit) => return unit,
@@ -401,12 +444,12 @@ fn emit_site(
     features: adv_cpu_core::HostFeatures,
     (mut a, optimize): (Asm, bool),
     counter: usize,
-    checked: bool,
+    policy: GuardPolicy,
     exit_live: &[(u64, u32)],
 ) -> Result<Unit, Asm> {
-    let provable = window.is_some() && !checked && tier2::balanced_joins(insns);
+    let provable = window.is_some() && !policy.checked && tier2::balanced_joins(insns);
     let reached = (provable && !optimize).then(|| address::certain(insns));
-    let mut proof = Proof::new(insns, provable, reached.as_deref());
+    let mut proof = Proof::new(insns, provable && policy.allows_stack(), reached.as_deref());
     let exit = a.label();
     let end = a.label();
     let slow = a.label();
@@ -455,22 +498,35 @@ fn emit_site(
         l.a.b_cond(Cond::Lo, refund);
     }
     let guards = provable
-        .then(|| address::prove(&l, insns, &writes, optimize, reached.as_deref(), &mut proof))
+        .then(|| {
+            address::prove(
+                &l,
+                insns,
+                &writes,
+                optimize,
+                reached.as_deref(),
+                policy,
+                &mut proof,
+            )
+        })
         .flatten();
     let mid_guards = if provable && !optimize {
-        address::prove_mid(&l, insns, &writes, &plan.joins, &mut proof)
+        address::prove_mid(&l, insns, &writes, &plan, policy, &mut proof)
     } else {
         vec![None; insns.len()]
     };
+    let entry_guarded_regs = (if proof.range.is_some() { 1u16 << 4 } else { 0 })
+        | guards.as_ref().map_or(0, address::Guards::reg_mask);
     proof.check(&mut l);
     if let Some(guards) = guards {
         guards.emit(&mut l);
     }
     let written = writes.iter().fold(0, |all, w| all | w);
-    let pairs = optimize.then(|| tier2::prepare(&mut l, insns, &mut proof, checked, written));
+    let pairs =
+        optimize.then(|| tier2::prepare(&mut l, insns, &mut proof, policy.checked, written));
     if insns.iter().any(super::fp::needs_control) {
-        super::fp::preheader(&mut l.a, (!checked).then_some(slow));
-        l.fp_armed = !checked;
+        super::fp::preheader(&mut l.a, (!policy.checked).then_some(slow));
+        l.fp_armed = !policy.checked;
         super::fp::hoist_bounds(&mut l, insns);
     }
     let head = l.a.label();
@@ -487,7 +543,7 @@ fn emit_site(
     let mut target_misses = Vec::new();
     let mut shadow_misses = Vec::new();
     let mut jmp_misses = Vec::new();
-    let mut mid_stops: Vec<(Label, u64, &[flags::Owed], usize)> = Vec::new();
+    let mut mid_stops: Vec<(Label, u64, &[flags::Owed], usize, u8)> = Vec::new();
     let mut stops: Vec<(_, _, _, &[flags::Owed], usize, bool)> = Vec::new();
     if l.a.refers(slow) {
         stops.push((slow, l.rip, abi::GUARD, &[], 0, false));
@@ -532,7 +588,7 @@ fn emit_site(
             } else {
                 l.inside(r_reg, mid_slow);
             }
-            mid_stops.push((mid_slow, i.ip(), &demand.before, n));
+            mid_stops.push((mid_slow, i.ip(), &demand.before, n, reg));
         }
         let sites = l.sites.len();
         let accesses = l.accesses.len();
@@ -567,7 +623,12 @@ fn emit_site(
             && width(i) >= 32;
         match i.mnemonic() {
             _ if fusion.is_some() || direct => {
-                l.fast_alu(i, fusion.is_some_and(|f| !f.zero_branch));
+                let set = fusion.is_some_and(flags::Demand::needs_nzcv);
+                let discard_z = matches!(i.mnemonic(), M::Cmp | M::Test)
+                    && (i.mnemonic() == M::Cmp || demand.keep.is_none())
+                    && fusion
+                        .is_none_or(|f| !f.compare_needs_z(i.mnemonic(), n, width(i), demand.keep));
+                l.fast_alu(i, set, discard_z);
             }
             _ if i.is_jcc_short_or_near() => {
                 let to = insns
@@ -584,7 +645,10 @@ fn emit_site(
                     taken_edges.push((taken, n, to));
                     taken
                 };
-                if demand.zero_branch {
+                if let Some((bit, nonzero)) = demand.bit_branch {
+                    let reg = gpr(insns[n - 1].op0_register());
+                    l.a.tbz(nonzero, abi::pinned(reg.index), u32::from(bit), dest);
+                } else if demand.zero_branch {
                     let reg = gpr(insns[n - 1].op0_register());
                     l.a.cbz(
                         if reg.bits == 64 { X } else { W },
@@ -606,7 +670,7 @@ fn emit_site(
                     l.compute_branch(
                         &insns[n - 1],
                         demand.settle,
-                        !demand.zero_branch,
+                        demand.needs_nzcv(),
                         demand.condition == Some(Cond::Ne),
                     );
                 }
@@ -924,7 +988,7 @@ fn emit_site(
                 l.compute_branch(
                     &insns[n - 1],
                     demand.taken,
-                    !demand.zero_branch,
+                    demand.needs_nzcv(),
                     demand.condition == Some(Cond::Eq),
                 );
             }
@@ -939,7 +1003,7 @@ fn emit_site(
             l.settle(
                 insns,
                 &demand.after,
-                fused.then(|| (n - 1, !demand.zero_branch, known_zero)),
+                fused.then(|| (n - 1, demand.needs_nzcv(), known_zero)),
             );
             if optimize {
                 count_iterations(&mut l.a, count, counter);
@@ -954,7 +1018,7 @@ fn emit_site(
                     target,
                     demand.cold_after.clone(),
                     (fused && demand.cold_after_fresh)
-                        .then(|| (n - 1, !demand.zero_branch, known_zero)),
+                        .then(|| (n - 1, demand.needs_nzcv(), known_zero)),
                 );
             } else {
                 edge(&mut l.a, &mut edges, target, false)
@@ -1051,7 +1115,7 @@ fn emit_site(
     let literals_end = l.a.offset();
     let cold_data = (literals_end > literals_start)
         .then_some((literals_start - hot_end * 4)..(literals_end - hot_end * 4));
-    for (label, rip, owed, completed) in mid_stops {
+    for (label, rip, owed, completed, reg) in mid_stops {
         l.a.bind(label);
         refund_tail(&mut l.a, count, completed);
         l.settle(insns, owed, None);
@@ -1063,7 +1127,7 @@ fn emit_site(
             offset_of!(shadow::Runtime, guard_entry) as u32,
         ));
         imm(&mut l.a, NEXT, rip);
-        imm(&mut l.a, r(0), abi::GUARD_MID);
+        imm(&mut l.a, r(0), abi::GUARD_MID | (u64::from(reg) << 8));
         l.a.b(end);
     }
     for (label, rip, replay, owed, completed, exact_refund) in stops {
@@ -1117,6 +1181,7 @@ fn emit_site(
         words: l.a.finish(),
         hot_end,
         cold_data,
+        entry_guarded_regs,
         #[cfg(test)]
         offsets,
         entry,

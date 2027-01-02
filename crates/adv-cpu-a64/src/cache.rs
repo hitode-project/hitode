@@ -431,6 +431,11 @@ impl CodeCache {
         self.split_arena_remaining_for(ArenaKind::Cold)
     }
 
+    fn hot_arena_in_branch_domain(&self, arena: SubArena) -> bool {
+        let cur_domain = self.used.saturating_sub(1) / DOMAIN;
+        arena.start / DOMAIN == cur_domain
+    }
+
     /// Free bytes remaining inside the currently open `kind` sub-arena, if any
     /// and still valid within the active limit/domain.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -441,8 +446,10 @@ impl CodeCache {
         if arena.end > self.limit {
             return 0;
         }
-        if kind == ArenaKind::Cold && self.used > (arena.start / CHUNK + 1) * CHUNK {
-            return 0;
+        match kind {
+            ArenaKind::Cold if self.used > (arena.start / CHUNK + 1) * CHUNK => return 0,
+            ArenaKind::Hot if !self.hot_arena_in_branch_domain(arena) => return 0,
+            _ => {}
         }
         arena.cold.saturating_sub(arena.hot)
     }
@@ -454,8 +461,10 @@ impl CodeCache {
         if arena.end > self.limit {
             return None;
         }
-        if kind == ArenaKind::Cold && self.used > (arena.start / domain + 1) * domain {
-            return None;
+        match kind {
+            ArenaKind::Cold if self.used > (arena.start / domain + 1) * domain => return None,
+            ArenaKind::Hot if !self.hot_arena_in_branch_domain(arena) => return None,
+            _ => {}
         }
         Some(arena.start / domain)
     }
@@ -734,7 +743,10 @@ impl CodeCache {
             let arena_domain_end = (arena.start / domain + 1) * domain;
             let domain_ok = match kind {
                 ArenaKind::Cold => self.used <= arena_domain_end,
-                ArenaKind::Hot => tail == 0 || self.used <= arena_domain_end,
+                ArenaKind::Hot => {
+                    self.hot_arena_in_branch_domain(arena)
+                        && (tail == 0 || self.used <= arena_domain_end)
+                }
             };
             let free = arena.cold - arena.hot;
             let span_ok = cold_bytes == 0 || free <= max_span;
@@ -2042,6 +2054,14 @@ pub(crate) mod tests {
         assert_eq!(h2.hot, h1.hot + 32);
         assert_eq!(h2.cold, h2.hot + 32);
         assert!(hot_range.contains(&h2.hot));
+
+        // Crossing a 128 MiB branch DOMAIN boundary must NOT reuse a Hot
+        // sub-arena pinned in the previous domain (avoiding cross-domain veneers).
+        let saved_used = cache.used;
+        cache.used = DOMAIN + 64;
+        assert_eq!(cache.split_arena_chunk(ArenaKind::Hot, CHUNK), None);
+        assert_eq!(cache.split_arena_remaining_for(ArenaKind::Hot), 0);
+        cache.used = saved_used;
 
         // `select` resets both Cold and Hot sub-arenas; `prepare_hot_with_tail` +
         // `commit_hot` writes executable code at the hot cursor and reserves tail.

@@ -875,8 +875,9 @@ fn indirect_call_and_cmp_share_one_aperture_guard() {
     assert!(found.aperture <= 1, "entry_pat found={found:?}");
 
     // Mid-unit loaded base: `mov rsi, [rax]; cmp r12, [rsi+0x128]; je +6; call [rsi+0x128]`
-    // `prove_mid` sees `cmp` clobbers x6 and hoists a single `tst rsi, #above`
-    // guard before `cmp`, eliding BOTH `cmp [rsi+0x128]` and `call [rsi+0x128]`.
+    // When `cmp` writes `r(6)` (because the following `call` needs settled flags),
+    // `prove_mid` hoists a single `tst rsi, #above` guard before `cmp`, eliding
+    // BOTH `cmp [rsi+0x128]` and `call [rsi+0x128]`.
     let load_rsi = mem(&[], &[0x8b], true, 6, (0, None, 0));
     let mid_pat = [&load_rsi[..], &cmp_rsi[..], &[0x74, 0x06], &call_rsi[..]].concat();
     let (_, found_mid) = costs(&mid_pat, false);
@@ -900,5 +901,55 @@ fn indirect_call_and_cmp_share_one_aperture_guard() {
                 e.state.regs[12] = eq_val;
             });
         }
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn mid_guard_miss_revokes_only_failing_reg_and_keeps_stack_and_entry_proofs() {
+    let load64 = |reg, base, disp| mem(&[], &[0x8b], true, reg, (base, None, disp));
+    let load32 = |reg, base, disp| mem(&[], &[0x8b], false, reg, (base, None, disp));
+    let store32 = |reg, base, disp| mem(&[], &[0x89], false, reg, (base, None, disp));
+    // Stack accesses (`[rsp+8]`, `[rsp+16]`), entry-guarded `rcx` (`[rcx]`, `[rcx+8]`),
+    // SSE `addss xmm0, xmm1`, and a mid-unit guarded pointer `rbx` whose accesses
+    // are interleaved with `[rcx]` so `prove_mid` hoists a guard on `rbx`.
+    let code = [
+        load32(2, 4, 8),              // mov edx, [rsp+8]
+        store32(2, 4, 16),            // mov [rsp+16], edx
+        vec![0xf3, 0x0f, 0x58, 0xc1], // addss xmm0, xmm1
+        load64(3, 0, 0),              // mov rbx, [rax]
+        load32(6, 3, 0x10),           // mov esi, [rbx+0x10]
+        load32(7, 1, 0),              // mov edi, [rcx]
+        load32(0, 3, 0x18),           // mov eax, [rbx+0x18]
+        load32(2, 1, 8),              // mov edx, [rcx+8]
+    ]
+    .concat();
+    let full = [&code[..], &[0xcc]].concat();
+    let mut e = executor(WINDOWS[0].0, WINDOWS[0].1, &full);
+    e.memory.write(DATA, &FAR.to_le_bytes()).unwrap();
+    e.state.regs[0] = DATA;
+    e.state.regs[1] = DATA + 0x100;
+    while e.dispatch(None).is_none() {}
+
+    let (rejected, full_checked, entry_guarded) = e.code.native.guard_state(G);
+    assert!(
+        !full_checked,
+        "mid-unit guard miss must not deopt entire unit to full checked mode"
+    );
+    assert_eq!(rejected, 1 << 3, "only rbx (reg 3) should be revoked");
+    assert_ne!(entry_guarded & (1 << 4), 0, "stack proof must stay intact");
+    assert_ne!(
+        entry_guarded & (1 << 1),
+        0,
+        "rcx entry guard must stay intact"
+    );
+
+    // Differential correctness across both DATA and FAR after granular rebuild.
+    for (loaded_rbx, rcx_ptr) in [(DATA, DATA + 0x100), (FAR, DATA + 0x100), (FAR, FAR)] {
+        compare(WINDOWS[0], &code, None, "granular mid-guard", |c| {
+            c.memory.write(DATA, &loaded_rbx.to_le_bytes()).unwrap();
+            c.state.regs[0] = DATA;
+            c.state.regs[1] = rcx_ptr;
+        });
     }
 }

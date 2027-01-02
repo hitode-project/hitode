@@ -13,7 +13,7 @@ use super::{
 use crate::{
     encode::{self as a, Cond, Reg, Shift::Lsl, Size::X},
     policy::worker::COMPUTATION_SLICE,
-    translate::front::amd64::{Instruction, K, M, R, addr32, gpr},
+    translate::front::amd64::{Instruction, K, M, R, addr32, gpr, width},
 };
 
 const RSP: u8 = 4;
@@ -117,6 +117,24 @@ impl Sum {
 
     fn uses(self, reg: u8) -> bool {
         self.base == Some(reg) || self.index.is_some_and(|(index, _)| index == reg)
+    }
+
+    fn uses_any(self, mask: u16) -> bool {
+        self.base.is_some_and(|b| mask & (1u16 << b) != 0)
+            || self
+                .index
+                .is_some_and(|(index, _)| mask & (1u16 << index) != 0)
+    }
+
+    fn reg_mask(self) -> u16 {
+        let mut mask = 0u16;
+        if let Some(b) = self.base {
+            mask |= 1u16 << b;
+        }
+        if let Some((index, _)) = self.index {
+            mask |= 1u16 << index;
+        }
+        mask
     }
 }
 
@@ -444,6 +462,7 @@ pub(super) fn prove(
     writes: &[u16],
     optimize: bool,
     reached: Option<&[bool]>,
+    policy: super::tier1::GuardPolicy,
     proof: &mut Proof,
 ) -> Option<Guards> {
     let window = l.window?;
@@ -492,9 +511,10 @@ pub(super) fn prove(
             } else {
                 proof.elide[at] = covered;
             }
-        } else if end - sum.low > slack {
+        } else if sum.uses_any(policy.rejected_regs) || end - sum.low > slack {
             continue;
         } else if !stack_branch
+            && policy.allows_stack()
             && sum.same_registers(Sum::entry(RSP))
             && required(at)
             && proof.cover(sum.low, end, optimize)
@@ -573,7 +593,8 @@ pub(super) fn prove_mid(
     l: &Lower<'_>,
     insns: &[Instruction],
     writes: &[u16],
-    joins: &[bool],
+    plan: &super::flags::Plan,
+    policy: super::tier1::GuardPolicy,
     proof: &mut Proof,
 ) -> Vec<Option<u8>> {
     let mut guards = vec![None; insns.len()];
@@ -595,27 +616,34 @@ pub(super) fn prove_mid(
             return None;
         }
         let reg = gpr(i.memory_base()).index as u8;
-        if reg == RSP {
+        if reg == RSP || !policy.allows_reg(reg) {
             return None;
         }
         let disp = i.memory_displacement64() as i64;
         (disp >= 0 && disp + WIDEST <= slack).then_some(reg)
     };
-    let clobbers_x6 = |i: &Instruction| -> bool {
-        matches!(
-            i.mnemonic(),
-            M::Cmp
-                | M::Test
-                | M::Push
-                | M::Pop
-                | M::Call
-                | M::Leave
-                | M::Pause
-                | M::Cmpxchg16b
-                | M::Crc32
-                | M::Shld
-                | M::Shrd
-        ) || i.is_string_instruction()
+    let clobbers_x6 = |idx: usize| -> bool {
+        let i = &insns[idx];
+        let cmp_clobbers = matches!(i.mnemonic(), M::Cmp | M::Test)
+            && (plan.ops.get(idx + 1).is_some_and(|next| {
+                next.compare_needs_z(i.mnemonic(), idx, width(i), plan.ops[idx].keep)
+            }) || (i.mnemonic() == M::Test
+                && plan.ops[idx].write == 0
+                && plan.ops[idx].keep.is_some()));
+        cmp_clobbers
+            || matches!(
+                i.mnemonic(),
+                M::Push
+                    | M::Pop
+                    | M::Call
+                    | M::Leave
+                    | M::Pause
+                    | M::Cmpxchg16b
+                    | M::Crc32
+                    | M::Shld
+                    | M::Shrd
+            )
+            || i.is_string_instruction()
             || (i.mnemonic() == M::Lea
                 && super::flags::immediate((i.memory_displacement64() as i64).unsigned_abs())
                     .is_none())
@@ -688,11 +716,11 @@ pub(super) fn prove_mid(
         let Some(&last) = covered.last() else {
             continue;
         };
-        let thrashes = clobbers_x6(&insns[first])
+        let thrashes = clobbers_x6(first)
             || ((first + 1)..=last).any(|j| {
-                joins[j]
+                plan.joins[j]
                     || (j < last
-                        && (clobbers_x6(&insns[j])
+                        && (clobbers_x6(j)
                             || (!covered.contains(&j)
                                 && ((explicit(&insns[j]) && insns[j].mnemonic() != M::Nop)
                                     || stack_branch_mem(&insns[j])))))
@@ -724,6 +752,13 @@ pub(super) struct Guards {
 }
 
 impl Guards {
+    /// Bitmask of guest GPRs checked by entry aperture guards in this unit.
+    pub fn reg_mask(&self) -> u16 {
+        self.lowest
+            .iter()
+            .fold(0u16, |mask, sum| mask | sum.reg_mask())
+    }
+
     pub fn emit(&self, l: &mut Lower<'_>) {
         if let Some(fuel) = self.fuel {
             imm(&mut l.a, r(4), fuel);

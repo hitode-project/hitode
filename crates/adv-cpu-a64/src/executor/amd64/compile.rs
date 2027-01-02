@@ -23,7 +23,7 @@ pub(super) struct Job {
     pub window: Option<Window>,
     pub features: HostFeatures,
     pub counter: usize,
-    pub checked: bool,
+    pub guards: tier1::GuardPolicy,
     pub exit_live: Vec<(u64, u32)>,
     /// RBP less RSP at the entry, where RBP may address the same frame.
     pub pointer: u64,
@@ -98,7 +98,7 @@ impl Compiler64 {
                             job.features,
                             !job.path,
                             job.counter,
-                            job.checked,
+                            job.guards,
                             &job.exit_live,
                         );
                         let ssa = if job.path {

@@ -640,3 +640,188 @@ fn dead_flag_lookahead_elides_hot_settlement_and_matches_reference() {
         }
     }
 }
+
+// spec: A64-AMD64-1, A64-FLAG-2, A64-FLAG-3
+#[test]
+fn bit_branch_negative_immediates_and_compact_imm_match_tier0() {
+    use super::abi;
+    use crate::asm::Asm;
+    use crate::encode::{self as a, Size::X};
+    use crate::translate::front::amd64::trace;
+
+    // 1. Verify `abi::imm` picks single-instruction MOVN / ORR bitmask forms.
+    for (val, max_words) in [
+        (0u64, 1),
+        (u64::MAX, 1),
+        (-16i64 as u64, 1),
+        (0xffff_ffffu64, 1),
+        (0x7fff_ffffu64, 1),
+        (0xffff_ffff_0000_0000u64, 1),
+        (0xffff_ffff_1234_5678u64, 2),
+    ] {
+        let mut asm = Asm::new();
+        abi::imm(&mut asm, abi::r(0), val);
+        let words = asm.finish();
+        assert!(
+            words.len() <= max_words,
+            "imm({val:#x}) emitted {} words (expected <= {max_words})",
+            words.len()
+        );
+    }
+
+    // 2. Verify `test reg, (1<<k); jz/jnz` and sign-bit `test`/`cmp 0; js/jl`
+    //    fuse into a single `tbz`/`tbnz` and emit 0 words for the `test`/`cmp`.
+    for (name, bytes) in [
+        (
+            "test al,1; jnz",
+            &[
+                0xa8u8, 0x01, 0x75, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0, 0x02, 0xcc,
+            ][..],
+        ),
+        (
+            "test ah,4; jz",
+            &[
+                0xf6, 0xc4, 0x04, 0x74, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0, 0x02, 0xcc,
+            ][..],
+        ),
+        (
+            "test edx,0x10; jnz",
+            &[
+                0xf7, 0xc2, 0x10, 0x00, 0x00, 0x00, 0x75, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0,
+                0x02, 0xcc,
+            ][..],
+        ),
+        (
+            "test rax,rax; js",
+            &[
+                0x48, 0x85, 0xc0, 0x78, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0, 0x02, 0xcc,
+            ][..],
+        ),
+        (
+            "cmp ecx,0; jl",
+            &[
+                0x83, 0xf9, 0x00, 0x7c, 0x04, 0x83, 0xc0, 0x01, 0xcc, 0x83, 0xc0, 0x02, 0xcc,
+            ][..],
+        ),
+    ] {
+        let mut e = cpu(bytes);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let unit = super::tier1::compile(
+            &insns,
+            e.memory.aperture().map(Into::into),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &exit_live,
+        );
+        let prod_words = &unit.words[unit.offsets[0]..unit.offsets[1]];
+        let br_words = &unit.words[unit.offsets[1]..unit.offsets[2]];
+        assert!(
+            prod_words.is_empty(),
+            "{name}: producer emitted {prod_words:?}"
+        );
+        assert_eq!(br_words.len(), 1, "{name}: branch emitted {br_words:?}");
+        assert_eq!(
+            br_words[0] & 0x7e00_0000,
+            0x3600_0000,
+            "{name}: expected tbz/tbnz, got {:#010x}",
+            br_words[0]
+        );
+        // Differential check across edge values including live-flag fallback.
+        for val in [
+            0u64,
+            1,
+            0x10,
+            0x400,
+            0x401,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+            i64::MAX as u64,
+            i64::MIN as u64,
+            u64::MAX,
+        ] {
+            let (mut native, mut reference) = (cpu(bytes), cpu(bytes));
+            for c in [&mut native, &mut reference] {
+                c.state.rip = CODE;
+                c.state.regs[0] = val;
+                c.state.regs[1] = val;
+                c.state.regs[2] = val;
+                c.state.rflags = 0x217;
+            }
+            while native.dispatch(None).is_none() {}
+            while reference
+                .tier0
+                .step(&mut reference.state, &mut reference.memory)
+                .is_none()
+            {}
+            assert_eq!(native.state, reference.state, "{name} val={val:#x}");
+        }
+    }
+
+    // 3. Verify negative-immediate folding for `add/sub/cmp` and zero-idiom `xor`.
+    {
+        // add rax, -16; sub rcx, -8; xor rdx, rdx; cmp eax, -1; je +3; add eax, 1; int3; add eax, 2; int3
+        let code = [
+            0x48, 0x83, 0xc0, 0xf0, // add rax, -16
+            0x48, 0x83, 0xe9, 0xf8, // sub rcx, -8
+            0x31, 0xd2, // xor edx, edx
+            0x83, 0xf8, 0xff, // cmp eax, -1
+            0x74, 0x04, // je +4
+            0x83, 0xc0, 0x01, 0xcc, // add eax, 1; int3
+            0x83, 0xc0, 0x02, 0xcc, // add eax, 2; int3
+        ];
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let unit = super::tier1::compile(
+            &insns,
+            e.memory.aperture().map(Into::into),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &exit_live,
+        );
+        let body = |n: usize| &unit.words[unit.offsets[n]..unit.offsets[n + 1]];
+        assert_eq!(
+            body(0),
+            [a::sub_imm(X, abi::pinned(0), abi::pinned(0), 16, false)]
+        );
+        assert_eq!(
+            body(1),
+            [a::add_imm(X, abi::pinned(1), abi::pinned(1), 8, false)]
+        );
+        assert_eq!(body(2), [a::movz(a::Size::W, abi::pinned(2), 0, 0)]);
+        assert_eq!(body(3), [a::cmn_imm(a::Size::W, abi::pinned(0), 1, false)]);
+
+        for val in [
+            0u64,
+            15,
+            16,
+            0x0001_0000_000f,
+            i32::MIN as u32 as u64,
+            i32::MAX as u64,
+            u32::MAX as u64,
+            u64::MAX,
+        ] {
+            let (mut native, mut reference) = (cpu(&code), cpu(&code));
+            for c in [&mut native, &mut reference] {
+                c.state.rip = CODE;
+                c.state.regs[0] = val;
+                c.state.regs[1] = val;
+                c.state.regs[2] = 0xdead_beef;
+                c.state.rflags = 0x217;
+            }
+            while native.dispatch(None).is_none() {}
+            while reference
+                .tier0
+                .step(&mut reference.state, &mut reference.memory)
+                .is_none()
+            {}
+            assert_eq!(native.state, reference.state, "neg-imm val={val:#x}");
+        }
+    }
+}
