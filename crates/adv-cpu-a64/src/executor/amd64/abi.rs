@@ -41,6 +41,7 @@ pub(super) const SIMD_VALUE: u64 = 2;
 pub(super) const COUNTED: u64 = 4;
 pub(super) const GUARD: u64 = 8;
 pub(super) const LEGACY: u64 = 16;
+pub(super) const GUARD_MID: u64 = 32;
 
 pub(super) const NEXT: Reg = r(5);
 pub(super) const FUEL: Reg = r(9);
@@ -262,11 +263,20 @@ fn enter_body(a: &mut Asm, guest: u64) {
     transfer(a, r(0), true);
 }
 
-/// The BL in the owner entry returns directly to the linked entry.
+/// Chunk-shared Tier 1 entry stub: saves host state, loads guest registers,
+/// and branches to `Runtime::entry_body`.
 pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize, [usize; 4], usize) {
     let mut a = Asm::new();
-    enter_body(&mut a, guest);
-    a.emit(a::ret(Reg::LR));
+    enter(&mut a, guest);
+    a.emit_all(&[
+        a::ldr(
+            X,
+            NEXT,
+            RUN,
+            offset_of!(super::shadow::Runtime, entry_body) as u32,
+        ),
+        a::br(NEXT),
+    ]);
     let exit_zero = a.label();
     a.bind(exit_zero);
     a.emit(a::movz(X, r(0), 0, 0));

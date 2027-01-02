@@ -466,7 +466,7 @@ pub(super) fn prove(
             continue;
         } else if sum.same_registers(Sum::entry(RSP))
             && required(at)
-            && proof.cover(sum.low, optimize)
+            && proof.cover(sum.low, end, optimize)
         {
             proof.elide[at] = true;
         } else {
@@ -497,6 +497,17 @@ pub(super) fn prove(
             for o in covered {
                 proof.elide[o.at] = true;
             }
+            if bare {
+                for o in &operands {
+                    if o.sum.base == sum.base
+                        && o.sum.index.is_none()
+                        && o.sum.low >= 0
+                        && o.end <= slack
+                    {
+                        proof.elide[o.at] = true;
+                    }
+                }
+            }
         }
         rest = next;
     }
@@ -512,6 +523,115 @@ pub(super) fn prove(
             .collect(),
         lowest,
     })
+}
+
+/// Prove mid-unit base registers that are dereferenced at least twice across
+/// intervening memory accesses or control-flow joins where single-register
+/// guard reuse (`x6`) would otherwise thrash. Returns the base register to
+/// guard immediately before instruction `n`, if any, and marks all dominated
+/// accesses in that live range as aperture-elided.
+pub(super) fn prove_mid(
+    l: &Lower<'_>,
+    insns: &[Instruction],
+    writes: &[u16],
+    joins: &[bool],
+    proof: &mut Proof,
+) -> Vec<Option<u8>> {
+    let mut guards = vec![None; insns.len()];
+    let Some(window) = l.window else {
+        return guards;
+    };
+    let slack = (window.guard_end - window.width) as i64;
+    if slack <= WIDEST {
+        return guards;
+    }
+    let base_only = |i: &Instruction| -> Option<u8> {
+        if !explicit(i)
+            || i.mnemonic() == M::Nop
+            || addr32(i)
+            || matches!(i.memory_segment(), R::FS | R::GS)
+            || !i.memory_base().is_gpr64()
+            || i.memory_index() != R::None
+        {
+            return None;
+        }
+        let reg = gpr(i.memory_base()).index as u8;
+        if reg == RSP {
+            return None;
+        }
+        let disp = i.memory_displacement64() as i64;
+        (disp >= 0 && disp + WIDEST <= slack).then_some(reg)
+    };
+    let branch_target: Vec<Option<usize>> = insns
+        .iter()
+        .enumerate()
+        .map(|(n, i)| {
+            ((i.mnemonic() == M::Jmp || i.is_jcc_short_or_near())
+                && i.op0_kind() == K::NearBranch64)
+                .then(|| {
+                    insns
+                        .iter()
+                        .position(|j| j.ip() == i.near_branch_target())
+                        .filter(|&to| to > n)
+                })
+                .flatten()
+        })
+        .collect();
+    let mut bypass = vec![false; insns.len()];
+    let mut covered = Vec::new();
+    for first in 0..insns.len() {
+        if proof.elide[first] {
+            continue;
+        }
+        let Some(reg) = base_only(&insns[first]) else {
+            continue;
+        };
+        if writes[first] & (1 << reg) != 0 {
+            continue;
+        }
+        bypass.fill(false);
+        for &to in branch_target[..first].iter().flatten() {
+            if to > first {
+                bypass[to] = true;
+            }
+        }
+        covered.clear();
+        for k in (first + 1)..insns.len() {
+            if writes[k - 1] & (1 << reg) != 0 {
+                break;
+            }
+            if bypass[k] {
+                if !matches!(insns[k].mnemonic(), M::Jmp | M::Ret) && k + 1 < insns.len() {
+                    bypass[k + 1] = true;
+                }
+                if let Some(to) = branch_target[k] {
+                    bypass[to] = true;
+                }
+                continue;
+            }
+            if !proof.elide[k] && base_only(&insns[k]) == Some(reg) {
+                covered.push(k);
+            }
+        }
+        let Some(&last) = covered.last() else {
+            continue;
+        };
+        let thrashes = ((first + 1)..=last).any(|j| {
+            joins[j]
+                || (j < last
+                    && !covered.contains(&j)
+                    && (explicit(&insns[j]) && insns[j].mnemonic() != M::Nop
+                        || matches!(insns[j].mnemonic(), M::Push | M::Pop | M::Call | M::Leave)))
+        });
+        if thrashes {
+            guards[first] = Some(reg);
+            proof.elide[first] = true;
+            for &k in &covered {
+                proof.elide[k] = true;
+            }
+        }
+    }
+    guards
 }
 
 /// What a loop has to check before its first iteration.

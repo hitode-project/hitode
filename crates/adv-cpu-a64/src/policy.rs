@@ -60,7 +60,7 @@ pub(crate) mod tier1 {
 pub(crate) mod amd64 {
     /// The most guest instructions that a cold unit decodes on one path. An
     /// entry with exactly this many was cut short and can hide a longer loop.
-    pub const TRACE: usize = 32;
+    pub const TRACE: usize = 64;
     /// Arrivals before a loop goes to the optimizer, or before a withdrawn
     /// link is offered again.
     pub const HOT: u8 = 8;

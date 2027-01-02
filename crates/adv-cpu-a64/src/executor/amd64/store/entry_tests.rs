@@ -85,10 +85,9 @@ fn first_root_reserves_shared_stubs_in_its_chunk() {
     assert_eq!(enter, cache.base() + CHUNK);
     assert!(enter < leave && leave < first.root);
     for (placed, unit) in [(first, &unit1), (second, &unit2)] {
+        assert_eq!(unit.entry, 0, "Tier-1 unit has zero root prologue words");
         let cold = placed.cold.unwrap();
-        let call = placed.root + unit.entry - 4;
         let exit = cold + (unit.stubs.as_ref().unwrap().exit - hot_bytes);
-        assert_eq!(cache.word(call), a::bl(-((call - enter) as i32)));
         assert_eq!(cache.word(exit), a::b(-((exit - leave) as i32)));
         let calls = &unit.stubs.as_ref().unwrap().memory_calls;
         assert!(!calls.is_empty());
@@ -169,8 +168,9 @@ fn a_call_chain_can_grow_at_slice_exhaustion_and_retire_with_its_callee() {
     use super::super::ssa_run_tests::{G, SP, executor};
     let mut code = vec![0xe8, 0xfb, 0x0f, 0, 0]; // call across a page
     code.extend([0xff, 0xc9, 0x75, 0xf7, 0xcc]); // dec ecx; jne head
-    let mut leaf = [0x83, 0xc0, 1].repeat(35);
+    let mut leaf = [0x83, 0xc0, 1].repeat(TRACE + 3);
     leaf.push(0xc3);
+    let count = (TRACE + 7) as u64;
     let mut e = executor(&code);
     e.memory.write(G + 4096, &leaf).unwrap();
     e.state.regs[1] = 100_000;
@@ -187,13 +187,20 @@ fn a_call_chain_can_grow_at_slice_exhaustion_and_retire_with_its_callee() {
         }
     }
     assert!(e.code.native.joined(G));
-    for fuel in [1, 17, 37, 39, 78, 137] {
+    for fuel in [1, 17, 37, count, 2 * count, 3 * count + 20] {
         e.state = initial.clone();
         let mut oracle = initial.clone();
         let before = e.charged_instructions();
         assert_eq!(e.dispatch(fuel), None);
         let used = e.charged_instructions() - before;
-        assert_eq!(used, if fuel < 39 { fuel } else { fuel / 39 * 39 });
+        assert_eq!(
+            used,
+            if fuel < count {
+                fuel
+            } else {
+                fuel / count * count
+            }
+        );
         for _ in 0..used {
             oracle.step(&mut reference.memory).unwrap();
         }
@@ -695,4 +702,79 @@ fn sparse_locked_store_hits_private_tlb_and_matches_reference() {
         assert_eq!(l, r);
     }
     assert_eq!(native.interpreter_fallbacks(), 0);
+}
+
+// spec: A64-AMD64-1, A64-CTL-4
+#[test]
+fn indirect_jmp_canonical_check_stays_off_hot_ibt_hit_path() {
+    use super::super::ssa_run_tests::{G, executor};
+    use adv_cpu_core::amd64::Exit64;
+
+    let unit = tier1::compile(
+        &[decode(&[0xff, 0xe0], G)], // jmp rax
+        None,
+        HostFeatures::EMPTY,
+        false,
+        0,
+        false,
+        &[],
+    );
+    assert_eq!(unit.entry, 0);
+    // SBFM/SBFX 64-bit opcode mask: bits [31:22] == 0b1001001101 (0x9340_0000).
+    let hot_sbfx = unit.words[..unit.hot_end]
+        .iter()
+        .any(|&w| w & 0xffc0_0000 == 0x9340_0000);
+    assert!(!hot_sbfx, "indirect jmp hot path must not run inline SBFX");
+    let cold_sbfx = unit.words[unit.hot_end..]
+        .iter()
+        .any(|&w| w & 0xffc0_0000 == 0x9340_0000);
+    assert!(cold_sbfx, "indirect jmp cold IBT-miss must keep SBFX");
+
+    // Non-canonical target still faults identically to Tier 0.
+    let mut native = executor(&[0xff, 0xe0]);
+    let mut reference = executor(&[0xff, 0xe0]);
+    let bad = 1u64 << 47;
+    native.state.regs[0] = bad;
+    reference.state.regs[0] = bad;
+    let got = native.dispatch(4);
+    let expected = reference
+        .tier0
+        .step(&mut reference.state, &mut reference.memory);
+    assert!(matches!(got, Some(Exit64::Fault(_))));
+    assert_eq!(got, expected);
+    assert_eq!(native.state, reference.state);
+}
+
+// spec: A64-AMD64-2
+#[test]
+fn mapping_change_on_unrelated_page_keeps_pending_fault_counts() {
+    use super::super::memory::FAULT_THRESHOLD;
+    use super::super::ssa_run_tests::{DATA, G, executor};
+    if adv_cpu_core::virtual_memory::host_page_size().unwrap() == 4096 {
+        return;
+    }
+    let mut e = executor(&[0x8b, 0x06, 0xcc]); // mov eax,[rsi]; int3
+    e.memory
+        .protect(DATA + 4096, 4096, Default::default())
+        .unwrap();
+    let other = DATA + 0x8000;
+    e.memory.write(DATA, &0x1234_5678u32.to_le_bytes()).unwrap();
+    // Fault FAULT_THRESHOLD - 1 times, interleave an unrelated protection
+    // change (bumps mapping_generation), then verify the very next fault
+    // still reaches FAULT_THRESHOLD and redirects the site.
+    for _ in 0..(FAULT_THRESHOLD - 1) {
+        e.state.regs[6] = DATA;
+        e.state.rip = G;
+        assert_eq!(e.dispatch(1), None);
+        assert!(e.code.native.redirects.originals.is_empty());
+        e.memory.protect(other, 4096, Prot::READ.into()).unwrap();
+        e.memory.protect(other, 4096, Prot::RW.into()).unwrap();
+    }
+    e.state.regs[6] = DATA;
+    e.state.rip = G;
+    assert_eq!(e.dispatch(1), None);
+    assert!(
+        !e.code.native.redirects.originals.is_empty(),
+        "unrelated mapping changes must not clear pending fault counts"
+    );
 }

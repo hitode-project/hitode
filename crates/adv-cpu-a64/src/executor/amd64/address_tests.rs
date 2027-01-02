@@ -724,3 +724,138 @@ fn a_lower_address_arm_contributes_to_a_later_join() {
         });
     }
 }
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn stack_proof_uses_compact_window_guard_check() {
+    let compile = |code: &[u8]| {
+        tier1::compile(
+            &decoded(code),
+            Some(WIDE),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &[],
+        )
+    };
+    // Positive frame offsets: 2 fuel words + 3 Proof::check words (tst, b.ne, add STACK).
+    let pos = [
+        mem(&[], &[0x8b], false, 0, (4, None, 0)),
+        mem(&[], &[0x8b], false, 1, (4, None, 16)),
+    ]
+    .concat();
+    let unit = compile(&pos);
+    assert_eq!(unit.entry, 0);
+    assert_eq!(unit.offsets[0], 5, "expected 2 fuel + 3 stack-proof words");
+
+    // Negative frame offsets (`push rbp; mov [rsp+8], eax; pop rbp`):
+    // 2 fuel words + 4 Proof::check words (sub, tst, b.ne, add STACK).
+    let neg = [
+        vec![0x55],
+        mem(&[], &[0x89], false, 0, (4, None, 8)),
+        vec![0x5d],
+    ]
+    .concat();
+    let unit = compile(&neg);
+    assert_eq!(unit.offsets[0], 6, "expected 2 fuel + 4 stack-proof words");
+
+    // 16-byte aligned frame with req == 8 (`push rbp; movaps [rsp+16], xmm0; pop rbp`):
+    // 2 fuel words + 4 Proof::check words.
+    let aligned = [
+        vec![0x55],
+        mem(&[], &[0x0f, 0x29], false, 0, (4, None, 16)),
+        vec![0x5d],
+    ]
+    .concat();
+    let unit = compile(&aligned);
+    assert_eq!(
+        unit.offsets[0], 6,
+        "expected 2 fuel + 4 aligned-proof words"
+    );
+
+    // Differential check across valid, misaligned, guard-edge, and far RSP values.
+    for code in [&pos, &neg, &aligned] {
+        for rsp in [SP, SP + 8, SP + 1, FAR + 0x100, FAR + 0x108, TOP + 0x3ff0] {
+            compare(WINDOWS[1], code, None, "compact stack proof", |e| {
+                e.state.regs[4] = rsp;
+            });
+        }
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn mid_unit_loaded_pointers_hoist_guards_and_fallback_soundly() {
+    let load64 = |reg, base, disp| mem(&[], &[0x8b], true, reg, (base, None, disp));
+    let load32 = |reg, base, disp| mem(&[], &[0x8b], false, reg, (base, None, disp));
+    // Interleaved loaded pointers where single-register x6 reuse would thrash:
+    //   mov rbx, [rax]
+    //   mov rdi, [rdx]
+    //   mov ecx, [rbx+0x10]
+    //   mov edx, [rdi+0x08]
+    //   mov esi, [rbx+0x18]
+    //   mov eax, [rdi+0x10]
+    let code = [
+        load64(3, 0, 0),
+        load64(7, 2, 0),
+        load32(1, 3, 0x10),
+        load32(2, 7, 0x08),
+        load32(6, 3, 0x18),
+        load32(0, 7, 0x10),
+    ]
+    .concat();
+    let (sizes, found) = costs(&code, false);
+    // [rbx+0x18] and [rdi+0x10] are aperture-elided (only 2 words: add PTR + ldr).
+    assert_eq!(sizes[4], 2, "second rbx access elided: {sizes:?}");
+    assert_eq!(sizes[5], 2, "second rdi access elided: {sizes:?}");
+    // Only [rax] and [rdx] still emit inline and/cbnz aperture tests; rbx and
+    // rdi use compact tst+b.ne mid-unit guards.
+    assert_eq!(found.aperture, 2, "found={found:?}");
+
+    // Differential correctness when the loaded rbx and/or rdi lie in FAR (above
+    // the aperture) and trigger mid-unit checked fallback.
+    for (loaded_rbx, loaded_rdi) in [(DATA, DATA), (FAR, DATA), (DATA, FAR), (FAR, FAR)] {
+        for window in WINDOWS {
+            compare(window, &code, None, "mid-unit guard fallback", |e| {
+                e.memory.write(DATA, &loaded_rbx.to_le_bytes()).unwrap();
+                e.memory.write(DATA + 8, &loaded_rdi.to_le_bytes()).unwrap();
+                e.state.regs[0] = DATA;
+                e.state.regs[2] = DATA + 8;
+            });
+        }
+    }
+
+    // Verify the entry is rebuilt as checked after a mid-unit guard fires.
+    let full = [&code[..], &[0xcc]].concat();
+    let mut e = executor(WINDOWS[0].0, WINDOWS[0].1, &full);
+    e.memory.write(DATA, &FAR.to_le_bytes()).unwrap();
+    e.memory.write(DATA + 8, &DATA.to_le_bytes()).unwrap();
+    e.state.regs[0] = DATA;
+    e.state.regs[2] = DATA + 8;
+    while e.dispatch(None).is_none() {}
+    assert!(e.code.native.checked(G));
+
+    // Dominance check: a branch bypassing the first access must NOT let a later
+    // join inherit its mid-unit guard.
+    let body = [load32(1, 3, 0x10), load32(2, 7, 0x08)].concat();
+    let bypassed = [
+        vec![0x85, 0xc0, 0x74, body.len() as u8], // test eax,eax; jz skip
+        body,
+        load32(6, 3, 0x18), // skip: mov esi, [rbx+0x18]
+    ]
+    .concat();
+    for (eax, rbx) in [(0, DATA), (0, FAR), (1, DATA), (1, FAR)] {
+        compare(
+            WINDOWS[0],
+            &bypassed,
+            None,
+            "bypassed mid-unit guard",
+            |e| {
+                e.state.regs[0] = eax;
+                e.state.regs[3] = rbx;
+                e.state.regs[7] = DATA;
+            },
+        );
+    }
+}

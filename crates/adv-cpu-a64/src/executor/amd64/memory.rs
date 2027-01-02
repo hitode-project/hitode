@@ -298,7 +298,7 @@ impl Lower<'_> {
         self.a.offset() / 4 - 1
     }
 
-    fn above(&self) -> u64 {
+    pub(super) fn above(&self) -> u64 {
         self.window.map_or(0, |w| !(w.width as u64 - 1))
     }
 

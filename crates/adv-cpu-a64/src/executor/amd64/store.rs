@@ -90,6 +90,9 @@ enum Promotion {
 
 struct Region {
     root: usize,
+    /// True when `root` starts with its own `abi::enter` prologue (`optimize`).
+    /// False for bare Tier-1 bodies entered via their chunk's shared stub.
+    has_enter: bool,
     plan: Option<OffloadPlan>,
     ssa: Option<ssa::Installed>,
     bridge: Bridge,
@@ -266,7 +269,7 @@ fn append(
         let relocated = relocate_split_code(hot_words, cold_words, cold_delta, data_ranges);
         assert!(relocated, "AMD64 Tier-1 split relocation exceeded reach");
         if let Some(bind) = &unit.stubs {
-            let (enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
+            let (_enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
             let addr_of = |at: usize| {
                 if at < hot_bytes {
                     split_pos.hot + at
@@ -281,8 +284,6 @@ fn append(
             if let Some(at) = bind.ret_miss {
                 unit.words[at / 4] = a::b((ret_miss as isize - addr_of(at) as isize) as i32);
             }
-            let call = unit.entry - 4;
-            unit.words[call / 4] = a::bl((enter as isize - addr_of(call) as isize) as i32);
             unit.words[bind.exit / 4] = a::b((leave as isize - addr_of(bind.exit) as isize) as i32);
         }
         cache.write_split(
@@ -308,7 +309,7 @@ fn append(
         )
     } else {
         if let Some(bind) = &unit.stubs {
-            let (enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
+            let (_enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
             let root = cache.next();
             for &(at, kind) in &bind.memory_calls {
                 let target = memory[kind as usize];
@@ -317,8 +318,6 @@ fn append(
             if let Some(at) = bind.ret_miss {
                 unit.words[at / 4] = a::b((ret_miss as isize - (root + at) as isize) as i32);
             }
-            let call = unit.entry - 4;
-            unit.words[call / 4] = a::bl((enter as isize - (root + call) as isize) as i32);
             unit.words[bind.exit / 4] = a::b((leave as isize - (root + bind.exit) as isize) as i32);
         }
         let start = cache.used();
@@ -758,6 +757,7 @@ impl Store {
             entry.count = result.count;
             entry.region = Some(Box::new(Region {
                 root,
+                has_enter: result.unit.stubs.is_none(),
                 plan: result.plan,
                 ssa,
                 bridge: bridge.map_or(Bridge::None, Bridge::Pending),
@@ -816,6 +816,11 @@ impl Store {
     pub fn joined(&self, rip: u64) -> bool {
         let region = self.entries[&rip].region.as_ref();
         region.is_some_and(|region| region.links.is_none())
+    }
+
+    #[cfg(test)]
+    pub fn checked(&self, rip: u64) -> bool {
+        self.entries[&rip].checked
     }
 
     #[cfg(test)]
@@ -982,7 +987,6 @@ impl Store {
             || entry.region.is_some()
             || entry.kernel.is_some()
             || !matches!(entry.promotion, Promotion::None | Promotion::Stitched(_))
-            || self.counters[entry.counter] == 0
         {
             return;
         }
@@ -1638,8 +1642,8 @@ impl Store {
             self.promote(memory, state);
             entry = &self.entries[&rip];
         }
-        let root = if fuel < entry.count {
-            if let Some(&root) = self.prefixes.get(&(rip, fuel)) {
+        let (entry_pc, has_enter) = if fuel < entry.count {
+            let root = if let Some(&root) = self.prefixes.get(&(rip, fuel)) {
                 root
             } else {
                 self.place(memory, state, true, fuel)
@@ -1647,9 +1651,12 @@ impl Store {
                 // Placing a prefix can recycle and rebuild its parent.
                 entry = &self.entries[&rip];
                 self.prefixes[&(rip, fuel)]
-            }
+            };
+            (root, false)
+        } else if let Some(region) = &entry.region {
+            (region.root, region.has_enter)
         } else {
-            entry.region.as_ref().map_or(entry.root, |r| r.root)
+            (entry.root, false)
         };
         if !matches!(entry.promotion, Promotion::MonoSha256) {
             self.ibt.insert(rip, entry.body);
@@ -1666,6 +1673,16 @@ impl Store {
             self.features.unwrap_or_else(HostFeatures::get),
             self.counters.as_mut_ptr(),
         );
+        let base = self.cache.as_ref().unwrap().base();
+        let root = if has_enter {
+            entry_pc
+        } else {
+            runtime.entry_body = entry_pc;
+            self.chunks[(entry_pc - base) / CHUNK]
+                .stubs
+                .expect("Tier 1 chunk stubs")
+                .0
+        };
         runtime.counts = &mut self.counts;
         runtime.redirects = &mut self.redirects;
         runtime.pauses = if self.pause_budget == 0 {
@@ -1679,7 +1696,7 @@ impl Store {
         };
         let pointer = std::ptr::from_mut(&mut chain).cast();
         let active = fault::Active {
-            base: self.cache.as_ref().unwrap().base(),
+            base,
             runtime: pointer as usize,
             sites: fault::Sites::Linked(&|index| {
                 self.chunks
@@ -1754,6 +1771,7 @@ impl Store {
         }
         runtime.fp.fold(state);
         let remaining = runtime.remaining;
+        let guard_entry = runtime.guard_entry;
         let paused = runtime.pauses == 0;
         self.pause_budget = runtime.pauses;
         self.paused = paused;
@@ -1763,6 +1781,20 @@ impl Store {
         // whole budget back, in which case the checked retry owns the visit.
         if ordinary && remaining < fuel && !plan::hot(self.counters[counter]) {
             self.counters[counter] += 1;
+        }
+        if result == abi::GUARD_MID {
+            if self.entries.get(&guard_entry).is_some_and(|e| !e.checked) {
+                let saved_rip = state.rip;
+                state.rip = guard_entry;
+                self.place(memory, state, true, u64::MAX)
+                    .expect("guarded executable entry");
+                state.rip = saved_rip;
+            }
+            return if remaining > 0 {
+                self.serial(memory, state, remaining, sample)
+            } else {
+                Run::Complete
+            };
         }
         if result == abi::GUARD {
             let retry = remaining == fuel

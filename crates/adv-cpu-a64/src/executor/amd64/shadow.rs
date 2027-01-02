@@ -105,6 +105,8 @@ pub(super) struct Runtime {
     pub redirects: *mut super::memory::Redirects,
     pub access_end: usize,
     pub access_op: u64,
+    pub entry_body: usize,
+    pub guard_entry: u64,
     pub pauses: u32,
     #[cfg(test)]
     pub rep_blocks: u64,
@@ -134,6 +136,8 @@ impl Runtime {
             redirects: std::ptr::null_mut(),
             access_end: 0,
             access_op: 0,
+            entry_body: 0,
+            guard_entry: 0,
             pauses: PAUSE_BURST,
             #[cfg(test)]
             rep_blocks: 0,

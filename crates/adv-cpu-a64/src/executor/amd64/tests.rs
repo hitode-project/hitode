@@ -237,11 +237,13 @@ fn asynchronous_promotion_rejects_a_rewritten_head() {
 
 // The head fills three cold traces on one page. The latch and a faulting
 // load live on the next, outside the head's initial decode.
-const HEAD: u64 = G + 4096 - 96 * 3;
-const LENGTH: u64 = 118;
+const TRACE_BYTES: u64 = crate::policy::amd64::TRACE as u64 * 3;
+const ADDS: usize = crate::policy::amd64::TRACE * 3 + 19;
+const HEAD: u64 = G + 4096 - TRACE_BYTES * 3;
+const LENGTH: u64 = ADDS as u64 + 3;
 
 fn long_loop() -> Amd64Executor {
-    let mut code = [0x83, 0xc0, 1].repeat(115); // add eax,1
+    let mut code = [0x83, 0xc0, 1].repeat(ADDS); // add eax,1
     code.extend([0x8b, 0x16, 0xff, 0xc9, 0x0f, 0x85]); // mov edx,[rsi]; dec ecx; jne head
     code.extend((-(code.len() as i32 + 4)).to_le_bytes());
     let mut e = executor(&[]);
@@ -253,7 +255,7 @@ fn long_loop() -> Amd64Executor {
 }
 
 fn warm_long_loop(e: &mut Amd64Executor) {
-    for offset in [96, 192, 288, 0] {
+    for offset in [TRACE_BYTES, TRACE_BYTES * 2, TRACE_BYTES * 3, 0] {
         assert_eq!(e.dispatch(None), None);
         assert_eq!(e.state.rip, HEAD + offset);
     }
@@ -264,7 +266,8 @@ fn warm_long_loop(e: &mut Amd64Executor) {
     let hits = u32::from(super::tier2::HOT);
     assert_eq!(
         e.observed_entries(),
-        [0, 96, 192, 288].map(|at| (GuestVa(HEAD + at), if at == 0 { hits } else { 1 }))
+        [0, TRACE_BYTES, TRACE_BYTES * 2, TRACE_BYTES * 3]
+            .map(|at| (GuestVa(HEAD + at), if at == 0 { hits } else { 1 }))
     );
 }
 
@@ -313,7 +316,7 @@ fn a_backedge_inside_a_forward_chain_promotes_short_visits() {
     e.memory
         .write(G + 6, &((HEAD - G - 10) as u32).to_le_bytes())
         .unwrap();
-    let end = HEAD + 115 * 3 + 2 + 2 + 6;
+    let end = HEAD + ADDS as u64 * 3 + 2 + 2 + 6;
     e.memory.write(end, &[0xcc]).unwrap();
     for _ in 0..2 * super::tier2::HOT {
         e.state.rip = G;
@@ -331,7 +334,7 @@ fn short_successful_visits_stop_paying_for_private_loop_entry() {
     let mut e = long_loop();
     // The load controls the backedge, so admission cannot predict the trip
     // count. Warm it with many iterations, then exit after a single one.
-    let test = HEAD + 115 * 3 + 2;
+    let test = HEAD + ADDS as u64 * 3 + 2;
     e.memory.write(test, &[0x84, 0xd2]).unwrap(); // test dl,dl
     e.memory.write(DATA, &[1]).unwrap();
     warm_long_loop(&mut e);
@@ -378,10 +381,15 @@ fn a_checked_rebuild_keeps_the_external_latch() {
 #[test]
 fn a_cold_second_backedge_does_not_hide_the_hot_latch() {
     let mut e = long_loop();
-    let other = HEAD + 600;
+    let other = HEAD + TRACE_BYTES * 4 + 200;
     e.memory.write(other, &[0xe9]).unwrap();
-    e.memory.write(other + 1, &(-605i32).to_le_bytes()).unwrap();
-    for offset in [96, 192, 288, 0] {
+    e.memory
+        .write(
+            other + 1,
+            &((HEAD.wrapping_sub(other + 5)) as i32).to_le_bytes(),
+        )
+        .unwrap();
+    for offset in [TRACE_BYTES, TRACE_BYTES * 2, TRACE_BYTES * 3, 0] {
         assert_eq!(e.dispatch(None), None);
         assert_eq!(e.state.rip, HEAD + offset);
     }
@@ -399,9 +407,14 @@ fn a_cold_second_backedge_does_not_hide_the_hot_latch() {
 #[test]
 fn a_rejected_hot_edge_keeps_the_later_loop_candidate() {
     let mut e = long_loop();
-    let other = HEAD + 600;
+    let other = HEAD + TRACE_BYTES * 4 + 200;
     e.memory.write(other, &[0xe9]).unwrap();
-    e.memory.write(other + 1, &(-605i32).to_le_bytes()).unwrap();
+    e.memory
+        .write(
+            other + 1,
+            &((HEAD.wrapping_sub(other + 5)) as i32).to_le_bytes(),
+        )
+        .unwrap();
     for _ in 0..4 {
         assert_eq!(e.dispatch(None), None);
     }
@@ -410,7 +423,7 @@ fn a_rejected_hot_edge_keeps_the_later_loop_candidate() {
     for _ in 0..super::tier2::HOT {
         e.state.rip = other;
         assert_eq!(e.dispatch(1), None);
-        assert_eq!(e.dispatch(32), None);
+        assert_eq!(e.dispatch(crate::policy::amd64::TRACE as u64), None);
     }
     e.state.rip = HEAD;
     for _ in 0..super::tier2::HOT {
@@ -448,7 +461,7 @@ fn hot_link_promotes_four_cold_traces_and_preserves_the_tail() {
     e.state = head;
     e.state.regs[6] = SP;
     oracle.state = e.state.clone();
-    for _ in 0..115 {
+    for _ in 0..ADDS {
         assert_eq!(
             oracle.tier0.step(&mut oracle.state, &mut oracle.memory),
             None
@@ -914,7 +927,7 @@ fn both_arms_of_a_leaf_rejoin_before_the_same_return() {
 #[test]
 fn bounded_calls_replay_the_installed_path() {
     use crate::policy::amd64::TRACE;
-    let leaf = G + 128;
+    let leaf = G + 512;
     for (caller, warm) in [
         (TRACE - 9, false),
         (TRACE - 9, true),
@@ -925,7 +938,7 @@ fn bounded_calls_replay_the_installed_path() {
         let mut code = [0x48, 0xff, 0xc1].repeat(caller - 1); // inc rcx
         let next = code.len() as u32 + 5;
         code.push(0xe8);
-        code.extend((128 - next).to_le_bytes());
+        code.extend((512 - next).to_le_bytes());
         code.extend([0x83, 0xd0, 0].repeat(4)); // adc eax,0
         code.push(0xcc);
         let body = [0x83, 0xc0, 1, 0x01, 0xc2, 0x4c, 0x8b, 4, 0x24, 0xc3];
