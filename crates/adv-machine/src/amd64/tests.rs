@@ -493,3 +493,100 @@ fn a_watched_run_tells_whether_its_state_returned() {
     m.vm.memory.read(data.0, &mut value).unwrap();
     assert_eq!(u64::from_le_bytes(value), 1);
 }
+
+// spec: NT-PROC-2
+#[test]
+fn switch_caches_committed_tls_reservation_and_still_detects_retirement() {
+    let mut m = Machine64::new(8);
+    let fs_a = m.vm.allocate(Placement::BottomUp, PAGE).unwrap();
+    let fs_b = m.vm.allocate(Placement::BottomUp, PAGE).unwrap();
+    m.state.fs_base = fs_a.0;
+    let mut parked = m.capture(2u32);
+    parked.bind_fs(&m.vm, fs_b);
+    let mut active = 1u32;
+
+    // Repeated switches with unchanged mapping_generation hit VerifiedFs for both sides.
+    for _ in 0..4 {
+        m.switch(&mut active, &mut parked).unwrap();
+        assert_eq!((active, m.state.fs_base), (2, fs_b.0));
+        m.switch(&mut active, &mut parked).unwrap();
+        assert_eq!((active, m.state.fs_base), (1, fs_a.0));
+    }
+
+    // Direct mutation of parked.state.fs_base invalidates the cached witness.
+    let saved = parked.state.fs_base;
+    parked.state.fs_base = fs_a;
+    assert_eq!(
+        m.switch(&mut active, &mut parked),
+        Err(SwitchError::RetiredTls)
+    );
+    parked.state.fs_base = saved;
+    m.switch(&mut active, &mut parked).unwrap();
+    m.switch(&mut active, &mut parked).unwrap();
+
+    // Unmapping and reallocating at the same address retires the parked TLS.
+    m.vm.unmap(fs_b).unwrap();
+    let reused = m.vm.allocate(Placement::Fixed(fs_b), PAGE).unwrap();
+    assert_eq!(reused, fs_b);
+    assert_eq!(
+        m.switch(&mut active, &mut parked),
+        Err(SwitchError::RetiredTls)
+    );
+
+    // Uncommitted reservations are never cached against mapping_generation.
+    let reserved = m.vm.reserve(Placement::BottomUp, PAGE).unwrap();
+    parked.bind_fs(&m.vm, reserved);
+    m.vm.unmap(reserved).unwrap();
+    assert_eq!(
+        m.switch(&mut active, &mut parked),
+        Err(SwitchError::RetiredTls)
+    );
+}
+
+// spec: A64-AMD64-1, NT-PROC-2
+#[test]
+fn set_stack_bounds_isolates_shadow_return_stacks_between_threads() {
+    let mut m = Machine64::new(16);
+    let stack_a = Stack64::new(&mut m.vm, GRANULE, PAGE).unwrap();
+    let stack_b = Stack64::new(&mut m.vm, GRANULE, PAGE).unwrap();
+    let code = m.vm.allocate(Placement::TopDown, PAGE).unwrap();
+    // entry (offset 0): call callee (+5 -> offset 10); int3 (offset 5)
+    // callee (offset 10): int3; ret
+    let bytes = [
+        0xe8, 0x05, 0x00, 0x00, 0x00, // call +5 -> offset 10
+        0xcc, // int3 (return site)
+        0x90, 0x90, 0x90, 0x90, // pad to offset 10
+        0xcc, // int3 inside callee
+        0xc3, // ret
+    ];
+    m.vm.memory.write(code.0, &bytes).unwrap();
+    m.vm.protect(code, PAGE, RX).unwrap();
+
+    m.state.rip = code.0;
+    m.state.regs[RSP] = stack_a.top.0 - 16;
+    let mut thread_b = m.capture(stack_b);
+    thread_b.state.rip = code;
+    thread_b.state.regs[RSP] = stack_b.top.0 - 16;
+    let mut active = stack_a;
+
+    // Thread A calls callee and stops inside it.
+    m.set_stack_bounds(active.bottom.0..active.top.0);
+    assert_eq!(m.run_until_exit(), Stop64::Breakpoint);
+    assert_eq!(m.state.rip, code.0 + 10);
+    m.state.rip = code.0 + 11; // step past int3 to ret
+
+    // Switch to thread B, call callee and complete its ret on its own fiber.
+    m.switch(&mut active, &mut thread_b).unwrap();
+    m.set_stack_bounds(active.bottom.0..active.top.0);
+    assert_eq!(m.run_until_exit(), Stop64::Breakpoint);
+    assert_eq!(m.state.rip, code.0 + 10);
+    m.state.rip = code.0 + 11;
+    assert_eq!(m.run_until_exit(), Stop64::Breakpoint);
+    assert_eq!(m.state.rip, code.0 + 5);
+
+    // Switch back to thread A and complete its ret cleanly on its own fiber.
+    m.switch(&mut active, &mut thread_b).unwrap();
+    m.set_stack_bounds(active.bottom.0..active.top.0);
+    assert_eq!(m.run_until_exit(), Stop64::Breakpoint);
+    assert_eq!(m.state.rip, code.0 + 5);
+}

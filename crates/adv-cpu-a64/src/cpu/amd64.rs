@@ -1,32 +1,54 @@
 //! Long-mode CPU boundary for the machine owner.
 use crate::executor::amd64::Amd64Executor;
-use adv_cpu_core::amd64::{
-    ArchitecturalState64, Backend64, Exit64, Guest64, GuestVa, MemFault64, MemoryError, Prot,
-    Reg64, SparseMemory, StateError64, TrapAction64, TrapHandler64,
+use adv_cpu_core::{
+    amd64::{
+        ArchitecturalState64, Backend64, Exit64, Guest64, GuestVa, MemFault64, MemoryError, Prot,
+        Reg64, SparseMemory, StateError64, TrapAction64, TrapHandler64,
+    },
+    backend::{host_tick_hz, host_ticks},
 };
 use std::{
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+fn duration_to_ticks(budget: Duration, tick_hz: u64) -> u64 {
+    let ticks = budget.as_nanos().saturating_mul(u128::from(tick_hz)) / 1_000_000_000;
+    u64::try_from(ticks).unwrap_or(u64::MAX)
+}
 
 pub struct Amd64Cpu {
     pub executor: Amd64Executor,
     budget: Option<Duration>,
+    budget_ticks: Option<u64>,
+    tick_hz: u64,
     interrupt: Arc<AtomicU32>,
     host_interrupts: bool,
 }
 
 impl Amd64Cpu {
     pub fn new(memory: SparseMemory) -> Self {
+        let tick_hz = host_tick_hz();
+        let budget = Some(Duration::from_secs(5));
         Self {
             executor: Amd64Executor::new(memory),
-            budget: Some(Duration::from_secs(5)),
+            budget,
+            budget_ticks: budget.map(|d| duration_to_ticks(d, tick_hz)),
+            tick_hz,
             interrupt: Arc::default(),
             host_interrupts: false,
         }
+    }
+
+    /// Select the host-only return stack retained for the active guest fiber.
+    #[cfg_attr(not(native), allow(unused_variables))]
+    pub fn set_stack_bounds(&mut self, bounds: Range<u64>) {
+        #[cfg(native)]
+        self.executor.set_stack_bounds(bounds);
     }
 
     pub fn interpreter_fallbacks(&self) -> u64 {
@@ -132,6 +154,7 @@ impl Guest64 for Amd64Cpu {
 impl Backend64 for Amd64Cpu {
     fn set_execution_budget(&mut self, budget: Option<Duration>) {
         self.budget = budget;
+        self.budget_ticks = budget.map(|d| duration_to_ticks(d, self.tick_hz));
     }
 
     fn execution_budget(&self) -> Option<Duration> {
@@ -156,13 +179,16 @@ impl Backend64 for Amd64Cpu {
     }
 
     fn run(&mut self, mut handler: Option<&mut dyn TrapHandler64>) -> Exit64 {
-        let mut start: Option<Instant> = None;
+        let mut start: Option<u64> = None;
         let mut slices = 0u32;
         loop {
             let rip = GuestVa(self.executor.state.rip);
             if let Some(budget) = self.budget
                 && (budget.is_zero()
-                    || (slices & 7 == 0 && start.is_some_and(|t0| t0.elapsed() >= budget)))
+                    || (slices & 7 == 0
+                        && start.is_some_and(|t0| {
+                            host_ticks().wrapping_sub(t0) >= self.budget_ticks.unwrap_or(0)
+                        })))
             {
                 return Exit64::BudgetExceeded { rip, budget };
             }
@@ -173,7 +199,7 @@ impl Backend64 for Amd64Cpu {
             let Some(exit) = self.executor.run_slice() else {
                 slices = slices.wrapping_add(1);
                 if self.budget.is_some() && start.is_none() {
-                    start = Some(Instant::now());
+                    start = Some(host_ticks());
                 }
                 continue;
             };
@@ -184,7 +210,7 @@ impl Backend64 for Amd64Cpu {
                     TrapAction64::Continue => {
                         slices = slices.wrapping_add(1);
                         if self.budget.is_some() && start.is_none() {
-                            start = Some(Instant::now());
+                            start = Some(host_ticks());
                         }
                         continue;
                     }

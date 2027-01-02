@@ -8,7 +8,7 @@ pub use adv_cpu::amd64::{
 mod watch;
 use adv_cpu::{GuestVa, amd64::Access};
 use rustc_hash::FxHashMap;
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 pub use vm::{END as USER_END, GRANULE, PAGE, Placement, RW, RX, SharedRegion64, Vm64};
 
 pub const RSP: usize = 4;
@@ -22,9 +22,16 @@ pub trait Cpu64: Backend64 {
         memory: &mut SparseMemory,
         steps: Option<u64>,
     ) -> Exit64;
+
+    /// Select the host-only shadow return stack bounds for the active guest thread.
+    fn set_stack_bounds(&mut self, _bounds: Range<u64>) {}
 }
 
 impl Cpu64 for Amd64Cpu {
+    fn set_stack_bounds(&mut self, bounds: Range<u64>) {
+        Amd64Cpu::set_stack_bounds(self, bounds);
+    }
+
     fn execute(
         &mut self,
         state: &mut Amd64State,
@@ -36,12 +43,21 @@ impl Cpu64 for Amd64Cpu {
         let exit = match steps {
             None => self.run(None),
             Some(budget) => {
-                let start = std::time::Instant::now();
                 let deadline = self.execution_budget();
+                let limit = deadline.map(|d| {
+                    let hz = adv_cpu::backend::host_tick_hz();
+                    let ticks = d.as_nanos().saturating_mul(u128::from(hz)) / 1_000_000_000;
+                    (
+                        d,
+                        adv_cpu::backend::host_ticks(),
+                        u64::try_from(ticks).unwrap_or(u64::MAX),
+                    )
+                });
                 let mut exit = Exit64::Reschedule;
                 for _ in 0..budget {
-                    if let Some(budget) = deadline
-                        && start.elapsed() >= budget
+                    if let Some((budget, start, ticks)) = limit
+                        && (budget.is_zero()
+                            || adv_cpu::backend::host_ticks().wrapping_sub(start) >= ticks)
                     {
                         exit = Exit64::BudgetExceeded {
                             rip: GuestVa(self.executor.state.rip),
@@ -212,6 +228,29 @@ impl TlsTemplate {
     }
 }
 
+/// Witness that `base` belongs to a committed page inside `reservation` at
+/// `(space, generation)`. Any release or unmap of a committed reservation must
+/// unmap the page and advance `mapping_generation`, invalidating this witness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VerifiedFs {
+    space: u64,
+    base: u64,
+    reservation: u64,
+    generation: u64,
+}
+
+impl VerifiedFs {
+    fn check(vm: &Vm64, fs: GuestVa, reservation: Option<u64>) -> Option<Self> {
+        let reservation = reservation?;
+        vm.memory.page_permissions(fs.0).is_some().then_some(Self {
+            space: vm.memory.id(),
+            base: fs.0,
+            reservation,
+            generation: vm.memory.mapping_generation(),
+        })
+    }
+}
+
 /// The owner supplies the per-thread resources, including the NT exception
 /// stack. No host code pointers or memory mappings move between contexts.
 pub struct Context64<T> {
@@ -219,12 +258,19 @@ pub struct Context64<T> {
     pub thread: T,
     space: u64,
     fs_reservation: Option<u64>,
+    fs_verified: Option<VerifiedFs>,
 }
 
 impl<T> Context64<T> {
     pub fn new(vm: &Vm64, state: ArchitecturalState64, thread: T) -> Self {
+        let fs_reservation = if state.fs_base.0 < GRANULE {
+            None
+        } else {
+            vm.reservation_id(state.fs_base)
+        };
         Self {
-            fs_reservation: vm.reservation_id(state.fs_base),
+            fs_verified: VerifiedFs::check(vm, state.fs_base, fs_reservation),
+            fs_reservation,
             state,
             thread,
             space: vm.memory.id(),
@@ -234,7 +280,12 @@ impl<T> Context64<T> {
     /// Pair FS with this allocation's lifetime, including while parked.
     pub fn bind_fs(&mut self, vm: &Vm64, fs: GuestVa) {
         self.state.fs_base = fs;
-        self.fs_reservation = vm.reservation_id(fs);
+        self.fs_reservation = if fs.0 < GRANULE {
+            None
+        } else {
+            vm.reservation_id(fs)
+        };
+        self.fs_verified = VerifiedFs::check(vm, fs, self.fs_reservation);
     }
 
     pub fn belongs_to(&self, vm: &Vm64) -> bool {
@@ -257,6 +308,8 @@ pub struct Machine64<C = Amd64Cpu> {
     pub vm: Vm64,
     pub state: Amd64State,
     watch: watch::Watch,
+    active_fs: Option<VerifiedFs>,
+    stack_bounds: Option<Range<u64>>,
 }
 
 // Keep the ABI and segment bases in the same architectural state.
@@ -302,6 +355,8 @@ impl Machine64 {
             vm: Vm64::new(memory),
             state,
             watch: Default::default(),
+            active_fs: None,
+            stack_bounds: None,
         }
     }
 
@@ -434,14 +489,43 @@ impl<C> Machine64<C> {
         if !next.belongs_to(&self.vm) {
             return Err(SwitchError::AddressSpace);
         }
-        if next.fs_reservation.is_some()
-            && next.fs_reservation != self.vm.reservation_id(next.state.fs_base)
-        {
-            return Err(SwitchError::RetiredTls);
-        }
+        let space = self.vm.memory.id();
+        let generation = self.vm.memory.mapping_generation();
+        let incoming_verified = if let Some(expected) = next.fs_reservation {
+            if let Some(verified) = next.fs_verified
+                && verified.space == space
+                && verified.base == next.state.fs_base.0
+                && verified.reservation == expected
+                && verified.generation == generation
+            {
+                Some(verified)
+            } else {
+                if self.vm.reservation_id(next.state.fs_base) != Some(expected) {
+                    return Err(SwitchError::RetiredTls);
+                }
+                VerifiedFs::check(&self.vm, next.state.fs_base, Some(expected))
+            }
+        } else {
+            None
+        };
         let current = self.state.capture_architecture();
         self.state.restore_architecture(&next.state)?;
-        next.fs_reservation = self.vm.reservation_id(current.fs_base);
+        let (outgoing_res, outgoing_verified) = if current.fs_base.0 < GRANULE {
+            (None, None)
+        } else if let Some(verified) = self.active_fs
+            && verified.space == space
+            && verified.base == current.fs_base.0
+            && verified.generation == generation
+        {
+            (Some(verified.reservation), Some(verified))
+        } else {
+            let res = self.vm.reservation_id(current.fs_base);
+            let verified = VerifiedFs::check(&self.vm, current.fs_base, res);
+            (res, verified)
+        };
+        self.active_fs = incoming_verified;
+        next.fs_reservation = outgoing_res;
+        next.fs_verified = outgoing_verified;
         next.state = current;
         std::mem::swap(active, &mut next.thread);
         Ok(())
@@ -470,6 +554,13 @@ impl<C: Cpu64> Machine64<C> {
 
     pub fn set_execution_budget(&mut self, budget: Option<Duration>) {
         self.cpu.set_execution_budget(budget);
+    }
+
+    pub fn set_stack_bounds(&mut self, bounds: Range<u64>) {
+        if self.stack_bounds.as_ref() != Some(&bounds) {
+            self.cpu.set_stack_bounds(bounds.clone());
+            self.stack_bounds = Some(bounds);
+        }
     }
 
     /// Bounded instruction slices are also used for bootstrap constructors.
