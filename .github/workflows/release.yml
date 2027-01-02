@@ -262,6 +262,9 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f "$split" ]]; then
             export CARGO_PROFILE_RELEASE_STRIP=none
             export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+            # Rust's path remapping does not cover DWARF from Clang and the assembler.
+            export CFLAGS_aarch64_linux_android="-fdebug-prefix-map=$HOME=/user -fdebug-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/cargo -fdebug-prefix-map=$GITHUB_WORKSPACE=/hitode"
+            export CXXFLAGS_aarch64_linux_android="$CFLAGS_aarch64_linux_android"
           fi
           python3 tools/macos/build.py --android
           cd apps/adv-launcher
