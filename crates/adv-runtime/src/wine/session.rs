@@ -2208,56 +2208,96 @@ impl Session {
                 continue;
             }
             // Let server timers fire even when every client is waiting.
-            let guest_deadline = self.idle.values().flatten().min();
-            let host_deadline = self
-                .shared
-                .driver
-                .borrow()
-                .deadline
-                .map_or(until, |deadline| deadline.min(until));
-            let mut wait = host_deadline.saturating_duration_since(Instant::now());
-            if let Some(deadline) = guest_deadline {
-                wait = wait.min(Duration::from_micros(deadline.saturating_sub(now)));
-            }
-            self.machine
-                .sys
-                .clock
-                .begin_wait(Some(now + wait.as_micros() as u64));
-            let started = Instant::now();
-            let signaled = match self.wake.wait(Some(wait)) {
-                Ok(signaled) => signaled,
-                Err(error) => return Stop::Failed(error.to_string()),
-            };
-            let waited = started.elapsed();
-            self.machine.sys.schedule_trace.event(
-                "host_wait",
-                0,
-                wait.as_nanos() as u64,
-                waited.as_nanos() as u64,
-                u64::from(signaled),
-            );
-            self.metrics.idle_waits += 1;
-            self.metrics.wait_time += waited;
-            let sys = &mut self.machine.sys;
-            sys.host_idle(waited, !signaled);
-            if sys.stats.wait_diagnostics.is_some() {
-                let ready = sys.any_ready();
-                if let Some(diagnostics) = &mut sys.stats.wait_diagnostics {
-                    diagnostics.host_wait(Some(wait), waited, !signaled, ready);
+            let idle_count = self.idle.len();
+            loop {
+                let now = self.machine.sys.clock.now_us();
+                let guest_deadline = self.idle.values().flatten().min().copied();
+                if guest_deadline.is_some_and(|deadline| deadline <= now) {
+                    break;
+                }
+                if self.wake.frontend_pending() || Instant::now() >= until {
+                    self.idle.clear();
+                    return Stop::Paused;
+                }
+                let server_deadline = self.shared.driver.borrow().deadline;
+                let host_deadline = server_deadline.map_or(until, |deadline| deadline.min(until));
+                let host_wait = host_deadline.saturating_duration_since(Instant::now());
+                let guest_wait = guest_deadline
+                    .map(|deadline| Duration::from_micros(deadline.saturating_sub(now)));
+                let wait = guest_wait.map_or(host_wait, |guest| host_wait.min(guest));
+                let server_only = !self.machine.sys.clock.is_virtual()
+                    && server_deadline.is_some_and(|deadline| deadline < until)
+                    && guest_wait.is_none_or(|guest| host_wait < guest);
+                self.machine
+                    .sys
+                    .clock
+                    .begin_wait(Some(now + wait.as_micros() as u64));
+                let started = Instant::now();
+                let signaled = match self.wake.wait(Some(wait)) {
+                    Ok(signaled) => signaled,
+                    Err(error) => return Stop::Failed(error.to_string()),
+                };
+                let waited = started.elapsed();
+                self.machine.sys.schedule_trace.event(
+                    "host_wait",
+                    0,
+                    wait.as_nanos() as u64,
+                    waited.as_nanos() as u64,
+                    u64::from(signaled),
+                );
+                self.metrics.idle_waits += 1;
+                self.metrics.wait_time += waited;
+                let sys = &mut self.machine.sys;
+                sys.host_idle(waited, !signaled);
+                if sys.stats.wait_diagnostics.is_some() {
+                    let ready = sys.any_ready();
+                    if let Some(diagnostics) = &mut sys.stats.wait_diagnostics {
+                        diagnostics.host_wait(Some(wait), waited, !signaled, ready);
+                    }
+                }
+                if let Some(budget) = &mut sys.stats.frame_budget {
+                    budget.wait(Some(wait), waited, !signaled);
+                }
+                let active_delivered = self
+                    .machine
+                    .visit_context(None, |env| adv_nt::server::run(env))
+                    .unwrap_or(false);
+                // Only the execution owner steps the server. A settled delivery
+                // pass can carry through to the next slice.
+                check_delivery = match self.deliver() {
+                    Ok(check) => check,
+                    Err(error) => return Stop::Failed(error),
+                };
+                let mut parked_delivered = false;
+                for pid in &ids {
+                    let mut machine = self.shared.driver.borrow_mut().parked.remove(pid).unwrap();
+                    if machine
+                        .visit_context(None, |env| adv_nt::server::deliver(env))
+                        .unwrap_or(false)
+                    {
+                        self.idle.remove(pid);
+                        parked_delivered = true;
+                    }
+                    self.shared.driver.borrow_mut().parked.insert(*pid, machine);
+                }
+                // A server housekeeping timer (such as the 16 ms shared-clock
+                // refresh) must not cut a guest's idle wait short when it
+                // delivered no wake-up.
+                if !server_only
+                    || signaled
+                    || active_delivered
+                    || parked_delivered
+                    || self.idle.len() < idle_count
+                    || self
+                        .shared
+                        .driver
+                        .borrow()
+                        .deadline
+                        .is_some_and(|deadline| deadline <= Instant::now())
+                {
+                    break;
                 }
             }
-            if let Some(budget) = &mut sys.stats.frame_budget {
-                budget.wait(Some(wait), waited, !signaled);
-            }
-            let _ = self
-                .machine
-                .visit_context(None, |env| adv_nt::server::run(env));
-            // Only the execution owner steps the server. A settled delivery
-            // pass can carry through to the next slice.
-            check_delivery = match self.deliver() {
-                Ok(check) => check,
-                Err(error) => return Stop::Failed(error),
-            };
             self.idle.clear();
         }
     }

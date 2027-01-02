@@ -501,10 +501,10 @@ pub fn suspend_pending(env: &impl Caller) -> bool {
 }
 
 /// Run the server for host activity, and deliver the resulting wake-ups.
-pub fn run(env: &mut impl Caller) {
+pub fn run(env: &mut impl Caller) -> bool {
     set_time(env);
     step(env);
-    deliver(env);
+    deliver(env)
 }
 
 /// Lets the server run at the time it was last shown.

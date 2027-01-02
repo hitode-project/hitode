@@ -129,3 +129,23 @@ fn held_input_or_no_host_frame_clock_keeps_millisecond_rounds() {
         assert_eq!(m.sys.scheduling.frame_spin_waits, 0);
     }
 }
+
+// spec: PROC-CLOCK-8
+#[test]
+fn service_env_frame_submission_does_not_rearm_on_later_service_calls() {
+    let mut m = Machine::new(
+        UnicornCpu::new(PARK_ADDR).unwrap(),
+        Registry::default(),
+        Clock::real(),
+    )
+    .unwrap();
+    m.sys.paces_frames = true;
+    m.sys
+        .set_frame_pacer(Some(Arc::new(Pacer::default())), None);
+    m.spawn("main", CODE, &[], 65536).unwrap();
+    m.with_service_env(|env| env.services.submit_frame(env.context));
+    assert!(m.sys.take_submitted_vsync().is_some());
+    // An unrelated ServiceEnv call must not re-arm a submitted frame.
+    m.with_service_env(|_| {});
+    assert_eq!(m.sys.take_submitted_vsync(), None);
+}

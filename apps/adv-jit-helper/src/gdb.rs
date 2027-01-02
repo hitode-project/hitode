@@ -215,6 +215,8 @@ impl Session<'_> {
             .checked_shr(64 - bits)
             .ok_or("invalid address width")?;
         let mut resume = "c".to_owned();
+        let mut prepared_any = false;
+        let mut last_alloc_error: Option<String> = None;
         loop {
             let stop = self.command(&resume).await?;
             let tid = stopped_thread(&stop)?;
@@ -232,6 +234,9 @@ impl Session<'_> {
             }
             self.expect_ok(&write_register(tid, PC, pc + 4)).await?;
             if operation == 0 {
+                if !prepared_any && let Some(err) = last_alloc_error {
+                    return Err(err.into());
+                }
                 return Ok(());
             }
             let mut address = self.register(tid, X0).await?;
@@ -239,12 +244,18 @@ impl Session<'_> {
             if address == 0 {
                 let reply = self.command(&format!("_M{size:x},rx")).await?;
                 if reply.starts_with('E') {
-                    return Err(format!("JIT allocation failed: {reply}").into());
+                    // Return 0 in x0 and stay attached so adaptive sizing can
+                    // step down to a smaller tier before detaching.
+                    last_alloc_error = Some(format!("JIT allocation failed: {reply}"));
+                    self.expect_ok(&write_register(tid, X0, 0)).await?;
+                    continue;
                 }
                 address = u64::from_str_radix(&reply, 16)?;
             }
             self.prepare(address, size).await?;
             self.expect_ok(&write_register(tid, X0, address)).await?;
+            prepared_any = true;
+            last_alloc_error = None;
         }
     }
 }
@@ -505,6 +516,13 @@ mod session_tests {
             ("p0;thread:1;", "0000000000000000"),
             ("p1;thread:1;", "0040000000000000"),
             ("_M4000,rx", "E09"),
+            ("P0=0000000000000000;thread:1;", "OK"),
+            // Player gives up and detaches; helper surfaces the allocation error.
+            ("c", "T05thread:1;"),
+            ("p20;thread:1;", "0020000000000000"),
+            ("m2000,4", "a0013ed4"),
+            ("p10;thread:1;", "0000000000000000"),
+            ("P20=0420000000000000;thread:1;", "OK"),
             ("D", "OK"),
         ]);
         assert!(
@@ -514,6 +532,43 @@ mod session_tests {
                 .to_string()
                 .contains("allocation failed")
         );
+    }
+
+    // spec: IOS-JIT-1, IOS-JIT-2
+    #[tokio::test]
+    async fn allocation_failure_allows_stepping_down_to_a_smaller_region() {
+        let mut exchanges = handshake();
+        exchanges.extend([
+            ("qHostInfo", "addressing_bits:47;"),
+            // First attempt (2 pages) fails with E09 -> helper writes x0=0 and stays attached.
+            ("c", "T05thread:1;"),
+            ("p20;thread:1;", "0010000000000000"),
+            ("m1000,4", "a0013ed4"),
+            ("p10;thread:1;", "0100000000000000"),
+            ("P20=0410000000000000;thread:1;", "OK"),
+            ("p0;thread:1;", "0000000000000000"),
+            ("p1;thread:1;", "0080000000000000"),
+            ("_M8000,rx", "E09"),
+            ("P0=0000000000000000;thread:1;", "OK"),
+            // Second attempt (1 page) succeeds, writes page, returns address, then detaches.
+            ("c", "T05thread:1;"),
+            ("p20;thread:1;", "0010000000000000"),
+            ("m1000,4", "a0013ed4"),
+            ("p10;thread:1;", "0100000000000000"),
+            ("P20=0410000000000000;thread:1;", "OK"),
+            ("p0;thread:1;", "0000000000000000"),
+            ("p1;thread:1;", "0040000000000000"),
+            ("_M4000,rx", "100000000"),
+            ("M100000000,1:00", "OK"),
+            ("P0=0000000001000000;thread:1;", "OK"),
+            ("c", "T05thread:1;"),
+            ("p20;thread:1;", "0020000000000000"),
+            ("m2000,4", "a0013ed4"),
+            ("p10;thread:1;", "0000000000000000"),
+            ("P20=0420000000000000;thread:1;", "OK"),
+            ("D", "OK"),
+        ]);
+        session(true, exchanges).await.unwrap();
     }
 
     // spec: IOS-JIT-2

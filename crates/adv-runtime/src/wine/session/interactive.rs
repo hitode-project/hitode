@@ -102,8 +102,12 @@ impl Ui<'_> {
 
     fn poke(&mut self) -> Result<(), String> {
         match &mut self.target {
-            UiTarget::I386(m) => m.visit_context(None, |env| adv_nt::server::run(env))?,
-            UiTarget::Native(s) => adv_nt::server::run(&mut nt(&mut s.host, s.current as u32)),
+            UiTarget::I386(m) => {
+                m.visit_context(None, |env| adv_nt::server::run(env))?;
+            }
+            UiTarget::Native(s) => {
+                adv_nt::server::run(&mut nt(&mut s.host, s.current as u32));
+            }
         }
         self.wake.signal();
         Ok(())

@@ -189,7 +189,9 @@ def serve(debugger, touch, mask):
         if address == 0:
             reply = debugger.packet(f"_M{size:x},rx")
             if reply.startswith("E"):
-                raise SystemExit(f"allocate {size} bytes: {reply}")
+                print(f"allocate {size} bytes failed ({reply}); returning 0 for step-down")
+                debugger.write(tid, 0, 0)
+                continue
             address = int(reply, 16)
         if touch:
             debugger.prepare(address, size)

@@ -8,6 +8,7 @@ use std::{
 #[derive(Clone)]
 pub struct CodePool {
     free: Arc<Mutex<Vec<Range<usize>>>>,
+    len: usize,
     alignment: usize,
 }
 
@@ -25,6 +26,7 @@ impl CodePool {
         }
         Ok(Self {
             free: Arc::new(Mutex::new(vec![0..len])),
+            len,
             alignment,
         })
     }
@@ -153,6 +155,10 @@ impl CodePool {
 impl CodePool {
     pub fn alignment(&self) -> usize {
         self.alignment
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.len
     }
 }
 

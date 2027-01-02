@@ -503,8 +503,13 @@ impl Services {
     pub fn submit_frame(&mut self, context: CtxId) {
         self.pending_submitted_frame = true;
         if self.paces_frames {
-            self.submitted_vsync = self.next_vsync().map(|vsync| (context, vsync));
+            let vsync = self.next_vsync();
+            self.record_submitted_frame(context, vsync);
         }
+    }
+
+    pub(crate) fn record_submitted_frame(&mut self, context: CtxId, vsync: Option<u64>) {
+        self.submitted_vsync = vsync.map(|vsync| (context, vsync));
     }
 
     /// Take the vsync deadline of the frame `context` submitted if input is not
