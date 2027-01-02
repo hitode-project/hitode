@@ -301,12 +301,12 @@ impl Execution {
 
     fn barrier(&mut self, reason: Boundary) -> Result<(), Error> {
         if matches!(reason, Boundary::Flush) {
-            self.recording.submit(&mut self.gpu)?;
+            let submitted = self.recording.submit(&mut self.gpu)?;
             self.mark_queries_queued();
             if self.has_queued_queries() {
                 self.submit_queued_queries()?;
-            } else {
-                self.gpu.flush()?;
+            } else if submitted {
+                self.gpu.hand_off();
             }
             return Ok(());
         }
@@ -577,6 +577,21 @@ fn key(env: &ServiceEnv<'_>, pointer: u32, subresource: u32) -> ResourceKey {
     ResourceKey(identity, u64::from(subresource), 0)
 }
 
+fn uses_uniform_window(resource: Resource) -> bool {
+    let Resource::Buffer(buffer) = resource else {
+        return false;
+    };
+    let bind = resource.bind();
+    if bind.contains(Bind::CONSTANT) {
+        return true;
+    }
+    resource.usage() == Usage::Default
+        && buffer.size() <= 256 * 1024
+        && !bind.contains(Bind::UNORDERED)
+        && !bind.contains(Bind::STREAM_OUTPUT)
+        && !resource.misc().contains(crate::d3d11::desc::Misc::INDIRECT)
+}
+
 pub(super) fn backing(
     env: &mut ServiceEnv<'_>,
     pointer: u32,
@@ -589,22 +604,32 @@ pub(super) fn backing(
         return Ok(backing.clone());
     }
     if let Resource::Buffer(buffer) = resource
-        && resource.bind().contains(Bind::CONSTANT)
+        && uses_uniform_window(resource)
     {
         let shadow = object.mapping().map(|storage| storage.pointer());
         let initial = object.initial_data(0);
         let mem = env.vm.mem();
-        let window = execution.gpu.uniform_window(buffer.size(), |out| {
+        let size = buffer.size();
+        let padded = size.next_multiple_of(4);
+        let window = execution.gpu.uniform_window(padded, |out| {
+            let (bytes, pad) = out.split_at_mut(size as usize);
             if let Some(address) = shadow {
-                mem.read(address, out).map_err(|_| Error::InvalidArgument)?;
+                mem.read(address, bytes)
+                    .map_err(|_| Error::InvalidArgument)?;
             } else if let Some(initial) = initial {
-                out.copy_from_slice(initial);
+                bytes.copy_from_slice(initial);
             } else {
-                out.fill(0);
+                bytes.fill(0);
             }
+            pad.fill(0);
             Ok::<_, Error>(())
         })?;
-        object.take_initial_data();
+        let keep_indices = buffer.desc().BindFlags == Bind::INDEX
+            && size <= 64 * 1024
+            && matches!(resource.usage(), Usage::Default | Usage::Immutable);
+        if !keep_indices {
+            object.take_initial_data();
+        }
         let backing = Backing::Constant(window);
         *object.backing().unwrap() = Some(backing.clone());
         return Ok(backing);
@@ -2247,16 +2272,43 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
             .gpu
             .uniform_window(size[0], |out| pixels.write(out.len(), out.len(), out))
     };
-    if destination.resource.bind().contains(Bind::CONSTANT) {
-        let source = window(env)?;
-        if size == extent {
-            replace_constants(env, destination.pointer, source);
+    if uses_uniform_window(destination.resource) {
+        let whole = origin == [0; 3] && size == extent;
+        if whole {
+            let padded = extent[0].next_multiple_of(4);
+            let pixels = source.pixels(env.vm.mem());
+            let updated = execution(env.ext)?.gpu.uniform_window(padded, |out| {
+                let (bytes, pad) = out.split_at_mut(size[0] as usize);
+                pixels.write(bytes.len(), bytes.len(), bytes)?;
+                pad.fill(0);
+                Ok::<_, Error>(())
+            })?;
+            replace_constants(env, destination.pointer, updated);
             return Ok(());
         }
         let backing = destination.acquire(env, true)?;
+        if let Backing::Constant(existing) = &backing
+            && let Some(old_bytes) = existing.bytes()
+        {
+            let padded = extent[0].next_multiple_of(4);
+            let start = origin[0] as usize;
+            let len = size[0] as usize;
+            let pixels = source.pixels(env.vm.mem());
+            let updated = execution(env.ext)?.gpu.uniform_window(padded, |out| {
+                let copy_len = old_bytes.len().min(out.len());
+                out[..copy_len].copy_from_slice(&old_bytes[..copy_len]);
+                if copy_len < out.len() {
+                    out[copy_len..].fill(0);
+                }
+                pixels.write(len, len, &mut out[start..start + len])
+            })?;
+            replace_constants(env, destination.pointer, updated);
+            return Ok(());
+        }
+        let source = window(env)?;
         let write = key(env, destination.pointer, destination.subresource);
         let range = u64::from(origin[0])..u64::from(origin[0] + size[0]);
-        return execution(env.ext)?.append(
+        execution(env.ext)?.append(
             Command::Transfer(ModernTransfer::CopyBufferWindow {
                 source: BufferWindow::Uniform(source),
                 destination: backing.buffer_window(range),
@@ -2264,7 +2316,9 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
             extent_rect(extent),
             Some(write),
             write,
-        );
+        )?;
+        destination.invalidate_indices(env);
+        return Ok(());
     }
     let whole = origin == [0; 3] && size == extent;
     let backing = destination.acquire(env, !whole)?;
@@ -2718,7 +2772,15 @@ fn filter_image(
 }
 
 pub(super) fn flush_shared(env: &mut ServiceEnv<'_>) -> Result<(), Error> {
-    execution(env.ext)?.barrier(Boundary::Flush)
+    let exec = execution(env.ext)?;
+    let submitted = exec.recording.submit(&mut exec.gpu)?;
+    exec.mark_queries_queued();
+    if exec.has_queued_queries() {
+        exec.submit_queued_queries()?;
+    } else if submitted {
+        exec.gpu.flush()?;
+    }
+    Ok(())
 }
 
 pub(super) fn flush(env: &mut Env<'_>) -> Result<(), Error> {

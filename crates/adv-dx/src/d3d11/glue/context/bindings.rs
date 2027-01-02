@@ -70,10 +70,9 @@ fn object_pointer_with(
         return 0;
     }
     table
-        .get(objects, pointer)
-        .filter(|object| object.device() == Some(device) && valid(object))
-        .and_then(|_| table.canonical(objects, pointer))
-        .unwrap_or(0)
+        .canonical_object(objects, pointer)
+        .filter(|(_, object)| object.device() == Some(device) && valid(object))
+        .map_or(0, |(canonical, _)| canonical)
 }
 
 fn buffer_pointer_with(

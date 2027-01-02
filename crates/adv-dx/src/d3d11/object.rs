@@ -1089,6 +1089,18 @@ impl Table {
             .map(|p| p as u32)
     }
 
+    /// Resolve an alias to both its canonical pointer and payload in one lookup.
+    #[inline]
+    pub(super) fn canonical_object(
+        self,
+        objects: &Objects,
+        pointer: u32,
+    ) -> Option<(u32, &Object)> {
+        let (identity, object) = self.com.resolve_alias::<Object>(objects, pointer.into())?;
+        let canonical = self.com.canonical(objects, identity)? as u32;
+        Some((canonical, object))
+    }
+
     #[cfg(feature = "gpu")]
     pub(super) fn buffer_referenced(self, objects: &Objects, pointer: u32) -> bool {
         let identity = self

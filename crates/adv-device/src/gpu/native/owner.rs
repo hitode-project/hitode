@@ -389,6 +389,7 @@ impl State {
         self.poll(consumer)
     }
     fn try_modern_batch(&mut self, consumer: &Consumer) -> bool {
+        const MAX_PENDING_TRANSFERS: usize = 32;
         let (chunk, at) = self.cursor;
         let is_clear = |cmd: &Command| {
             matches!(
@@ -399,6 +400,17 @@ impl State {
                         modern::ModernTransfer::ClearColor { .. }
                             | modern::ModernTransfer::ClearDepth { .. }
                     )
+            )
+        };
+        let is_hoistable = |transfer: &modern::ModernTransfer| {
+            matches!(
+                transfer,
+                modern::ModernTransfer::Upload { .. }
+                    | modern::ModernTransfer::UploadStaged { .. }
+                    | modern::ModernTransfer::UploadDepthStencil { .. }
+                    | modern::ModernTransfer::CopyBuffer { .. }
+                    | modern::ModernTransfer::CopyBufferWindow { .. }
+                    | modern::ModernTransfer::FillBuffer { .. }
             )
         };
         let first_cmd = &self.chunks[chunk].commands[at];
@@ -417,9 +429,18 @@ impl State {
         };
         let mut scan = step_next(&self.chunks, self.cursor);
         let mut clear_locations = smallvec::SmallVec::<[(usize, usize); 8]>::new();
+        let mut hoisted_transfers = smallvec::SmallVec::<[(usize, usize); 16]>::new();
         while scan.0 < self.chunks.len() {
-            if is_clear(&self.chunks[scan.0].commands[scan.1]) {
+            let cmd = &self.chunks[scan.0].commands[scan.1];
+            if is_clear(cmd) {
                 clear_locations.push(scan);
+                scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
+            } else if !clear_locations.is_empty()
+                && hoisted_transfers.len() < MAX_PENDING_TRANSFERS
+                && let Command::ModernTransfer(transfer) = cmd
+                && is_hoistable(transfer)
+            {
+                hoisted_transfers.push(scan);
                 scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
             } else {
                 break;
@@ -435,6 +456,72 @@ impl State {
         if !pass::modern_draw_batchable(first) {
             return false;
         }
+        let touches_attachment = |draw: &modern::ModernDraw, image_id: u64| {
+            draw.colors.iter().any(|c| c.view.image().id() == image_id)
+                || draw
+                    .depth
+                    .as_ref()
+                    .is_some_and(|d| d.view.image().id() == image_id)
+        };
+        let transfer_safe = |transfer: &modern::ModernTransfer,
+                             first_draw: &modern::ModernDraw,
+                             chunks: &VecDeque<Chunk>,
+                             prior_draws: &[(usize, usize)]| {
+            use modern::ModernTransfer::*;
+            match transfer {
+                Upload { destination, .. }
+                | UploadStaged { destination, .. }
+                | UploadDepthStencil { destination, .. } => {
+                    let dst_id = destination.image.id();
+                    !touches_attachment(first_draw, dst_id)
+                        && !prior_draws.iter().any(|&(ci, idx)| {
+                            let Command::DrawModern(render, _) = &chunks[ci].commands[idx] else {
+                                unreachable!()
+                            };
+                            render.reads_image(dst_id)
+                        })
+                }
+                CopyBuffer {
+                    source,
+                    destination,
+                    offset,
+                } => {
+                    let len = source.range.end.saturating_sub(source.range.start);
+                    let range = *offset..offset.saturating_add(len);
+                    !prior_draws.iter().any(|&(ci, idx)| {
+                        let Command::DrawModern(render, _) = &chunks[ci].commands[idx] else {
+                            unreachable!()
+                        };
+                        render.reads_buffer(destination, range.clone())
+                    })
+                }
+                CopyBufferWindow { destination, .. } => {
+                    let slice = destination.binding();
+                    let range = slice.offset..slice.offset.saturating_add(slice.size);
+                    !prior_draws.iter().any(|&(ci, idx)| {
+                        let Command::DrawModern(render, _) = &chunks[ci].commands[idx] else {
+                            unreachable!()
+                        };
+                        render.reads_buffer(slice.buffer, range.clone())
+                    })
+                }
+                FillBuffer { destination, .. } => !prior_draws.iter().any(|&(ci, idx)| {
+                    let Command::DrawModern(render, _) = &chunks[ci].commands[idx] else {
+                        unreachable!()
+                    };
+                    render.reads_buffer(&destination.buffer, destination.range.clone())
+                }),
+                _ => false,
+            }
+        };
+        for &(ci, idx) in &hoisted_transfers {
+            let Command::ModernTransfer(transfer) = &self.chunks[ci].commands[idx] else {
+                unreachable!()
+            };
+            if !transfer_safe(transfer, &first.draw, &self.chunks, &[]) {
+                return false;
+            }
+        }
         let mut clears = pass::ModernClears::default();
         for &(ci, idx) in &clear_locations {
             let Command::ModernTransfer(transfer) = &self.chunks[ci].commands[idx] else {
@@ -447,16 +534,30 @@ impl State {
         let mut draw_locations = smallvec::SmallVec::<[(usize, usize); 32]>::new();
         draw_locations.push(scan);
         scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
+        let mut end_scan = scan;
+        let mut pending_transfers = smallvec::SmallVec::<[(usize, usize); 16]>::new();
         while scan.0 < self.chunks.len() {
-            let Command::DrawModern(render, next_pipeline) = &self.chunks[scan.0].commands[scan.1]
-            else {
-                break;
-            };
-            if !pass::modern_draws_compatible(first, first_pipeline, render, next_pipeline) {
-                break;
+            match &self.chunks[scan.0].commands[scan.1] {
+                Command::DrawModern(render, next_pipeline) => {
+                    if !pass::modern_draws_compatible(first, first_pipeline, render, next_pipeline)
+                    {
+                        break;
+                    }
+                    hoisted_transfers.extend(pending_transfers.drain(..));
+                    draw_locations.push(scan);
+                    scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
+                    end_scan = scan;
+                }
+                Command::ModernTransfer(transfer)
+                    if pending_transfers.len() < MAX_PENDING_TRANSFERS
+                        && is_hoistable(transfer)
+                        && transfer_safe(transfer, &first.draw, &self.chunks, &draw_locations) =>
+                {
+                    pending_transfers.push(scan);
+                    scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
+                }
+                _ => break,
             }
-            draw_locations.push(scan);
-            scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
         }
         if clear_locations.is_empty() && draw_locations.len() <= 1 {
             return false;
@@ -464,6 +565,14 @@ impl State {
         #[cfg(test)]
         self.modern_passes
             .push((draw_locations.len(), !clear_locations.is_empty()));
+        for &(ci, idx) in &hoisted_transfers {
+            let Command::ModernTransfer(transfer) =
+                std::mem::replace(&mut self.chunks[ci].commands[idx], Command::Submit)
+            else {
+                unreachable!()
+            };
+            self.transfer(*transfer);
+        }
         self.encoder();
         let (first_chunk, first_idx) = draw_locations[0];
         let Command::DrawModern(first, first_pipeline) =
@@ -492,7 +601,7 @@ impl State {
             );
         }
         drop(pass);
-        self.cursor = scan;
+        self.cursor = end_scan;
         if self.cursor.0 > 0 {
             self.recycle(self.cursor.0, consumer);
         }
@@ -2932,5 +3041,241 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) color:vec4<f32
             h.state.modern_passes,
             vec![(2, true), (2, false), (2, false)]
         );
+    }
+
+    #[test]
+    fn modern_batch_hoists_non_conflicting_transfers_and_preserves_war_hazards() {
+        let (device, queue) = open();
+        let mut h = Harness::new(device, queue);
+
+        let vs = Arc::new(
+            modern::ModernShader::wgsl(
+                0x601,
+                r#"
+@vertex fn main(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
+    let xy = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4<f32>(xy[n], 0.5, 1.0);
+}
+"#,
+                "main",
+                Stage::Vertex,
+            )
+            .unwrap(),
+        );
+        let fs = Arc::new(
+            modern::ModernShader::wgsl(
+                0x602,
+                r#"
+@group(0) @binding(0) var<uniform> color: vec4<f32>;
+@fragment fn main() -> @location(0) vec4<f32> {
+    return color;
+}
+"#,
+                "main",
+                Stage::Fragment,
+            )
+            .unwrap(),
+        );
+
+        let bindings: Vec<_> = vs.layout().chain(fs.layout()).collect();
+        let pipeline = h
+            .device
+            .create_render_pipeline(
+                &p::RenderPipelineDesc {
+                    vertex: vs.entry(&h.device).unwrap(),
+                    fragment: Some(fs.entry(&h.device).unwrap()),
+                    bindings,
+                    primitive: p::Primitive {
+                        topology: p::Topology::Triangles,
+                        cull: p::Cull::None,
+                        front_ccw: true,
+                        wireframe: false,
+                        unclipped_depth: false,
+                    },
+                    colors: [p::ColorTarget {
+                        format: Format::Bgra8Unorm,
+                        blend: None,
+                        write_mask: 15,
+                    }]
+                    .into_iter()
+                    .collect(),
+                    depth_stencil: None,
+                    samples: 1,
+                    sample_mask: u32::MAX,
+                    alpha_to_coverage: false,
+                    label: "hoist test",
+                },
+                None,
+            )
+            .unwrap();
+
+        let target_img = h
+            .device
+            .create_image(&backing::image_desc(
+                (4, 4),
+                Format::Bgra8Unorm,
+                Usage::COLOR | Usage::COPY_SRC | Usage::COPY_DST | Usage::SAMPLED,
+            ))
+            .unwrap();
+
+        let make_upload = |rgba: [f32; 4]| {
+            let buf = h
+                .device
+                .create_buffer(&BufferDesc {
+                    size: 16,
+                    usage: BufferUsage::COPY_SRC,
+                    memory: Memory::Upload,
+                    label: "hoist src",
+                })
+                .unwrap();
+            unsafe { buf.mapped().unwrap().as_mut() }.copy_from_slice(bytemuck::cast_slice(&rgba));
+            buf
+        };
+        let make_ubo = || {
+            h.device
+                .create_buffer(&BufferDesc {
+                    size: 16,
+                    usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+                    memory: Memory::Device,
+                    label: "hoist dst",
+                })
+                .unwrap()
+        };
+        let make_draw = |ubo: &adv_gpu::Buffer, scissor: Rect| {
+            let mut frag = modern::SlotBindings::default();
+            frag.uniforms.set(
+                0,
+                modern::BufferRange {
+                    buffer: ubo.clone(),
+                    range: 0..16,
+                }
+                .into(),
+            );
+            Box::new(modern::Render {
+                draw: modern::ModernDraw {
+                    state_ids: [0; 4],
+                    vertex: vs.clone(),
+                    fragment: Some(fs.clone()),
+                    colors: [modern::ModernColor {
+                        view: target_img.view().clone(),
+                        blend: None,
+                        write_mask: 15,
+                        load: Load::Load,
+                        store: Store::Store,
+                    }]
+                    .into_iter()
+                    .collect(),
+                    color_slots: Some(1),
+                    depth: None,
+                    samples: 1,
+                    sample_mask: u32::MAX,
+                    inexact_sample_mask: false,
+                    alpha_to_coverage: false,
+                    primitive: p::Primitive {
+                        topology: p::Topology::Triangles,
+                        cull: p::Cull::None,
+                        front_ccw: true,
+                        wireframe: false,
+                        unclipped_depth: false,
+                    },
+                    area: rect(0, 0, 4, 4),
+                    viewport: [0.0, 0.0, 4.0, 4.0, 0.0, 1.0],
+                    scissor,
+                    stencil_reference: 0,
+                    blend_constant: [0.0; 4],
+                    depth_bias: [0.0; 3],
+                    arguments: modern::DrawArguments::Direct {
+                        vertices: 0..3,
+                        instances: 0..1,
+                        base_vertex: 0,
+                    },
+                    index: None,
+                    occlusion: None,
+                    predicate: None,
+                },
+                statistics: None,
+                vertex: Default::default(),
+                fragment: fs.compact(&frag).unwrap(),
+            })
+        };
+
+        let red = make_upload([1.0, 0.0, 0.0, 1.0]);
+        let green = make_upload([0.0, 1.0, 0.0, 1.0]);
+        let blue = make_upload([0.0, 0.0, 1.0, 1.0]);
+        let ubo_a = make_ubo();
+        let ubo_b = make_ubo();
+
+        // 1) Clear + CopyBuffer(ubo_a=red) + Draw(ubo_a, x=0..2)
+        //    + CopyBuffer(ubo_b=green) [disjoint!] + Draw(ubo_b, x=2..4)
+        //    Must hoist both copies and fuse clear + 2 draws into ONE pass!
+        h.producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::ClearColor {
+                view: target_img.view().clone(),
+                value: [0.0, 0.0, 0.0, 1.0],
+                area: None,
+            },
+        )));
+        h.producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::CopyBuffer {
+                source: modern::BufferRange {
+                    buffer: red,
+                    range: 0..16,
+                },
+                destination: ubo_a.clone(),
+                offset: 0,
+            },
+        )));
+        h.producer.push(Command::DrawModern(
+            make_draw(&ubo_a, rect(0, 0, 2, 4)),
+            pipeline.clone(),
+        ));
+        h.producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::CopyBuffer {
+                source: modern::BufferRange {
+                    buffer: green,
+                    range: 0..16,
+                },
+                destination: ubo_b.clone(),
+                offset: 0,
+            },
+        )));
+        h.producer.push(Command::DrawModern(
+            make_draw(&ubo_b, rect(2, 0, 2, 4)),
+            pipeline.clone(),
+        ));
+        h.producer.flush_chunk();
+        h.drain();
+        assert_eq!(h.state.modern_passes, vec![(2, true)]);
+        let pixels = h.read(&fixed(target_img.clone()));
+        assert_eq!(&pixels[0..4], &[0, 0, 255, 255]); // red in BGRA
+        assert_eq!(&pixels[8..12], &[0, 255, 0, 255]); // green in BGRA
+
+        // 2) WAR hazard: Draw1 reads ubo_a (currently red), then CopyBuffer overwrites
+        //    ubo_a with blue, then Draw2 reads ubo_a. Must NOT hoist the overwrite!
+        h.state.modern_passes.clear();
+        h.producer.push(Command::DrawModern(
+            make_draw(&ubo_a, rect(0, 0, 2, 4)),
+            pipeline.clone(),
+        ));
+        h.producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::CopyBuffer {
+                source: modern::BufferRange {
+                    buffer: blue,
+                    range: 0..16,
+                },
+                destination: ubo_a.clone(),
+                offset: 0,
+            },
+        )));
+        h.producer.push(Command::DrawModern(
+            make_draw(&ubo_a, rect(2, 0, 2, 4)),
+            pipeline,
+        ));
+        h.producer.flush_chunk();
+        h.drain();
+        assert_eq!(h.state.modern_passes, vec![(1, false), (1, false)]);
+        let pixels = h.read(&fixed(target_img));
+        assert_eq!(&pixels[0..4], &[0, 0, 255, 255]); // Draw1 still saw red
+        assert_eq!(&pixels[8..12], &[255, 0, 0, 255]); // Draw2 saw blue
     }
 }

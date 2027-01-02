@@ -83,6 +83,16 @@ impl FastNow {
 /// host calls on the same thread while staying well below the 1 ms tick rate.
 const KUSER_COALESCE: Duration = Duration::from_micros(250);
 
+/// Minimum interval between audio-device pumps on rapid thread switches inside
+/// `select()`. Audio is always pumped immediately before blocking on idle, on
+/// virtual clocks, or when a scheduled audio notification deadline is due.
+const AUDIO_PUMP_COALESCE_US: u64 = 500;
+
+#[derive(Clone, Copy)]
+struct AudioPumpState {
+    last_us: u64,
+}
+
 /// Cached peer-readiness check for `Stop64::Reschedule` inside `run_frame`.
 #[derive(Clone, Copy)]
 enum PeerWake {
@@ -817,7 +827,47 @@ impl Session64 {
                 continue;
             }
             let before = self.stirred();
-            serve64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
+            let is_virtual = self.host.services.clock.is_virtual();
+            let mut now_us = self.host.services.clock.now_us();
+            let audio_due = is_virtual
+                || self
+                    .host
+                    .ext
+                    .try_get::<SoundDeadline>()
+                    .and_then(|d| d.0)
+                    .is_some_and(|at| at <= now_us)
+                || self
+                    .host
+                    .ext
+                    .try_get::<AudioPumpState>()
+                    .is_none_or(|state| {
+                        now_us.saturating_sub(state.last_us) >= AUDIO_PUMP_COALESCE_US
+                    });
+            let mut pumped_audio = false;
+            if audio_due {
+                serve64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
+                self.host.ext.insert(AudioPumpState { last_us: now_us });
+                pumped_audio = true;
+            } else {
+                let _ = adv_drv::media::pump(&mut self.host.ext, |event| {
+                    self.host.services.set_event(event)
+                });
+                #[cfg(feature = "gpu")]
+                {
+                    let _ = adv_dx::d3d11::pump64(
+                        &mut self.machine.vm,
+                        &mut self.host.services,
+                        &mut self.host.ext,
+                        self.current as u32,
+                    )?;
+                    let _ = adv_dx::d3d9::pump64(
+                        &mut self.machine.vm,
+                        &mut self.host.services,
+                        &mut self.host.ext,
+                        self.current as u32,
+                    )?;
+                }
+            }
             server::run(&mut nt(&mut self.host, self.current as u32));
             self.signals()?;
             if matches!(self.threads[self.current].state, State64::Stopping(_)) {
@@ -825,8 +875,11 @@ impl Session64 {
             }
             let polling = self.polling_until(before != self.stirred());
             let busy = self.workers.files.busy();
-            let now_us = self.host.services.clock.now_us();
+            if is_virtual {
+                now_us = self.host.services.clock.now_us();
+            }
             self.host.services.expire_timers_at(now_us);
+            let mut clock_dirty = false;
             let mut next = None;
             for delta in 1..=self.threads.len() {
                 let id = (self.current + delta) % self.threads.len();
@@ -955,7 +1008,9 @@ impl Session64 {
                         } => {
                             self.host.services.settle_wait(&mut wait);
                             slot.state = State64::Waiting(wait, then, allow_time_skip);
-                            next = Some(self.host.services.clock.now_us());
+                            let now = self.host.services.clock.now_us();
+                            clock_dirty = true;
+                            next = Some(now);
                             continue;
                         }
                         ServiceOutcome::ExitThread(_) => {
@@ -970,8 +1025,25 @@ impl Session64 {
                 self.switch_to(id)?;
                 return Ok(true);
             }
+            if !pumped_audio {
+                let now = if clock_dirty {
+                    self.host.services.clock.now_us()
+                } else {
+                    now_us
+                };
+                let before_pump = self.stirred();
+                let progress = serve64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
+                self.host.ext.insert(AudioPumpState { last_us: now });
+                if progress || before_pump != self.stirred() {
+                    continue 'select;
+                }
+            }
             next = with_notices_ext(&self.host.ext, next);
-            let now = self.host.services.clock.now_us();
+            let now = if clock_dirty {
+                self.host.services.clock.now_us()
+            } else {
+                now_us
+            };
             let server = self
                 .shared
                 .driver

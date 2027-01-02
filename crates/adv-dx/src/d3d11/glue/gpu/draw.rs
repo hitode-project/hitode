@@ -454,7 +454,34 @@ fn ensure_index(
             vertices: Some(fetched),
         });
     }
-    let window = capture_buffer(env, binding.buffer, binding.offset..buffer.size(), captured)?;
+    let (window, storage, offset) = if captures_shadow(env, binding.buffer, desc) {
+        let window = capture_buffer(env, binding.buffer, binding.offset..buffer.size(), captured)?;
+        (window.clone(), window, 0)
+    } else {
+        match backing(env, binding.buffer, desc)? {
+            Backing::Buffer(native) => {
+                let padded = u64::from(buffer.size()).next_multiple_of(4);
+                let window: BufferWindow = BufferRange {
+                    range: u64::from(binding.offset)..padded,
+                    buffer: native.clone(),
+                }
+                .into();
+                let storage: BufferWindow = BufferRange {
+                    buffer: native.clone(),
+                    range: 0..native.desc().size,
+                }
+                .into();
+                (window, storage, binding.offset)
+            }
+            Backing::Constant(full) => {
+                let padded = u64::from(buffer.size()).next_multiple_of(4);
+                let window = BufferWindow::Uniform(full.slice(u64::from(binding.offset)..padded));
+                let storage = BufferWindow::Uniform(full);
+                (window, storage, binding.offset)
+            }
+            _ => unreachable!(),
+        }
+    };
     // The native index binding stays on the GPU. Bound only dynamic
     // vertex snapshots, using the bytes that originally populated it.
     let vertices = if let DrawRange::Direct {
@@ -478,17 +505,6 @@ fn ensure_index(
         ))
     } else {
         None
-    };
-    let (storage, offset) = match &window {
-        BufferWindow::Native(native) => (
-            BufferRange {
-                buffer: native.buffer.clone(),
-                range: 0..native.buffer.desc().size,
-            }
-            .into(),
-            binding.offset,
-        ),
-        _ => (window.clone(), 0),
     };
     Ok(CapturedIndex {
         binding: (window, format),
@@ -557,14 +573,17 @@ fn capture_buffer(
         *captured += range.len();
         return Ok(BufferWindow::Captured(window));
     }
-    let Backing::Buffer(native) = backing(env, pointer, desc)? else {
-        unreachable!()
-    };
-    Ok(BufferRange {
-        range: u64::from(range.start)..u64::from(buffer.size()).next_multiple_of(4),
-        buffer: native,
+    match backing(env, pointer, desc)? {
+        Backing::Buffer(native) => Ok(BufferRange {
+            range: u64::from(range.start)..u64::from(buffer.size()).next_multiple_of(4),
+            buffer: native,
+        }
+        .into()),
+        Backing::Constant(window) => Ok(BufferWindow::Uniform(
+            window.slice(u64::from(range.start)..u64::from(buffer.size()).next_multiple_of(4)),
+        )),
+        _ => unreachable!(),
     }
-    .into())
 }
 
 fn vertex_capture(
@@ -841,13 +860,18 @@ fn slots_for(
                         } else {
                             backing(env, view_resource, desc)?
                         };
-                        let Backing::Buffer(buffer) = backing else {
-                            unreachable!()
-                        };
-                        StorageBinding::Buffer(BufferRange {
-                            buffer,
-                            range: u64::from(range.start)..u64::from(range.end),
-                        })
+                        match backing {
+                            Backing::Buffer(buffer) => StorageBinding::Buffer(BufferRange {
+                                buffer,
+                                range: u64::from(range.start)..u64::from(range.end),
+                            }),
+                            Backing::Constant(window) => {
+                                StorageBinding::Window(BufferWindow::Uniform(
+                                    window.slice(u64::from(range.start)..u64::from(range.end)),
+                                ))
+                            }
+                            _ => unreachable!(),
+                        }
                     };
                     slots.storage.set(binding, storage);
                     continue;

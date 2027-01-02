@@ -787,8 +787,13 @@ impl Mixed {
                     project::view(ext).top != 0,
                 )
             });
-            let end = now + Duration::from_millis(10);
-            let end = until.map_or(end, |limit| limit.min(end));
+            let single_process = self.members.len() + usize::from(self.root_live) <= 1;
+            let end = if single_process {
+                until.unwrap_or_else(|| now + Duration::from_millis(100))
+            } else {
+                let slice = now + Duration::from_millis(10);
+                until.map_or(slice, |limit| limit.min(slice))
+            };
             let activity = clock.activity();
             let result = self.run_slice(&mut run, parked_root, factory, end, ui);
             let native_reader = matches!(&run, Task::Native(s) if s.text.ready);
