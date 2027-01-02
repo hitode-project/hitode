@@ -48,6 +48,8 @@ pub(super) struct Execution {
     map_waits: Vec<Rc<MapWait>>,
     pub(super) recording: Recording,
     active_queries: BTreeMap<(u64, u64), u32>,
+    deferred_queries: BTreeMap<(u64, u64), queries::DeferredQuery>,
+    timestamp_disjoint: Option<(u64, bool)>,
     zero_constants: Option<UniformWindow>,
     readback_pool: Vec<Buffer>,
     present_target: Option<adv_device::gpu::Target>,
@@ -86,6 +88,8 @@ impl Execution {
             map_waits: Vec::new(),
             recording: Recording::new(verify_frames),
             active_queries: BTreeMap::new(),
+            deferred_queries: BTreeMap::new(),
+            timestamp_disjoint: None,
             zero_constants: None,
             readback_pool: Vec::new(),
             present_target: None,
@@ -152,6 +156,7 @@ impl Execution {
     pub(super) fn trim(&mut self) {
         self.zero_constants = None;
         self.readback_pool.clear();
+        self.prune_completed_queries();
     }
 
     fn take_readback_buffer(&mut self, size: u64) -> Result<Buffer, Error> {
@@ -281,7 +286,103 @@ impl Execution {
     }
 
     fn barrier(&mut self, reason: Boundary) -> Result<(), Error> {
+        if matches!(reason, Boundary::Flush) {
+            self.recording.submit(&mut self.gpu)?;
+            self.mark_queries_queued();
+            if self.has_queued_queries() {
+                self.submit_queued_queries()?;
+            } else {
+                self.gpu.flush()?;
+            }
+            return Ok(());
+        }
         self.recording.flush(&mut self.gpu, reason)?;
+        self.mark_queries_queued();
+        Ok(())
+    }
+
+    fn mark_queries_queued(&mut self) {
+        for state in self.deferred_queries.values_mut() {
+            if matches!(state, queries::DeferredQuery::Unsubmitted) {
+                *state = queries::DeferredQuery::Queued;
+            }
+        }
+    }
+
+    fn prune_completed_queries(&mut self) {
+        self.deferred_queries.retain(|_, state| {
+            !matches!(
+                state,
+                queries::DeferredQuery::Submitted(completion)
+                    if matches!(completion.poll(), Ok(true))
+            )
+        });
+    }
+
+    fn complete_queued_queries(&mut self) {
+        self.deferred_queries.retain(|_, state| match state {
+            queries::DeferredQuery::Queued => false,
+            queries::DeferredQuery::Submitted(completion) => !matches!(completion.poll(), Ok(true)),
+            queries::DeferredQuery::Unsubmitted => true,
+        });
+    }
+
+    fn has_queued_queries(&self) -> bool {
+        self.deferred_queries.values().any(|state| {
+            matches!(
+                state,
+                queries::DeferredQuery::Unsubmitted | queries::DeferredQuery::Queued
+            )
+        })
+    }
+
+    fn submit_deferred_queries(&mut self) -> Result<(), Error> {
+        self.prune_completed_queries();
+        let mut any_unsubmitted = false;
+        let mut any_pending = false;
+        for state in self.deferred_queries.values() {
+            match state {
+                queries::DeferredQuery::Unsubmitted => {
+                    any_unsubmitted = true;
+                    any_pending = true;
+                }
+                queries::DeferredQuery::Queued => any_pending = true,
+                queries::DeferredQuery::Submitted(_) => (),
+            }
+        }
+        if !any_pending {
+            return Ok(());
+        }
+        if any_unsubmitted {
+            self.recording.submit(&mut self.gpu)?;
+        }
+        let completion = Rc::new(queries::SharedCompletion::new(self.gpu.completion()?));
+        for state in self.deferred_queries.values_mut() {
+            if matches!(
+                state,
+                queries::DeferredQuery::Unsubmitted | queries::DeferredQuery::Queued
+            ) {
+                *state = queries::DeferredQuery::Submitted(completion.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_queued_queries(&mut self) -> Result<(), Error> {
+        self.prune_completed_queries();
+        if !self
+            .deferred_queries
+            .values()
+            .any(|state| matches!(state, queries::DeferredQuery::Queued))
+        {
+            return Ok(());
+        }
+        let completion = Rc::new(queries::SharedCompletion::new(self.gpu.completion()?));
+        for state in self.deferred_queries.values_mut() {
+            if matches!(state, queries::DeferredQuery::Queued) {
+                *state = queries::DeferredQuery::Submitted(completion.clone());
+            }
+        }
         Ok(())
     }
 }
@@ -337,6 +438,7 @@ pub(super) fn wait_for_present(
 pub(super) fn enqueue_event(ext: &mut Ext, event: u32) -> Result<(), Error> {
     let execution = execution(ext)?;
     execution.recording.submit(&mut execution.gpu)?;
+    execution.mark_queries_queued();
     let completion = execution.gpu.completion_with_wake(execution.wake.clone())?;
     execution.events.push((event, completion));
     Ok(())
@@ -1120,6 +1222,7 @@ pub(super) fn download(
             .completion()?
             .recv()
             .map_err(|_| Error::Device)?;
+        execution.complete_queued_queries();
         #[cfg(feature = "d3d9-counters")]
         execution.gpu.count_readback(readback_bytes);
         let _ = readback_bytes;
@@ -2210,17 +2313,20 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
     }
 }
 
-pub(super) fn stage_backing_view(
-    env: &mut ServiceEnv<'_>,
+pub(super) fn stage_backing_view_with(
+    ext: &mut Ext,
+    table: Table,
+    objects: &adv_machine::Objects,
     resource: u32,
     backing: &Backing,
     view: &View,
 ) -> Result<ImageView, Error> {
-    let (resolved, uploads) = backing.view_staged(&execution(env.ext)?.gpu, view)?;
+    let (resolved, uploads) = backing.view_staged(&execution(ext)?.gpu, view)?;
     for upload in uploads {
-        let write = key(env, resource, upload.subresource);
+        let identity = table.allocation_key(objects, resource).unwrap();
+        let write = ResourceKey(identity, u64::from(upload.subresource), 0);
         let extent = extent_rect([upload.extent[0], upload.extent[1], 1]);
-        execution(env.ext)?.append(Command::Transfer(upload.transfer), extent, None, write)?;
+        execution(ext)?.append(Command::Transfer(upload.transfer), extent, None, write)?;
     }
     Ok(resolved)
 }
@@ -2230,19 +2336,20 @@ fn image_view(
     pointer: u32,
     kind: ViewKind,
 ) -> Result<(ImageView, ResourceKey), Error> {
-    let (resource, view) = context::owned(env, pointer)
-        .and_then(Object::view)
-        .ok_or(Error::InvalidArgument)?;
-    if view.kind() != kind {
-        return Err(Error::InvalidArgument);
-    }
-    let view = view.clone();
+    let table = table(env);
+    let (resource, subresource) = {
+        let (resource, view) = context::owned(env, pointer)
+            .and_then(Object::view)
+            .ok_or(Error::InvalidArgument)?;
+        if view.kind() != kind {
+            return Err(Error::InvalidArgument);
+        }
+        (resource, view.subresources().mips.start)
+    };
     let desc = description(env, resource)?;
-    let subresource = view.subresources().mips.start;
     let key = key(env, resource, subresource);
     let backing = backing(env, resource, desc)?;
     if map::coherent(desc) {
-        let table = table(env);
         let object = table.get_mut(&mut env.services.objects, resource).unwrap();
         if *object.dc().unwrap() != 0 {
             return Err(Error::InvalidArgument);
@@ -2254,7 +2361,21 @@ fn image_view(
         };
         staging_access(env, resource, desc, subresource, &backing, access)?;
     }
-    Ok((stage_backing_view(env, resource, &backing, &view)?, key))
+    let (_, view) = table
+        .get(&env.services.objects, pointer)
+        .and_then(Object::view)
+        .unwrap();
+    Ok((
+        stage_backing_view_with(
+            env.ext,
+            table,
+            &env.services.objects,
+            resource,
+            &backing,
+            view,
+        )?,
+        key,
+    ))
 }
 
 fn view_rect(view: &ImageView) -> Rect {
@@ -2795,6 +2916,10 @@ pub(super) fn present(
     } else {
         None
     };
+    execution.mark_queries_queued();
+    if execution.has_queued_queries() {
+        execution.submit_queued_queries().map_err(error)?;
+    }
     if let Some(target) = target {
         execution.present_target = Some(target);
         execution.present_gamma = revision;
@@ -2841,6 +2966,7 @@ pub(super) fn copy_capture(
     let key = key(env, pointer, 0);
     let execution = execution(env.ext)?;
     execution.recording.submit(&mut execution.gpu)?;
+    execution.mark_queries_queued();
     execution.recording.replaced(key.0);
     let gpu = &mut execution.gpu;
     let source = gpu.image(frame.width, frame.height)?;

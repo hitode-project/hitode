@@ -396,24 +396,27 @@ fn ia_set_vertices(env: &mut Env<'_>) -> Outcome {
     let [_, first, count, buffers, strides, offsets] =
         std::array::from_fn(|index| env.arg(index as u32));
     on_context(env, |env, context| {
-        let vertices = (|| {
+        let mut vertices = [VertexBuffer::default(); STREAMS];
+        let result = (|| {
             range(first, count, STREAMS)?;
-            let buffers = array::<u32>(env, buffers, count)?;
-            let strides = array::<u32>(env, strides, count)?;
-            let offsets = array::<u32>(env, offsets, count)?;
-            Ok(buffers
-                .into_iter()
-                .zip(strides)
-                .zip(offsets)
-                .map(|((buffer, stride), offset)| VertexBuffer {
-                    buffer,
-                    stride,
-                    offset,
-                })
-                .collect())
+            let n = count as usize;
+            let mut buf_ptrs = [0u32; STREAMS];
+            let mut stride_vals = [0u32; STREAMS];
+            let mut offset_vals = [0u32; STREAMS];
+            array_into(env, buffers, &mut buf_ptrs[..n])?;
+            array_into(env, strides, &mut stride_vals[..n])?;
+            array_into(env, offsets, &mut offset_vals[..n])?;
+            for i in 0..n {
+                vertices[i] = VertexBuffer {
+                    buffer: buf_ptrs[i],
+                    stride: stride_vals[i],
+                    offset: offset_vals[i],
+                };
+            }
+            Ok(n)
         })();
-        match vertices {
-            Ok(vertices) => bindings::set_vertices(env, context, first as usize, vertices),
+        match result {
+            Ok(n) => bindings::set_vertices(env, context, first as usize, &mut vertices[..n]),
             Err(error) => ServiceOutcome::Return(Error::hresult(error)),
         }
     })
@@ -425,13 +428,21 @@ fn ia_get_vertices(env: &mut Env<'_>) -> Outcome {
     on_context(env, |env, _| {
         call((|| {
             let slots = range(first, count, STREAMS)?;
-            let vertices = &groups(env)?.ia.vertices[slots];
-            let refs: Vec<_> = vertices.iter().map(|entry| entry.buffer).collect();
-            let strides_data: Vec<_> = vertices.iter().map(|entry| entry.stride).collect();
-            let offsets_data: Vec<_> = vertices.iter().map(|entry| entry.offset).collect();
-            reference_array(env, buffers, &refs)?;
-            output_array(env, strides, &strides_data)?;
-            output_array(env, offsets, &offsets_data)
+            let n = slots.len();
+            let mut refs = [0u32; STREAMS];
+            let mut strides_data = [0u32; STREAMS];
+            let mut offsets_data = [0u32; STREAMS];
+            {
+                let vertices = &groups(env)?.ia.vertices[slots];
+                for (i, entry) in vertices.iter().enumerate() {
+                    refs[i] = entry.buffer;
+                    strides_data[i] = entry.stride;
+                    offsets_data[i] = entry.offset;
+                }
+            }
+            reference_array(env, buffers, &refs[..n])?;
+            output_array(env, strides, &strides_data[..n])?;
+            output_array(env, offsets, &offsets_data[..n])
         })())
     })
 }
@@ -484,7 +495,7 @@ fn set_shader(env: &mut Env<'_>, stage: Stage) -> Outcome {
             if count > 256 {
                 return Err(Error::InvalidArgument);
             }
-            let classes = if new == 0 {
+            let classes = if new == 0 || count == 0 {
                 Vec::new()
             } else {
                 array::<u32>(env, instances, count)?
@@ -528,29 +539,33 @@ fn set_constants1(env: &mut Env<'_>, stage: Stage) -> Outcome {
 fn constants(env: &mut Env<'_>, stage: Stage, windows: Option<(u32, u32)>) -> Outcome {
     let [_, first, count, buffers] = std::array::from_fn(|index| env.arg(index as u32));
     on_context(env, |env, context| {
-        let constants = (|| {
+        let mut constants = [ConstantBuffer::default(); CONSTANTS];
+        let result = (|| {
             range(first, count, CONSTANTS)?;
-            let pointers = array::<u32>(env, buffers, count)?;
-            let (first, sizes) = windows.unwrap_or_default();
-            let first = (first != 0)
-                .then(|| array::<u32>(env, first, count))
-                .transpose()?;
-            let sizes = (sizes != 0)
-                .then(|| array::<u32>(env, sizes, count))
-                .transpose()?;
-            Ok(pointers
-                .into_iter()
-                .enumerate()
-                .map(|(index, buffer)| ConstantBuffer {
-                    buffer,
-                    first: first.as_ref().map_or(0, |first| first[index]),
-                    count: sizes.as_ref().map_or(4096, |sizes| sizes[index]),
-                })
-                .collect())
+            let n = count as usize;
+            let mut pointers = [0u32; CONSTANTS];
+            array_into(env, buffers, &mut pointers[..n])?;
+            let (starts_addr, sizes_addr) = windows.unwrap_or_default();
+            let mut starts = [0u32; CONSTANTS];
+            if starts_addr != 0 {
+                array_into(env, starts_addr, &mut starts[..n])?;
+            }
+            let mut sizes = [4096u32; CONSTANTS];
+            if sizes_addr != 0 {
+                array_into(env, sizes_addr, &mut sizes[..n])?;
+            }
+            for i in 0..n {
+                constants[i] = ConstantBuffer {
+                    buffer: pointers[i],
+                    first: starts[i],
+                    count: sizes[i],
+                };
+            }
+            Ok(n)
         })();
-        match constants {
-            Ok(constants) => {
-                bindings::set_constants(env, context, stage, first as usize, constants)
+        match result {
+            Ok(n) => {
+                bindings::set_constants(env, context, stage, first as usize, &mut constants[..n])
             }
             Err(error) => ServiceOutcome::Return(Error::hresult(error)),
         }
@@ -570,13 +585,21 @@ fn constant_outputs(env: &mut Env<'_>, stage: Stage, windows: (u32, u32)) -> Out
     on_context(env, |env, _| {
         call((|| {
             let slots = range(first, count, CONSTANTS)?;
-            let constants = &groups(env)?.stages[stage as usize].constants[slots];
-            let refs: Vec<_> = constants.iter().map(|entry| entry.buffer).collect();
-            let first: Vec<_> = constants.iter().map(|entry| entry.first).collect();
-            let sizes: Vec<_> = constants.iter().map(|entry| entry.count).collect();
-            reference_array(env, buffers, &refs)?;
-            output_array(env, windows.0, &first)?;
-            output_array(env, windows.1, &sizes)
+            let n = slots.len();
+            let mut refs = [0u32; CONSTANTS];
+            let mut starts = [0u32; CONSTANTS];
+            let mut sizes = [0u32; CONSTANTS];
+            {
+                let constants = &groups(env)?.stages[stage as usize].constants[slots];
+                for (i, entry) in constants.iter().enumerate() {
+                    refs[i] = entry.buffer;
+                    starts[i] = entry.first;
+                    sizes[i] = entry.count;
+                }
+            }
+            reference_array(env, buffers, &refs[..n])?;
+            output_array(env, windows.0, &starts[..n])?;
+            output_array(env, windows.1, &sizes[..n])
         })())
     })
 }
@@ -584,8 +607,16 @@ fn constant_outputs(env: &mut Env<'_>, stage: Stage, windows: (u32, u32)) -> Out
 fn set_samplers(env: &mut Env<'_>, stage: Stage) -> Outcome {
     let [_, first, count, input] = std::array::from_fn(|index| env.arg(index as u32));
     on_context(env, |env, context| {
-        match range(first, count, SAMPLERS).and_then(|_| array(env, input, count)) {
-            Ok(samplers) => bindings::set_samplers(env, context, stage, first as usize, samplers),
+        let mut samplers = [0u32; SAMPLERS];
+        let result = range(first, count, SAMPLERS).and_then(|slots| {
+            let n = slots.len();
+            array_into(env, input, &mut samplers[..n])?;
+            Ok(n)
+        });
+        match result {
+            Ok(n) => {
+                bindings::set_samplers(env, context, stage, first as usize, &mut samplers[..n])
+            }
             Err(error) => ServiceOutcome::Return(error.hresult()),
         }
     })
@@ -596,20 +627,28 @@ fn get_samplers(env: &mut Env<'_>, stage: Stage) -> Outcome {
     on_context(env, |env, _| {
         call((|| {
             let slots = range(first, count, SAMPLERS)?;
-            let stage = groups(env)?.stages[stage as usize].clone();
-            reference_array(env, output, &stage.samplers[slots])
+            let n = slots.len();
+            let mut samplers = [0u32; SAMPLERS];
+            samplers[..n].copy_from_slice(&groups(env)?.stages[stage as usize].samplers[slots]);
+            reference_array(env, output, &samplers[..n])
         })())
     })
 }
 
-fn view_inputs<F: Fn(usize) -> Option<ViewSlot>>(
+fn read_view_inputs<const N: usize>(
     env: &ServiceEnv<'_>,
     range: Range<usize>,
     address: u32,
-    slot: F,
-) -> Result<impl Iterator<Item = (ViewSlot, u32)> + use<F>, Error> {
-    let pointers = array::<u32>(env, address, range.len() as u32)?;
-    Ok(range.map(move |index| slot(index).unwrap()).zip(pointers))
+    slot: impl Fn(usize) -> Option<ViewSlot>,
+    out: &mut [(ViewSlot, u32); N],
+) -> Result<usize, Error> {
+    let n = range.len();
+    let mut pointers = [0u32; N];
+    array_into(env, address, &mut pointers[..n])?;
+    for (i, index) in range.enumerate() {
+        out[i] = (slot(index).unwrap(), pointers[i]);
+    }
+    Ok(n)
 }
 
 fn view_outputs(
@@ -618,27 +657,34 @@ fn view_outputs(
     output: u32,
     slot: impl Fn(usize) -> Option<ViewSlot>,
 ) -> Result<(), Error> {
-    let groups = groups(env)?;
-    let pointers: Vec<_> = range
-        .map(|index| {
-            groups
+    let n = range.len();
+    let mut pointers = [0u32; SRVS];
+    {
+        let groups = groups(env)?;
+        for (i, index) in range.enumerate() {
+            pointers[i] = groups
                 .view(slot(index).unwrap())
-                .map_or(0, |view| view.pointer)
-        })
-        .collect();
-    reference_array(env, output, &pointers)
+                .map_or(0, |view| view.pointer);
+        }
+    }
+    reference_array(env, output, &pointers[..n])
 }
 
 fn set_srvs(env: &mut Env<'_>, stage: Stage) -> Outcome {
     let (first, count, pointers) = (env.arg(1), env.arg(2), env.arg(3));
     on_context(env, |env, context| {
+        let mut binds = [(ViewSlot::DSV, 0u32); SRVS];
         let result = range(first, count, SRVS).and_then(|slots| {
-            view_inputs(env, slots, pointers, move |index| {
-                ViewSlot::srv(stage, index)
-            })
+            read_view_inputs(
+                env,
+                slots,
+                pointers,
+                |index| ViewSlot::srv(stage, index),
+                &mut binds,
+            )
         });
         match result {
-            Ok(binds) => bindings::bind_views(env, context, binds),
+            Ok(n) => bindings::bind_views(env, context, &binds[..n]),
             Err(error) => ServiceOutcome::Return(error.hresult()),
         }
     })
@@ -656,34 +702,23 @@ fn get_srvs(env: &mut Env<'_>, stage: Stage) -> Outcome {
 fn cs_set_uavs(env: &mut Env<'_>) -> Outcome {
     let (first, count, input, values) = (env.arg(1), env.arg(2), env.arg(3), env.arg(4));
     on_context(env, |env, context| {
+        let mut binds = [(ViewSlot::DSV, 0u32); UAVS];
         let result = (|| {
             let length = bindings::compute_uav_slots(env, context)?;
             let slots = range(first, count, UAVS)?;
-            view_inputs(env, slots, input, ViewSlot::cs_uav).map(|binds| {
-                binds.enumerate().map(move |(index, (slot, pointer))| {
-                    (
-                        slot,
-                        if first as usize + index < length {
-                            pointer
-                        } else {
-                            0
-                        },
-                    )
-                })
-            })
+            let supported = length.saturating_sub(slots.start);
+            let n = read_view_inputs(env, slots, input, ViewSlot::cs_uav, &mut binds)?;
+            for (_, pointer) in binds[..n].iter_mut().skip(supported) {
+                *pointer = 0;
+            }
+            Ok(n)
         })();
         match result {
-            Ok(binds) => {
-                let binds: smallvec::SmallVec<[_; UAVS]> = binds.collect();
-                if let Err(error) = reset_counters(
-                    env,
-                    context,
-                    binds.iter().map(|&(_, pointer)| pointer),
-                    values,
-                ) {
+            Ok(n) => {
+                if let Err(error) = reset_counters(env, context, &binds[..n], values) {
                     return ServiceOutcome::Return(error.hresult());
                 }
-                bindings::bind_views(env, context, binds)
+                bindings::bind_views(env, context, &binds[..n])
             }
             Err(error) => ServiceOutcome::Return(Error::hresult(error)),
         }
@@ -705,21 +740,24 @@ fn om_targets(
     count: u32,
     input: u32,
     depth: u32,
-) -> Result<Vec<(ViewSlot, u32)>, Error> {
-    let slots = range(0, count, RENDER_TARGETS)?;
-    let assigned = view_inputs(env, slots, input, ViewSlot::rtv)?;
-    let empty = (count as usize..RENDER_TARGETS).map(|slot| (ViewSlot::rtv(slot).unwrap(), 0));
-    Ok(assigned
-        .chain(empty)
-        .chain([(ViewSlot::DSV, depth)])
-        .collect())
+) -> Result<[(ViewSlot, u32); RENDER_TARGETS + 1], Error> {
+    range(0, count, RENDER_TARGETS)?;
+    let n = count as usize;
+    let mut rtvs = [0u32; RENDER_TARGETS];
+    array_into(env, input, &mut rtvs[..n])?;
+    let mut binds = [(ViewSlot::DSV, 0u32); RENDER_TARGETS + 1];
+    for (slot, &pointer) in rtvs.iter().enumerate() {
+        binds[slot] = (ViewSlot::rtv(slot).unwrap(), pointer);
+    }
+    binds[RENDER_TARGETS] = (ViewSlot::DSV, depth);
+    Ok(binds)
 }
 
 fn om_set_targets(env: &mut Env<'_>) -> Outcome {
     let (count, targets, depth) = (env.arg(1), env.arg(2), env.arg(3));
     on_context(env, |env, context| {
         match om_targets(env, count, targets, depth) {
-            Ok(binds) => bindings::bind_views(env, context, binds),
+            Ok(binds) => bindings::bind_views(env, context, &binds),
             Err(error) => ServiceOutcome::Return(error.hresult()),
         }
     })
@@ -729,31 +767,31 @@ fn om_set_uavs(env: &mut Env<'_>) -> Outcome {
     let [count, targets, depth, first, uavs, pointers, values] =
         std::array::from_fn(|index| env.arg(index as u32 + 1));
     on_context(env, |env, context| {
+        let mut binds = [(ViewSlot::DSV, 0u32); RENDER_TARGETS + 1 + UAVS];
         let result = (|| {
-            let mut binds = if count == u32::MAX {
-                Vec::new()
-            } else {
-                om_targets(env, count, targets, depth)?
-            };
-            let counters = binds.len();
+            let mut len = 0;
+            if count != u32::MAX {
+                let tv = om_targets(env, count, targets, depth)?;
+                binds[..tv.len()].copy_from_slice(&tv);
+                len = tv.len();
+            }
+            let targets_len = len;
             if uavs != u32::MAX {
                 let length = bindings::output_uav_slots(env, context)?;
                 let slots = range(first, uavs, length)?;
-                binds.extend(view_inputs(env, slots, pointers, ViewSlot::om_uav)?);
+                let mut uav_binds = [(ViewSlot::DSV, 0u32); UAVS];
+                let n = read_view_inputs(env, slots, pointers, ViewSlot::om_uav, &mut uav_binds)?;
+                binds[len..len + n].copy_from_slice(&uav_binds[..n]);
+                len += n;
             }
-            Ok((binds, counters))
+            Ok((targets_len, len))
         })();
         match result {
-            Ok((binds, counters)) => {
-                if let Err(error) = reset_counters(
-                    env,
-                    context,
-                    binds[counters..].iter().map(|&(_, pointer)| pointer),
-                    values,
-                ) {
+            Ok((targets_len, len)) => {
+                if let Err(error) = reset_counters(env, context, &binds[targets_len..len], values) {
                     return ServiceOutcome::Return(error.hresult());
                 }
-                bindings::bind_views(env, context, binds)
+                bindings::bind_views(env, context, &binds[..len])
             }
             Err(error) => ServiceOutcome::Return(Error::hresult(error)),
         }
@@ -813,8 +851,10 @@ fn rs_set_viewports(env: &mut Env<'_>) -> Outcome {
     on_context(env, |env, context| {
         call((|| {
             range(0, count, VIEWPORTS)?;
-            let viewports = array::<D3D11_VIEWPORT>(env, input, count)?;
-            bindings::state_mut(env, context)?.set_viewports(&viewports);
+            let n = count as usize;
+            let mut viewports = [bytemuck::Zeroable::zeroed(); VIEWPORTS];
+            array_into(env, input, &mut viewports[..n])?;
+            bindings::state_mut(env, context)?.set_viewports(&viewports[..n]);
             Ok(())
         })())
     })
@@ -825,8 +865,10 @@ fn rs_set_scissors(env: &mut Env<'_>) -> Outcome {
     on_context(env, |env, context| {
         call((|| {
             range(0, count, VIEWPORTS)?;
-            let scissors = array::<RECT>(env, input, count)?;
-            bindings::state_mut(env, context)?.set_scissors(&scissors);
+            let n = count as usize;
+            let mut scissors = [bytemuck::Zeroable::zeroed(); VIEWPORTS];
+            array_into(env, input, &mut scissors[..n])?;
+            bindings::state_mut(env, context)?.set_scissors(&scissors[..n]);
             Ok(())
         })())
     })
@@ -934,13 +976,24 @@ fn get_predication(env: &mut Env<'_>) -> Outcome {
 fn so_set_targets(env: &mut Env<'_>) -> Outcome {
     let [_, count, targets, offsets] = std::array::from_fn(|index| env.arg(index as u32));
     on_context(env, |env, context| {
-        let targets = (|| {
+        let mut pointers = [0u32; STREAM_OUTPUTS];
+        let mut offset_vals = [0u32; STREAM_OUTPUTS];
+        let result = (|| {
             range(0, count, STREAM_OUTPUTS)?;
-            let pointers = array::<u32>(env, targets, count)?;
-            Ok(pointers.into_iter().zip(array::<u32>(env, offsets, count)?))
+            let n = count as usize;
+            array_into(env, targets, &mut pointers[..n])?;
+            array_into(env, offsets, &mut offset_vals[..n])?;
+            Ok(n)
         })();
-        match targets {
-            Ok(targets) => bindings::set_stream_output(env, context, targets),
+        match result {
+            Ok(n) => bindings::set_stream_output(
+                env,
+                context,
+                pointers[..n]
+                    .iter()
+                    .copied()
+                    .zip(offset_vals[..n].iter().copied()),
+            ),
             Err(error) => ServiceOutcome::Return(Error::hresult(error)),
         }
     })
@@ -1254,7 +1307,7 @@ gpu_methods!(clear_view, copy_structure_count, draw_auto);
 fn reset_counters(
     env: &mut ServiceEnv<'_>,
     context: u32,
-    pointers: impl Iterator<Item = u32>,
+    views: &[(ViewSlot, u32)],
     initial: u32,
 ) -> Result<(), Error> {
     #[cfg(feature = "gpu")]
@@ -1262,13 +1315,21 @@ fn reset_counters(
         if initial == 0 {
             return Ok(());
         }
-        let pointers: smallvec::SmallVec<[_; UAVS]> = pointers.collect();
-        let values = array::<u32>(env, initial, pointers.len() as u32)?;
-        bindings::reset_counters(env, context, pointers.into_iter().zip(values))
+        let n = views.len();
+        let mut values = [0u32; UAVS];
+        array_into(env, initial, &mut values[..n])?;
+        bindings::reset_counters(
+            env,
+            context,
+            views
+                .iter()
+                .map(|&(_, pointer)| pointer)
+                .zip(values[..n].iter().copied()),
+        )
     }
     #[cfg(not(feature = "gpu"))]
     {
-        let _ = (env, context, pointers, initial);
+        let _ = (env, context, views, initial);
         Ok(())
     }
 }

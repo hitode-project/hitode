@@ -53,16 +53,49 @@ pub fn report<'a>(
         .map_or_else(|| device::report(env, owner(env, context)?), Ok)
 }
 
+fn object_pointer_with(
+    objects: &adv_machine::Objects,
+    table: Table,
+    device: u32,
+    pointer: u32,
+    valid: impl FnOnce(&Object) -> bool,
+) -> u32 {
+    if pointer == 0 {
+        return 0;
+    }
+    table
+        .get(objects, pointer)
+        .filter(|object| object.device() == Some(device) && valid(object))
+        .and_then(|_| table.canonical(objects, pointer))
+        .unwrap_or(0)
+}
+
+fn buffer_pointer_with(
+    objects: &adv_machine::Objects,
+    table: Table,
+    device: u32,
+    pointer: u32,
+    bind: u32,
+) -> u32 {
+    object_pointer_with(objects, table, device, pointer, |object| {
+        matches!(object.resource(), Some(Resource::Buffer(_)))
+            && object.resource().unwrap().bind().contains(bind)
+    })
+}
+
 fn object_pointer(
     env: &ServiceEnv<'_>,
     context: u32,
     pointer: u32,
     valid: impl FnOnce(&Object) -> bool,
 ) -> u32 {
-    owned(env, context, pointer)
-        .filter(|object| valid(object))
-        .and_then(|_| table(env).canonical(&env.services.objects, pointer))
-        .unwrap_or(0)
+    if pointer == 0 {
+        return 0;
+    }
+    let Ok(device) = owner(env, context) else {
+        return 0;
+    };
+    object_pointer_with(&env.services.objects, table(env), device, pointer, valid)
 }
 
 fn buffer_pointer(env: &ServiceEnv<'_>, context: u32, pointer: u32, bind: u32) -> u32 {
@@ -85,20 +118,33 @@ fn replace(
     let table = table(env);
     let mut released = Release::default();
     let result = (|| {
+        #[cfg(feature = "gpu")]
+        let is_deferred = {
+            let ctx = table
+                .get(&env.services.objects, context)
+                .and_then(Object::context_data)
+                .ok_or(Error::InvalidArgument)?;
+            ctx.deferred.is_some()
+        };
+        #[cfg(not(feature = "gpu"))]
         state(env, context)?;
         for (old, new) in changes {
             if old != new {
                 if new != 0 {
                     table.retain_bound(&mut env.services.objects, new)?;
                     #[cfg(feature = "gpu")]
-                    if deferred::current(env, context).is_some() {
+                    if is_deferred {
                         deferred::retain_binding(env, context, new)?;
                     }
                 }
                 table.drop_binding(&mut env.services.objects, old, &mut released);
             }
         }
-        apply(state_mut(env, context)?);
+        let state = table
+            .get_mut(&mut env.services.objects, context)
+            .and_then(Object::context_mut)
+            .ok_or(Error::InvalidArgument)?;
+        apply(state);
         Ok(())
     })();
     released.references = result.map_or_else(Error::hresult, |()| 0);
@@ -126,11 +172,17 @@ pub fn clear_bindings(
 }
 
 pub fn set_input_layout(env: &mut ServiceEnv<'_>, context: u32, layout: u32) -> ServiceOutcome {
-    let new = object_pointer(env, context, layout, |object| {
-        object.input_layout().is_some()
-    });
     settle((|| {
         let old = groups(env, context)?.ia.layout;
+        if layout == old {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let new = object_pointer(env, context, layout, |object| {
+            object.input_layout().is_some()
+        });
+        if old == new {
+            return Ok(ServiceOutcome::Return(0));
+        }
         Ok(replace(env, context, [(old, new)], |state| {
             state.set_input_layout(new)
         }))
@@ -142,25 +194,62 @@ pub fn set_vertices(
     env: &mut ServiceEnv<'_>,
     context: u32,
     first: usize,
-    mut vertices: Vec<VertexBuffer>,
+    vertices: &mut [VertexBuffer],
 ) -> ServiceOutcome {
     settle((|| {
-        let groups = groups(env, context)?;
+        let table = table(env);
+        let objects = &env.services.objects;
+        let ctx = table.get(objects, context).ok_or(Error::InvalidArgument)?;
+        let device = ctx.device().ok_or(Error::InvalidArgument)?;
+        let groups = ctx.context().ok_or(Error::InvalidArgument)?.groups();
+        let n = vertices.len();
+        if n == 0 {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let current = &groups.ia.vertices[first..first + n];
+        if *vertices == *current {
+            return Ok(ServiceOutcome::Return(0));
+        }
         let output = groups.so.buffers;
-        let old = groups.ia.clone();
-        for vertex in &mut vertices {
-            if output.contains(&vertex.buffer) {
-                *vertex = VertexBuffer::default();
-            } else {
-                vertex.buffer = buffer_pointer(env, context, vertex.buffer, Bind::VERTEX);
+        let mut old_buffers = [0u32; STREAMS];
+        let mut any_buffer_change = false;
+        let mut any_change = false;
+        for i in 0..n {
+            let old = current[i];
+            old_buffers[i] = old.buffer;
+            let vertex = &mut vertices[i];
+            if vertex.buffer != 0 && vertex.buffer != old.buffer {
+                if output.contains(&vertex.buffer) {
+                    *vertex = VertexBuffer::default();
+                } else {
+                    vertex.buffer =
+                        buffer_pointer_with(objects, table, device, vertex.buffer, Bind::VERTEX);
+                }
+            }
+            if *vertex != old {
+                any_change = true;
+            }
+            if vertex.buffer != old.buffer {
+                any_buffer_change = true;
             }
         }
-        let changes = old.vertices[first..]
+        if !any_change {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        if !any_buffer_change {
+            table
+                .get_mut(&mut env.services.objects, context)
+                .and_then(Object::context_mut)
+                .ok_or(Error::InvalidArgument)?
+                .set_vertices(first, vertices);
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let changes = old_buffers[..n]
             .iter()
-            .zip(&vertices)
-            .map(|(old, new)| (old.buffer, new.buffer));
+            .copied()
+            .zip(vertices.iter().map(|new| new.buffer));
         Ok(replace(env, context, changes, |state| {
-            state.set_vertices(first, &vertices)
+            state.set_vertices(first, vertices)
         }))
     })())
 }
@@ -168,25 +257,52 @@ pub fn set_vertices(
 /// Bind an index buffer. A format that cannot index leaves the binding alone.
 pub fn set_indices(env: &mut ServiceEnv<'_>, context: u32, indices: IndexBuffer) -> ServiceOutcome {
     settle((|| {
-        let old = groups(env, context)?.ia.indices.buffer;
-        if !matches!(indices.format, 0 | 42 | 57) {
+        let old = groups(env, context)?.ia.indices;
+        if !matches!(indices.format, 0 | 42 | 57) || indices == old {
             return Ok(ServiceOutcome::Return(0));
         }
+        let new_buffer = if indices.buffer == 0 {
+            0
+        } else if indices.buffer == old.buffer {
+            old.buffer
+        } else {
+            buffer_pointer(env, context, indices.buffer, Bind::INDEX)
+        };
         let new = IndexBuffer {
-            buffer: buffer_pointer(env, context, indices.buffer, Bind::INDEX),
+            buffer: new_buffer,
             ..indices
         };
-        Ok(replace(env, context, [(old, new.buffer)], |state| {
+        if new == old {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        if old.buffer == new.buffer {
+            state_mut(env, context)?.set_indices(new);
+            return Ok(ServiceOutcome::Return(0));
+        }
+        Ok(replace(env, context, [(old.buffer, new.buffer)], |state| {
             state.set_indices(new)
         }))
     })())
 }
 
 pub fn set_topology(env: &mut ServiceEnv<'_>, context: u32, topology: u32) -> Result<(), Error> {
-    let state = state_mut(env, context)?;
-    if matches!(topology, 0..=5 | 10..=13 | 33..=64) {
-        state.set_topology(topology);
+    if !matches!(topology, 0..=5 | 10..=13 | 33..=64) {
+        state(env, context)?;
+        return Ok(());
     }
+    let table = table(env);
+    let current = table
+        .get(&env.services.objects, context)
+        .and_then(Object::context)
+        .ok_or(Error::InvalidArgument)?;
+    if current.groups().ia.topology == topology {
+        return Ok(());
+    }
+    table
+        .get_mut(&mut env.services.objects, context)
+        .and_then(Object::context_mut)
+        .ok_or(Error::InvalidArgument)?
+        .set_topology(topology);
     Ok(())
 }
 
@@ -199,20 +315,36 @@ pub fn stage_shader(
     pointer: u32,
 ) -> Result<u32, Error> {
     use crate::shader::ir::Stage as ShaderStage;
-    state(env, context)?;
-    Ok(object_pointer(env, context, pointer, |object| {
-        object.shader().is_some_and(|shader| {
-            matches!(
-                (stage, shader.stage),
-                (Stage::Vertex, ShaderStage::Vertex)
-                    | (Stage::Geometry, ShaderStage::Geometry)
-                    | (Stage::Hull, ShaderStage::Hull)
-                    | (Stage::Domain, ShaderStage::Domain)
-                    | (Stage::Pixel, ShaderStage::Pixel)
-                    | (Stage::Compute, ShaderStage::Compute)
-            )
-        })
-    }))
+    let table = table(env);
+    let objects = &env.services.objects;
+    let ctx = table.get(objects, context).ok_or(Error::InvalidArgument)?;
+    let device = ctx.device().ok_or(Error::InvalidArgument)?;
+    let groups = ctx.context().ok_or(Error::InvalidArgument)?.groups();
+    if pointer == 0 {
+        return Ok(0);
+    }
+    if groups.stages[stage as usize].shader == pointer {
+        return Ok(pointer);
+    }
+    Ok(object_pointer_with(
+        objects,
+        table,
+        device,
+        pointer,
+        |object| {
+            object.shader().is_some_and(|shader| {
+                matches!(
+                    (stage, shader.stage),
+                    (Stage::Vertex, ShaderStage::Vertex)
+                        | (Stage::Geometry, ShaderStage::Geometry)
+                        | (Stage::Hull, ShaderStage::Hull)
+                        | (Stage::Domain, ShaderStage::Domain)
+                        | (Stage::Pixel, ShaderStage::Pixel)
+                        | (Stage::Compute, ShaderStage::Compute)
+                )
+            })
+        },
+    ))
 }
 
 /// Bind the [`stage_shader`] `new`, specialized to its class instances.
@@ -224,19 +356,24 @@ pub fn set_shader(
     classes: Vec<u32>,
 ) -> ServiceOutcome {
     settle((|| {
-        let old = groups(env, context)?.stages[stage as usize].clone();
-        if old.shader == new && old.classes == classes {
-            return Ok(ServiceOutcome::Return(0));
+        {
+            let old = &groups(env, context)?.stages[stage as usize];
+            if old.shader == new && old.classes == classes {
+                return Ok(ServiceOutcome::Return(0));
+            }
         }
         let specialized = specialize(env, context, new, &classes)?;
-        let changed = std::iter::once((old.shader, new))
-            .chain((0..old.classes.len().max(classes.len())).map(|index| {
-                (
-                    old.classes.get(index).copied().unwrap_or(0),
-                    classes.get(index).copied().unwrap_or(0),
-                )
-            }))
-            .collect::<smallvec::SmallVec<[_; 1]>>();
+        let changed = {
+            let old = &groups(env, context)?.stages[stage as usize];
+            std::iter::once((old.shader, new))
+                .chain((0..old.classes.len().max(classes.len())).map(|index| {
+                    (
+                        old.classes.get(index).copied().unwrap_or(0),
+                        classes.get(index).copied().unwrap_or(0),
+                    )
+                }))
+                .collect::<smallvec::SmallVec<[_; 1]>>()
+        };
         Ok(replace(env, context, changed, |state| {
             state.set_shader(stage, new, classes, specialized)
         }))
@@ -321,25 +458,63 @@ pub fn set_constants(
     context: u32,
     stage: Stage,
     first: usize,
-    mut constants: Vec<ConstantBuffer>,
+    constants: &mut [ConstantBuffer],
 ) -> ServiceOutcome {
     settle((|| {
-        for slot in &mut constants {
-            slot.buffer = buffer_pointer(env, context, slot.buffer, Bind::CONSTANT);
-        }
+        let table = table(env);
+        let objects = &env.services.objects;
+        let ctx = table.get(objects, context).ok_or(Error::InvalidArgument)?;
+        let device = ctx.device().ok_or(Error::InvalidArgument)?;
+        let groups = ctx.context().ok_or(Error::InvalidArgument)?.groups();
         if constants
             .iter()
             .any(|slot| slot.first % 16 != 0 || slot.count % 16 != 0 || slot.count > 4096)
         {
             return Err(Error::InvalidArgument);
         }
-        let old = groups(env, context)?.stages[stage as usize].clone();
-        let changes = old.constants[first..]
+        let n = constants.len();
+        if n == 0 {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let current = &groups.stages[stage as usize].constants[first..first + n];
+        if *constants == *current {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let mut old_buffers = [0u32; CONSTANTS];
+        let mut any_buffer_change = false;
+        let mut any_change = false;
+        for i in 0..n {
+            let old = current[i];
+            old_buffers[i] = old.buffer;
+            let slot = &mut constants[i];
+            if slot.buffer != 0 && slot.buffer != old.buffer {
+                slot.buffer =
+                    buffer_pointer_with(objects, table, device, slot.buffer, Bind::CONSTANT);
+            }
+            if *slot != old {
+                any_change = true;
+            }
+            if slot.buffer != old.buffer {
+                any_buffer_change = true;
+            }
+        }
+        if !any_change {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        if !any_buffer_change {
+            table
+                .get_mut(&mut env.services.objects, context)
+                .and_then(Object::context_mut)
+                .ok_or(Error::InvalidArgument)?
+                .set_constants(stage, first, constants);
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let changes = old_buffers[..n]
             .iter()
-            .zip(&constants)
-            .map(|(old, new)| (old.buffer, new.buffer));
+            .copied()
+            .zip(constants.iter().map(|new| new.buffer));
         Ok(replace(env, context, changes, |state| {
-            state.set_constants(stage, first, &constants)
+            state.set_constants(stage, first, constants)
         }))
     })())
 }
@@ -350,32 +525,65 @@ pub fn set_samplers(
     context: u32,
     stage: Stage,
     first: usize,
-    mut samplers: Vec<u32>,
+    samplers: &mut [u32],
 ) -> ServiceOutcome {
     settle((|| {
-        for pointer in &mut samplers {
-            *pointer = object_pointer(env, context, *pointer, |object| {
-                matches!(object.pipeline(), Some(PipelineState::Sampler(_)))
-            });
+        let table = table(env);
+        let objects = &env.services.objects;
+        let ctx = table.get(objects, context).ok_or(Error::InvalidArgument)?;
+        let device = ctx.device().ok_or(Error::InvalidArgument)?;
+        let groups = ctx.context().ok_or(Error::InvalidArgument)?.groups();
+        let n = samplers.len();
+        if n == 0 {
+            return Ok(ServiceOutcome::Return(0));
         }
-        let old = groups(env, context)?.stages[stage as usize].clone();
-        let changes = old.samplers[first..]
-            .iter()
-            .copied()
-            .zip(samplers.iter().copied());
+        let current = &groups.stages[stage as usize].samplers[first..first + n];
+        if *samplers == *current {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let mut old = [0u32; SAMPLERS];
+        let mut any_change = false;
+        for i in 0..n {
+            old[i] = current[i];
+            let pointer = &mut samplers[i];
+            if *pointer != 0 && *pointer != old[i] {
+                *pointer = object_pointer_with(objects, table, device, *pointer, |object| {
+                    matches!(object.pipeline(), Some(PipelineState::Sampler(_)))
+                });
+            }
+            if *pointer != old[i] {
+                any_change = true;
+            }
+        }
+        if !any_change {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let changes = old[..n].iter().copied().zip(samplers.iter().copied());
         Ok(replace(env, context, changes, |state| {
-            state.set_samplers(stage, first, &samplers)
+            state.set_samplers(stage, first, samplers)
         }))
     })())
 }
 
-fn as_view(env: &ServiceEnv<'_>, context: u32, pointer: u32) -> Option<BoundView> {
-    let (resource, desc) = owned(env, context, pointer)?.view()?;
-    let pointer = table(env).canonical(&env.services.objects, pointer)?;
+fn as_view_with(
+    objects: &adv_machine::Objects,
+    table: Table,
+    device: u32,
+    pointer: u32,
+) -> Option<BoundView> {
+    if pointer == 0 {
+        return None;
+    }
+    let object = table.get(objects, pointer)?;
+    if object.device() != Some(device) {
+        return None;
+    }
+    let (resource, desc) = object.view()?;
+    let pointer = table.canonical(objects, pointer)?;
     Some(BoundView {
         pointer,
         resource,
-        allocation: table(env).allocation_key(&env.services.objects, resource)?,
+        allocation: table.allocation_key(objects, resource)?,
         desc: desc.clone(),
     })
 }
@@ -384,15 +592,63 @@ fn as_view(env: &ServiceEnv<'_>, context: u32, pointer: u32) -> Option<BoundView
 pub fn bind_views(
     env: &mut ServiceEnv<'_>,
     context: u32,
-    binds: impl IntoIterator<Item = (ViewSlot, u32)>,
+    binds: &[(ViewSlot, u32)],
 ) -> ServiceOutcome {
-    let mut changes = smallvec::SmallVec::<[(u32, u32); 8]>::new();
     settle((|| {
-        for (slot, pointer) in binds {
-            let view = as_view(env, context, pointer);
-            state_mut(env, context)?.bind_view(slot, view, |_, old, now| {
-                changes.push((old.map_or(0, |view| view.pointer), now.unwrap_or(0)));
-            });
+        let table = table(env);
+        let mut pending = smallvec::SmallVec::<[(ViewSlot, Option<BoundView>); 16]>::new();
+        {
+            let objects = &env.services.objects;
+            let ctx = table.get(objects, context).ok_or(Error::InvalidArgument)?;
+            let device = ctx.device().ok_or(Error::InvalidArgument)?;
+            let groups = ctx.context().ok_or(Error::InvalidArgument)?.groups();
+            let mut any_writable_earlier = false;
+            for &(slot, pointer) in binds {
+                let current = groups.view(slot);
+                if pointer == 0 {
+                    if current.is_some() {
+                        pending.push((slot, None));
+                    }
+                    continue;
+                }
+                if let Some(cur) = current
+                    && cur.pointer == pointer
+                {
+                    if any_writable_earlier {
+                        pending.push((slot, Some(cur.clone())));
+                    }
+                    continue;
+                }
+                let view = as_view_with(objects, table, device, pointer);
+                if view.is_none() && current.is_none() {
+                    continue;
+                }
+                if view
+                    .as_ref()
+                    .is_some_and(|v| v.desc.kind() != ViewKind::ShaderResource)
+                {
+                    any_writable_earlier = true;
+                }
+                pending.push((slot, view));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let mut changes = smallvec::SmallVec::<[(u32, u32); 8]>::new();
+        {
+            let state = table
+                .get_mut(&mut env.services.objects, context)
+                .and_then(Object::context_mut)
+                .ok_or(Error::InvalidArgument)?;
+            for (slot, view) in pending {
+                state.bind_view(slot, view, |_, old, now| {
+                    changes.push((old.map_or(0, |view| view.pointer), now.unwrap_or(0)));
+                });
+            }
+        }
+        if changes.is_empty() {
+            return Ok(ServiceOutcome::Return(0));
         }
         Ok(replace(env, context, changes, |_| ()))
     })())
@@ -425,11 +681,17 @@ pub fn output_uav_slots(env: &ServiceEnv<'_>, context: u32) -> Result<usize, Err
 }
 
 pub fn set_rasterizer(env: &mut ServiceEnv<'_>, context: u32, rasterizer: u32) -> ServiceOutcome {
-    let new = object_pointer(env, context, rasterizer, |object| {
-        matches!(object.pipeline(), Some(PipelineState::Rasterizer(_)))
-    });
     settle((|| {
         let old = groups(env, context)?.rs.state;
+        if rasterizer == old {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let new = object_pointer(env, context, rasterizer, |object| {
+            matches!(object.pipeline(), Some(PipelineState::Rasterizer(_)))
+        });
+        if old == new {
+            return Ok(ServiceOutcome::Return(0));
+        }
         Ok(replace(env, context, [(old, new)], |state| {
             state.set_rasterizer(new)
         }))
@@ -443,12 +705,33 @@ pub fn set_blend(
     factor: [f32; 4],
     mask: u32,
 ) -> ServiceOutcome {
-    let new = object_pointer(env, context, blend, |object| {
-        matches!(object.pipeline(), Some(PipelineState::Blend(_)))
-    });
     settle((|| {
-        let old = groups(env, context)?.om.blend;
-        Ok(replace(env, context, [(old, new)], |state| {
+        let (old_blend, old_factor, old_mask) = {
+            let om = &groups(env, context)?.om;
+            (om.blend, om.blend_factor, om.sample_mask)
+        };
+        let same_params =
+            old_mask == mask && old_factor.map(f32::to_bits) == factor.map(f32::to_bits);
+        if blend == old_blend && same_params {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let new = if blend == 0 {
+            0
+        } else if blend == old_blend {
+            old_blend
+        } else {
+            object_pointer(env, context, blend, |object| {
+                matches!(object.pipeline(), Some(PipelineState::Blend(_)))
+            })
+        };
+        if old_blend == new {
+            if same_params {
+                return Ok(ServiceOutcome::Return(0));
+            }
+            state_mut(env, context)?.set_blend(new, factor, mask);
+            return Ok(ServiceOutcome::Return(0));
+        }
+        Ok(replace(env, context, [(old_blend, new)], |state| {
             state.set_blend(new, factor, mask)
         }))
     })())
@@ -460,12 +743,31 @@ pub fn set_depth_stencil(
     depth: u32,
     reference: u32,
 ) -> ServiceOutcome {
-    let new = object_pointer(env, context, depth, |object| {
-        matches!(object.pipeline(), Some(PipelineState::DepthStencil(_)))
-    });
     settle((|| {
-        let old = groups(env, context)?.om.depth_stencil;
-        Ok(replace(env, context, [(old, new)], |state| {
+        let (old_depth, old_ref) = {
+            let om = &groups(env, context)?.om;
+            (om.depth_stencil, om.stencil_reference)
+        };
+        if depth == old_depth && reference == old_ref {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let new = if depth == 0 {
+            0
+        } else if depth == old_depth {
+            old_depth
+        } else {
+            object_pointer(env, context, depth, |object| {
+                matches!(object.pipeline(), Some(PipelineState::DepthStencil(_)))
+            })
+        };
+        if old_depth == new {
+            if reference == old_ref {
+                return Ok(ServiceOutcome::Return(0));
+            }
+            state_mut(env, context)?.set_depth_stencil(new, reference);
+            return Ok(ServiceOutcome::Return(0));
+        }
+        Ok(replace(env, context, [(old_depth, new)], |state| {
             state.set_depth_stencil(new, reference)
         }))
     })())
@@ -477,12 +779,28 @@ pub fn set_predication(
     predicate: u32,
     value: bool,
 ) -> ServiceOutcome {
-    let new = object_pointer(env, context, predicate, |object| {
-        object.query().is_some_and(|query| query.predicate)
-    });
     settle((|| {
-        let old = groups(env, context)?.predication.predicate;
-        Ok(replace(env, context, [(old, new)], |state| {
+        let old = *groups(env, context)?.predication;
+        if predicate == old.predicate && value == old.value {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let new = if predicate == 0 {
+            0
+        } else if predicate == old.predicate {
+            old.predicate
+        } else {
+            object_pointer(env, context, predicate, |object| {
+                object.query().is_some_and(|query| query.predicate)
+            })
+        };
+        if old.predicate == new {
+            if value == old.value {
+                return Ok(ServiceOutcome::Return(0));
+            }
+            state_mut(env, context)?.set_predication(new, value);
+            return Ok(ServiceOutcome::Return(0));
+        }
+        Ok(replace(env, context, [(old.predicate, new)], |state| {
             state.set_predication(new, value)
         }))
     })())
@@ -511,33 +829,34 @@ pub fn set_stream_output(
                 new.offsets[slot] = offset;
             }
         }
-        let old = groups(env, context)?.clone();
-        let mut vertices = old.ia.vertices;
+        let (old_so, old_vertices, old_index) = {
+            let old = groups(env, context)?;
+            (*old.so, old.ia.vertices, old.ia.indices)
+        };
+        let mut vertices = old_vertices;
         for vertex in &mut vertices {
             if vertex.buffer != 0 && new.buffers.contains(&vertex.buffer) {
                 *vertex = VertexBuffer::default();
             }
         }
-        let index = if new.buffers.contains(&old.ia.indices.buffer) {
+        let index = if new.buffers.contains(&old_index.buffer) {
             IndexBuffer::default()
         } else {
-            old.ia.indices
+            old_index
         };
         #[cfg(feature = "gpu")]
         gpu::reset_stream_cursors(env, context, &new)?;
-        let changes = old
-            .so
+        let changes = old_so
             .buffers
             .into_iter()
             .zip(new.buffers)
             .chain(
-                old.ia
-                    .vertices
+                old_vertices
                     .iter()
                     .zip(&vertices)
                     .map(|(old, new)| (old.buffer, new.buffer)),
             )
-            .chain([(old.ia.indices.buffer, index.buffer)]);
+            .chain([(old_index.buffer, index.buffer)]);
         Ok(replace(env, context, changes, |state| {
             state.set_vertices(0, &vertices);
             state.set_indices(index);

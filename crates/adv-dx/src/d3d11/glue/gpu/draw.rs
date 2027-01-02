@@ -8,7 +8,9 @@ use crate::{
     d3d11::{
         desc::{Aspects, Bind, InputRate, Misc, TextureKind},
         recording::{Placement, Sampled},
-        state::{RENDER_TARGETS, STREAMS, Snapshot, Stage, VIEWPORTS, ViewSlot},
+        state::{
+            IndexBuffer, RENDER_TARGETS, SAMPLERS, STREAMS, Snapshot, Stage, VIEWPORTS, ViewSlot,
+        },
     },
     shader::{
         analysis::Reflection,
@@ -404,12 +406,11 @@ fn indexed_vertices(bytes: &[u8], stride: usize, base_vertex: i32, strip: bool) 
 
 fn ensure_index(
     env: &mut ServiceEnv<'_>,
-    state: &Snapshot,
+    binding: IndexBuffer,
     args: &mut DrawRange,
     strip: bool,
     captured: &mut usize,
 ) -> Result<CapturedIndex, Error> {
-    let binding = state.ia.indices;
     let (format, stride) = match binding.format {
         42 => (IndexFormat::U32, 4),
         57 => (IndexFormat::U16, 2),
@@ -462,7 +463,7 @@ fn ensure_index(
         ..
     } = args
         && let Some(bytes) = context::owned(env, binding.buffer).unwrap().initial_data(0)
-        && state.ia.vertices.iter().any(|slot| {
+        && context::groups(env)?.ia.vertices.iter().any(|slot| {
             slot.buffer != 0
                 && description(env, slot.buffer)
                     .is_ok_and(|desc| captures_shadow(env, slot.buffer, desc))
@@ -654,22 +655,32 @@ fn capture_texture(
 
 fn slots_for(
     env: &mut ServiceEnv<'_>,
-    snapshot: &Snapshot,
     stage: Stage,
     (reflection, locations, counters): (&Reflection, &[BindingLocation], &[(u32, u32)]),
-    reads: &mut Vec<ResourceKey>,
-    writes: &mut Vec<(ResourceKey, bool)>,
+    reads: &mut smallvec::SmallVec<[ResourceKey; 8]>,
+    writes: &mut smallvec::SmallVec<[(ResourceKey, bool); 4]>,
     retained_bytes: &mut usize,
 ) -> Result<SlotBindings, Error> {
-    let state = &snapshot.stages[stage as usize];
     let mut slots = SlotBindings::default();
+    if locations.is_empty() && counters.is_empty() {
+        return Ok(slots);
+    }
+    let table = table(env);
+    let ctx_id = context::current_id(env);
     use Register::*;
     for location in locations {
         let index = location.slot as usize;
         let binding = location.binding as usize;
         match location.register {
             ConstantBuffer => {
-                let constant = state.constants[index];
+                let constant = table
+                    .get(&env.services.objects, ctx_id)
+                    .unwrap()
+                    .context()
+                    .unwrap()
+                    .groups()
+                    .stages[stage as usize]
+                    .constants[index];
                 let length = reflection
                     .bindings
                     .iter()
@@ -747,7 +758,15 @@ fn slots_for(
                 slots.uniforms.set(binding, BufferWindow::Uniform(window));
             }
             Sampler => {
-                let mut desc = sampler_description(env, state.samplers[index]);
+                let sampler_ptr = table
+                    .get(&env.services.objects, ctx_id)
+                    .unwrap()
+                    .context()
+                    .unwrap()
+                    .groups()
+                    .stages[stage as usize]
+                    .samplers[index];
+                let mut desc = sampler_description(env, sampler_ptr);
                 let gpu_caps = caps(env.ext).ok_or(Error::Device)?;
                 let shader_bias = location.point_sampler || needs_shader_bias(gpu_caps, desc);
                 if location.point_sampler {
@@ -786,34 +805,47 @@ fn slots_for(
                     _ => unreachable!(),
                 }
                 .ok_or(Error::InvalidArgument)?;
-                let view = snapshot.view(view_slot).ok_or(Error::InvalidArgument)?;
-                let desc = description(env, view.resource)?;
-                let resource = key(env, view.resource, view.desc.subresources().mips.start);
+                let (view_resource, view_format, view_mip_start, view_elements) = {
+                    let view = table
+                        .get(&env.services.objects, ctx_id)
+                        .unwrap()
+                        .context()
+                        .unwrap()
+                        .groups()
+                        .view(view_slot)
+                        .ok_or(Error::InvalidArgument)?;
+                    (
+                        view.resource,
+                        view.desc.format(),
+                        view.desc.subresources().mips.start,
+                        view.desc.elements(),
+                    )
+                };
+                let desc = description(env, view_resource)?;
+                let resource = key(env, view_resource, view_mip_start);
                 reads.push(resource);
                 if let super::Resource::Buffer(buffer) = desc {
-                    let unit = if view.desc.format() == 0 {
+                    let unit = if view_format == 0 {
                         buffer.stride()
                     } else {
-                        let layout =
-                            crate::dxgi::formats::format_layout(view.desc.format()).unwrap();
+                        let layout = crate::dxgi::formats::format_layout(view_format).unwrap();
                         u32::from(layout.aligned_unit_bytes)
                     };
-                    let elements = view.desc.elements();
-                    let range = elements.start * unit..elements.end * unit;
+                    let range = view_elements.start * unit..view_elements.end * unit;
                     // SRV reads leave the shadow authoritative. A later copy or
                     // writable binding still acquires the native backing in order.
                     let storage = if location.register == Resource
                         && range.len().is_multiple_of(4)
-                        && captures_shadow(env, view.resource, desc)
+                        && captures_shadow(env, view_resource, desc)
                     {
                         *retained_bytes += range.len();
-                        let window = capture_shadow(env, view.resource, resource, range)?;
+                        let window = capture_shadow(env, view_resource, resource, range)?;
                         StorageBinding::Window(BufferWindow::Captured(window))
                     } else {
                         let backing = if desc.usage() == Usage::Dynamic {
-                            Location::new(env, view.resource, 0)?.acquire(env, true)?
+                            Location::new(env, view_resource, 0)?.acquire(env, true)?
                         } else {
-                            backing(env, view.resource, desc)?
+                            backing(env, view_resource, desc)?
                         };
                         let Backing::Buffer(buffer) = backing else {
                             unreachable!()
@@ -829,37 +861,49 @@ fn slots_for(
                 let backing = match desc {
                     super::Resource::Texture(texture)
                         if desc.usage() == Usage::Dynamic
-                            && context::owned(env, view.resource)
+                            && context::owned(env, view_resource)
                                 .unwrap()
                                 .dynamic_cpu_newer() =>
                     {
-                        capture_texture(env, view.resource, desc, texture)?
+                        capture_texture(env, view_resource, desc, texture)?
                     }
-                    _ => backing(env, view.resource, desc)?,
+                    _ => backing(env, view_resource, desc)?,
                 };
                 match (backing, desc) {
                     (Backing::Image(image), super::Resource::Texture(texture))
                         if location.register == UnorderedAccessView
                             && resource::storage_uses_buffer(
                                 execution(env.ext)?.gpu.device().caps(),
-                                view.desc.format(),
+                                view_format,
                                 reflection
                                     .atomic_bindings
                                     .contains(&(location.register, location.slot)),
                             ) =>
                     {
-                        let range = view.desc.subresources();
+                        let view_desc = &table
+                            .get(&env.services.objects, ctx_id)
+                            .unwrap()
+                            .context()
+                            .unwrap()
+                            .groups()
+                            .view(view_slot)
+                            .unwrap()
+                            .desc;
+                        let range = view_desc.subresources();
+                        let identity = table
+                            .allocation_key(&env.services.objects, view_resource)
+                            .unwrap();
                         reads.extend(range.layers.clone().map(|layer| {
-                            key(
-                                env,
-                                view.resource,
-                                layer * texture.levels() + range.mips.start,
+                            ResourceKey(
+                                identity,
+                                u64::from(layer * texture.levels() + range.mips.start),
+                                0,
                             )
                         }));
-                        let alias = resource::LinearStorage::new(texture, &view.desc).alias(
+                        let alias = resource::LinearStorage::new(texture, view_desc).alias(
                             &execution(env.ext)?.gpu,
                             texture,
-                            &view.desc,
+                            view_desc,
                             &image,
                         )?;
                         slots
@@ -867,7 +911,23 @@ fn slots_for(
                             .set(binding, StorageBinding::ImageAlias(alias));
                     }
                     (backing @ (Backing::Image(_) | Backing::Blocks(_)), _) => {
-                        let view = stage_backing_view(env, view.resource, &backing, &view.desc)?;
+                        let view_desc = &table
+                            .get(&env.services.objects, ctx_id)
+                            .unwrap()
+                            .context()
+                            .unwrap()
+                            .groups()
+                            .view(view_slot)
+                            .unwrap()
+                            .desc;
+                        let view = stage_backing_view_with(
+                            env.ext,
+                            table,
+                            &env.services.objects,
+                            view_resource,
+                            &backing,
+                            view_desc,
+                        )?;
                         if location.group == 1 {
                             slots.images.set(binding, view);
                         } else {
@@ -881,14 +941,23 @@ fn slots_for(
         }
     }
     for &(slot, binding) in counters {
-        let view = match stage {
+        let view_pointer = match stage {
             Stage::Compute => ViewSlot::cs_uav(slot as usize),
             _ => ViewSlot::om_uav(slot as usize),
         }
-        .and_then(|slot| snapshot.view(slot))
+        .and_then(|slot| {
+            table
+                .get(&env.services.objects, ctx_id)
+                .unwrap()
+                .context()
+                .unwrap()
+                .groups()
+                .view(slot)
+                .map(|view| view.pointer)
+        })
         .ok_or(Error::InvalidArgument)?;
-        let counter = counter_buffer(env, view.pointer)?;
-        writes.push((key(env, view.pointer, 0), false));
+        let counter = counter_buffer(env, view_pointer)?;
+        writes.push((key(env, view_pointer, 0), false));
         slots.storage.set(
             binding as usize,
             StorageBinding::Buffer(BufferRange {
@@ -1028,7 +1097,11 @@ impl ShaderViews {
         Ok(views)
     }
 
-    fn writes(&self, env: &ServiceEnv<'_>, writes: &mut Vec<(ResourceKey, bool)>) {
+    fn writes(
+        &self,
+        env: &ServiceEnv<'_>,
+        writes: &mut smallvec::SmallVec<[(ResourceKey, bool); 4]>,
+    ) {
         writes.extend(
             self.writable
                 .iter()
@@ -1078,6 +1151,7 @@ impl Sampling {
         use crate::dxgi::formats::{Channel, Interpretation};
         let gpu_caps = caps(env.ext).unwrap();
         let mut state = Self::default();
+        let mut candidate_samplers = smallvec::SmallVec::<[BorderSampler; SAMPLERS]>::new();
         for binding in &reflection.bindings {
             if binding.register != Register::Sampler {
                 continue;
@@ -1118,7 +1192,7 @@ impl Sampling {
                 lod,
                 comparison: sampler.ComparisonFunc,
             };
-            state.manual_samplers.push(filter);
+            candidate_samplers.push(filter);
             if custom_border(sampler) {
                 state.border_samplers.push(filter);
             }
@@ -1226,12 +1300,12 @@ impl Sampling {
                 });
             }
         }
-        if state.manual_filter.is_empty()
-            && state.color_comparison.is_empty()
-            && !(has_shader_bias
+        if !state.manual_filter.is_empty()
+            || !state.color_comparison.is_empty()
+            || (has_shader_bias
                 && (!state.depths.is_empty() || !reflection.comparison_textures.is_empty()))
         {
-            state.manual_samplers.clear();
+            state.manual_samplers.extend(candidate_samplers);
         }
         state
     }
@@ -1489,48 +1563,121 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
     {
         return Ok(());
     }
-    let snapshot = context::groups(env)?.clone();
-    let vertex = snapshot.stages[Stage::Vertex as usize].shader;
-    if vertex == 0 {
-        return Ok(());
-    }
-    let pixel = snapshot.stages[Stage::Pixel as usize].shader;
-    let geometry = snapshot.stages[Stage::Geometry as usize].shader;
-    let so = bound_shader(env, &snapshot, Stage::Geometry)
-        .and_then(|shader| shader.stream_output.as_ref());
-    let (raster_stream, so_declarations, declared_streams): (_, Vec<_>, _) = if let Some(so) = so {
-        let missing = so.targets.iter().zip(snapshot.so.buffers).fold(
-            0,
-            |mask, (target, buffer)| match target {
-                Some(target) if buffer == 0 => mask | (1u32 << target.stream),
-                _ => mask,
-            },
-        );
-        let targets = so
-            .targets
-            .iter()
-            .zip(snapshot.so.buffers)
-            .filter_map(|(target, buffer)| {
-                let target = target
-                    .as_ref()
-                    .filter(|target| missing & (1 << target.stream) == 0)?;
-                Some((
-                    buffer,
-                    expand::StreamOutput {
-                        stream: target.stream,
-                        elements: target.elements.clone(),
-                    },
-                ))
-            })
-            .collect();
-        let declared = so
-            .targets
-            .iter()
-            .flatten()
-            .fold(0, |mask, target| mask | (1u32 << target.stream));
-        (so.rasterized, targets, declared)
-    } else {
-        (Some(0), Vec::new(), 0)
+    let (
+        vertex,
+        pixel,
+        geometry,
+        layout,
+        topology_id,
+        indices_binding,
+        rs_state,
+        om_blend,
+        om_depth_stencil,
+        om_sample_mask,
+        om_stencil_reference,
+        om_blend_factor,
+        predicate_ptr,
+        predicate_value,
+        raster_stream,
+        so_declarations,
+        declared_streams,
+        rtv_specs,
+        dsv_spec,
+        tessellation,
+    ) = {
+        let snapshot = context::groups(env)?;
+        let vertex = snapshot.stages[Stage::Vertex as usize].shader;
+        if vertex == 0 {
+            return Ok(());
+        }
+        let pixel = snapshot.stages[Stage::Pixel as usize].shader;
+        let geometry = snapshot.stages[Stage::Geometry as usize].shader;
+        let so = bound_shader(env, snapshot, Stage::Geometry)
+            .and_then(|shader| shader.stream_output.as_ref());
+        let (raster_stream, so_declarations, declared_streams): (_, Vec<_>, _) =
+            if let Some(so) = so {
+                let missing =
+                    so.targets
+                        .iter()
+                        .zip(snapshot.so.buffers)
+                        .fold(0, |mask, (target, buffer)| match target {
+                            Some(target) if buffer == 0 => mask | (1u32 << target.stream),
+                            _ => mask,
+                        });
+                let targets = so
+                    .targets
+                    .iter()
+                    .zip(snapshot.so.buffers)
+                    .filter_map(|(target, buffer)| {
+                        let target = target
+                            .as_ref()
+                            .filter(|target| missing & (1 << target.stream) == 0)?;
+                        Some((
+                            buffer,
+                            expand::StreamOutput {
+                                stream: target.stream,
+                                elements: target.elements.clone(),
+                            },
+                        ))
+                    })
+                    .collect();
+                let declared = so
+                    .targets
+                    .iter()
+                    .flatten()
+                    .fold(0, |mask, target| mask | (1u32 << target.stream));
+                (so.rasterized, targets, declared)
+            } else {
+                (Some(0), Vec::new(), 0)
+            };
+        let topology_id = snapshot.ia.topology;
+        let tessellation = if (33..=64).contains(&topology_id) {
+            let Some(hull) = bound_shader(env, snapshot, Stage::Hull) else {
+                return Ok(());
+            };
+            let Some(domain) = bound_shader(env, snapshot, Stage::Domain) else {
+                return Ok(());
+            };
+            let layout =
+                expand::Tessellation::new(hull.module(), domain.module()).map_err(shader_error)?;
+            if layout.input_points != topology_id - 32 {
+                return Err(Error::InvalidArgument);
+            }
+            Some(layout)
+        } else {
+            None
+        };
+        let mut rtv_specs = smallvec::SmallVec::<[(usize, u32, u32); RENDER_TARGETS]>::new();
+        for slot in 0..RENDER_TARGETS {
+            if let Some(bound) = snapshot.view(ViewSlot::rtv(slot).unwrap()) {
+                rtv_specs.push((slot, bound.pointer, bound.desc.format()));
+            }
+        }
+        let dsv_spec = snapshot
+            .view(ViewSlot::DSV)
+            .map(|bound| (bound.pointer, bound.desc.writable_aspects()));
+        (
+            vertex,
+            pixel,
+            geometry,
+            snapshot.ia.layout,
+            topology_id,
+            snapshot.ia.indices,
+            snapshot.rs.state,
+            snapshot.om.blend,
+            snapshot.om.depth_stencil,
+            snapshot.om.sample_mask,
+            snapshot.om.stencil_reference,
+            snapshot.om.blend_factor,
+            snapshot.predication.predicate,
+            snapshot.predication.value,
+            raster_stream,
+            so_declarations,
+            declared_streams,
+            rtv_specs,
+            dsv_spec,
+            tessellation,
+        )
     };
     let stream_statistics = if declared_streams == 0 {
         None
@@ -1543,10 +1690,8 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
         0
     };
     let statistics_active = queries::active_statistics(env)?;
-    let bound_predicate = queries::predicate(env, snapshot.predication.predicate);
-    let predicate_value = snapshot.predication.value;
-    let layout = snapshot.ia.layout;
-    let raster = match pipeline(env, snapshot.rs.state) {
+    let bound_predicate = queries::predicate(env, predicate_ptr);
+    let raster = match pipeline(env, rs_state) {
         Some(PipelineState::Rasterizer(desc)) => *desc,
         _ => D3D11_RASTERIZER_DESC1 {
             FillMode: 3,
@@ -1555,32 +1700,15 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             ..Default::default()
         },
     };
-    let blend = match pipeline(env, snapshot.om.blend) {
+    let blend = match pipeline(env, om_blend) {
         Some(PipelineState::Blend(desc)) => Some(**desc),
         _ => None,
     };
-    let depth = match pipeline(env, snapshot.om.depth_stencil) {
+    let depth = match pipeline(env, om_depth_stencil) {
         Some(PipelineState::DepthStencil(desc)) => Some(*desc),
         _ => None,
     };
-    let tessellation = if (33..=64).contains(&snapshot.ia.topology) {
-        let Some(hull) = bound_shader(env, &snapshot, Stage::Hull) else {
-            return Ok(());
-        };
-        let Some(domain) = bound_shader(env, &snapshot, Stage::Domain) else {
-            return Ok(());
-        };
-        let layout =
-            expand::Tessellation::new(hull.module(), domain.module()).map_err(shader_error)?;
-        if layout.input_points != snapshot.ia.topology - 32 {
-            return Err(Error::InvalidArgument);
-        }
-        Some(layout)
-    } else {
-        None
-    };
-    let (topology, input_topology, input_vertices, step, flip_winding) = match snapshot.ia.topology
-    {
+    let (topology, input_topology, input_vertices, step, flip_winding) = match topology_id {
         0 => return Ok(()),
         33..=64 => {
             let layout = tessellation.unwrap();
@@ -1632,30 +1760,26 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
         ),
         _ => return Err(Error::InvalidArgument),
     };
-    let mut colors = Vec::new();
+    let mut colors = smallvec::SmallVec::<[ModernColor; RENDER_TARGETS]>::new();
     let mut color_slots = 0;
     let mut alpha_targets = 0;
-    let mut writes = Vec::new();
-    let mut reads = Vec::new();
-    for slot in 0..RENDER_TARGETS {
-        let Some(bound) = snapshot.view(ViewSlot::rtv(slot).unwrap()) else {
-            continue;
-        };
-        let (view, key) = image_view(env, bound.pointer, ViewKind::RenderTarget)?;
-        colors.push(blend_color(blend, slot, view, bound.desc.format()));
-        if bound.desc.format() == 65 {
+    let mut writes = smallvec::SmallVec::<[(ResourceKey, bool); 4]>::new();
+    let mut reads = smallvec::SmallVec::<[ResourceKey; 8]>::new();
+    for (slot, pointer, format) in rtv_specs {
+        let (view, key) = image_view(env, pointer, ViewKind::RenderTarget)?;
+        colors.push(blend_color(blend, slot, view, format));
+        if format == 65 {
             alpha_targets |= 1 << slot;
         }
         color_slots |= 1 << slot;
         writes.push((key, false));
     }
     let bias = raster.DepthBias != 0 || raster.SlopeScaledDepthBias != 0.;
-    let depth = snapshot
-        .view(ViewSlot::DSV)
-        .map(|bound| {
-            let (view, key) = image_view(env, bound.pointer, ViewKind::DepthStencil)?;
+    let depth = dsv_spec
+        .map(|(pointer, writable_aspects)| {
+            let (view, key) = image_view(env, pointer, ViewKind::DepthStencil)?;
             let split = view.image().desc().format.has_stencil();
-            let depth = depth_stencil(depth, view, bound.desc.writable_aspects(), bias);
+            let depth = depth_stencil(depth, view, writable_aspects, bias);
             let mut uses = |aspect, writes_it| {
                 let key = ResourceKey(key.0, key.1, aspect);
                 if writes_it {
@@ -1671,111 +1795,122 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             Ok::<_, Error>(depth)
         })
         .transpose()?;
-    let (viewport_index, layer_index) = raster_stream
-        .and_then(|stream| {
-            let shader = bound_shader(env, &snapshot, Stage::Geometry)?;
-            (shader.module().stage == crate::shader::ir::Stage::Geometry).then(|| {
-                let writes_index =
-                    |system_value| {
+    let (viewport_index, raster_stream, extent, samples, layer_count, raster_bins, mut scissor) = {
+        let snapshot = context::groups(env)?;
+        let (viewport_index, layer_index) = raster_stream
+            .and_then(|stream| {
+                let shader = bound_shader(env, snapshot, Stage::Geometry)?;
+                (shader.module().stage == crate::shader::ir::Stage::Geometry).then(|| {
+                    let writes_index = |system_value| {
                         shader.reflection().signatures.output.iter().any(|entry| {
                             entry.stream == stream && entry.system_value == system_value
                         })
                     };
-                (
-                    writes_index(SystemValue::ViewportArrayIndex),
-                    writes_index(SystemValue::RenderTargetArrayIndex),
-                )
+                    (
+                        writes_index(SystemValue::ViewportArrayIndex),
+                        writes_index(SystemValue::RenderTargetArrayIndex),
+                    )
+                })
             })
-        })
-        .unwrap_or_default();
-    let raster_stream = raster_stream.filter(|_| {
-        snapshot.rs.viewport_count != 0
-            && (pixel != 0
-                || depth.as_ref().is_some_and(|depth| {
-                    depth.state.depth_compare != p::Compare::Always
-                        || depth.state.depth_write
-                        || depth.state.stencil.is_some()
-                }))
-    });
-    let viewport_count = if viewport_index {
-        snapshot.rs.viewport_count
-    } else {
-        snapshot.rs.viewport_count.min(1)
-    };
-    let viewports = &snapshot.rs.viewports[..viewport_count];
-    let (extent, samples) = if raster_stream.is_none() {
-        (extent_rect([1, 1, 1]), 1)
-    } else {
-        match colors
-            .first()
-            .map(|color| &color.view)
-            .or_else(|| depth.as_ref().map(|depth| &depth.view))
-        {
-            Some(attachment) => (view_rect(attachment), attachment.image().desc().samples),
-            None => {
-                let extent = viewports.iter().fold(Rect::default(), |area, vp| {
-                    area.union(extent_rect([
-                        (vp.TopLeftX + vp.Width).ceil() as u32,
-                        (vp.TopLeftY + vp.Height).ceil() as u32,
-                        1,
-                    ]))
-                });
-                (extent, 1)
-            }
-        }
-    };
-    let mut layer_count = 1;
-    if layer_index {
-        layer_count = (0..RENDER_TARGETS)
-            .filter_map(|slot| snapshot.view(ViewSlot::rtv(slot).unwrap()))
-            .chain(snapshot.view(ViewSlot::DSV))
-            .map(|bound| bound.desc.attachment_layers().len())
-            .min()
-            .unwrap_or(1);
-    }
-    let mut raster_bins = Vec::new();
-    let mut scissor = Rect::default();
-    if raster_stream.is_some() {
-        for (index, vp) in viewports.iter().enumerate() {
-            let bounds = if raster.ScissorEnable == 0 {
-                extent
-            } else if index < snapshot.rs.scissor_count {
-                let raw = snapshot.rs.scissors[index];
-                Rect {
-                    x: raw.left.max(0) as u32,
-                    y: raw.top.max(0) as u32,
-                    w: raw.right.saturating_sub(raw.left.max(0)).max(0) as u32,
-                    h: raw.bottom.saturating_sub(raw.top.max(0)).max(0) as u32,
+            .unwrap_or_default();
+        let raster_stream = raster_stream.filter(|_| {
+            snapshot.rs.viewport_count != 0
+                && (pixel != 0
+                    || depth.as_ref().is_some_and(|depth| {
+                        depth.state.depth_compare != p::Compare::Always
+                            || depth.state.depth_write
+                            || depth.state.stencil.is_some()
+                    }))
+        });
+        let viewport_count = if viewport_index {
+            snapshot.rs.viewport_count
+        } else {
+            snapshot.rs.viewport_count.min(1)
+        };
+        let viewports = &snapshot.rs.viewports[..viewport_count];
+        let (extent, samples) = if raster_stream.is_none() {
+            (extent_rect([1, 1, 1]), 1)
+        } else {
+            match colors
+                .first()
+                .map(|color| &color.view)
+                .or_else(|| depth.as_ref().map(|depth| &depth.view))
+            {
+                Some(attachment) => (view_rect(attachment), attachment.image().desc().samples),
+                None => {
+                    let extent = viewports.iter().fold(Rect::default(), |area, vp| {
+                        area.union(extent_rect([
+                            (vp.TopLeftX + vp.Width).ceil() as u32,
+                            (vp.TopLeftY + vp.Height).ceil() as u32,
+                            1,
+                        ]))
+                    });
+                    (extent, 1)
                 }
-                .clipped(extent)
-            } else {
-                Rect::default()
-            };
-            if vp.Width <= 0. || vp.Height <= 0. || bounds.empty() {
-                continue;
             }
-            scissor = scissor.union(bounds);
-            let viewport = [
-                vp.TopLeftX,
-                vp.TopLeftY,
-                vp.Width,
-                vp.Height,
-                vp.MinDepth,
-                vp.MaxDepth,
-            ];
-            for layer in 0..layer_count {
-                raster_bins.push((
-                    Bin {
-                        viewport: index as u16,
-                        first_layer: layer as u16,
-                        layers: 1,
-                    },
-                    viewport,
-                    bounds,
-                ));
+        };
+        let mut layer_count = 1;
+        if layer_index {
+            layer_count = (0..RENDER_TARGETS)
+                .filter_map(|slot| snapshot.view(ViewSlot::rtv(slot).unwrap()))
+                .chain(snapshot.view(ViewSlot::DSV))
+                .map(|bound| bound.desc.attachment_layers().len())
+                .min()
+                .unwrap_or(1);
+        }
+        let mut raster_bins = smallvec::SmallVec::<[(Bin, [f32; 6], Rect); 1]>::new();
+        let mut scissor = Rect::default();
+        if raster_stream.is_some() {
+            for (index, vp) in viewports.iter().enumerate() {
+                let bounds = if raster.ScissorEnable == 0 {
+                    extent
+                } else if index < snapshot.rs.scissor_count {
+                    let raw = snapshot.rs.scissors[index];
+                    Rect {
+                        x: raw.left.max(0) as u32,
+                        y: raw.top.max(0) as u32,
+                        w: raw.right.saturating_sub(raw.left.max(0)).max(0) as u32,
+                        h: raw.bottom.saturating_sub(raw.top.max(0)).max(0) as u32,
+                    }
+                    .clipped(extent)
+                } else {
+                    Rect::default()
+                };
+                if vp.Width <= 0. || vp.Height <= 0. || bounds.empty() {
+                    continue;
+                }
+                scissor = scissor.union(bounds);
+                let viewport = [
+                    vp.TopLeftX,
+                    vp.TopLeftY,
+                    vp.Width,
+                    vp.Height,
+                    vp.MinDepth,
+                    vp.MaxDepth,
+                ];
+                for layer in 0..layer_count {
+                    raster_bins.push((
+                        Bin {
+                            viewport: index as u16,
+                            first_layer: layer as u16,
+                            layers: 1,
+                        },
+                        viewport,
+                        bounds,
+                    ));
+                }
             }
         }
-    }
+        (
+            viewport_index,
+            raster_stream,
+            extent,
+            samples,
+            layer_count,
+            raster_bins,
+            scissor,
+        )
+    };
     let raster_stream = raster_stream.filter(|_| !raster_bins.is_empty());
     if raster_stream.is_none() {
         if so_declarations.is_empty() && counted_streams == 0 && !statistics_active {
@@ -1808,7 +1943,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
     // Keep the unmasked pipeline and ignore bits beyond the attachment's sample count.
     let active_samples = u32::MAX >> (u32::BITS - samples);
     let sample_mask = if raster_stream.is_some() {
-        snapshot.om.sample_mask | !active_samples
+        om_sample_mask | !active_samples
     } else {
         u32::MAX
     };
@@ -1823,8 +1958,8 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             topology,
             p::Topology::LineStrip | p::Topology::TriangleStrip
         );
-        let index = ensure_index(env, &snapshot, &mut args, strip, &mut captured)?;
-        reads.push(key(env, snapshot.ia.indices.buffer, 0));
+        let index = ensure_index(env, indices_binding, &mut args, strip, &mut captured)?;
+        reads.push(key(env, indices_binding.buffer, 0));
         (
             Some(index.binding),
             Some(index.storage),
@@ -1837,6 +1972,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
     } else {
         (None, None, 0, 0, None)
     };
+    let mut stream_buffers = [0u32; STREAMS];
     let (
         vertex_shader,
         pixel_shader,
@@ -1852,469 +1988,606 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
         inexact_sample_mask,
         placement,
     ) = {
-        let execution = env
-            .ext
-            .get::<State>()
-            .execution
-            .as_ref()
-            .ok_or(Error::Device)?;
-        let caps = execution.gpu.device().caps();
-        let mut cache = device_state(env)?.variants.borrow_mut();
-        let vertex_shader =
-            bound_shader(env, &snapshot, Stage::Vertex).ok_or(Error::InvalidArgument)?;
-        let pixel_shader = raster_stream.and_then(|_| bound_shader(env, &snapshot, Stage::Pixel));
-        let alpha_to_coverage = blend.is_some_and(|blend| blend.AlphaToCoverageEnable != 0)
-            && pixel_shader.is_some_and(|shader| {
-                !shader
-                    .reflection()
-                    .signatures
-                    .output
-                    .iter()
-                    .any(|e| e.system_value == SystemValue::Coverage)
-            });
-        let reflection = vertex_shader.reflection();
-        let pixel_reflection = pixel_shader.map(|shader| (u64::from(pixel), shader.reflection()));
-        let input_layout = context::owned(env, layout).and_then(Object::input_layout);
-        let mut fetches = smallvec::SmallVec::<[VertexFetch; 8]>::new();
-        let mut captures: [Option<Range<u32>>; STREAMS] = std::array::from_fn(|_| None);
-        let mut has_instanced_input = false;
-        for input in &reflection.signatures.input {
-            if input.system_value == SystemValue::InstanceId {
-                has_instanced_input = true;
-                continue;
-            }
-            if input.system_value != SystemValue::None {
-                continue;
-            }
-            let entry = input_layout
-                .and_then(|layout| layout.element(input.semantic.as_bytes(), input.semantic_index));
-            let Some(entry) = entry else { continue };
-            if matches!(entry.rate, InputRate::Instance(_)) {
-                has_instanced_input = true;
-            }
-            let bound = snapshot.ia.vertices[entry.slot];
-            if bound.buffer == 0 {
-                continue;
-            }
-            let fetch = VertexFetch {
-                layout: FetchLayout {
-                    register: input.register,
-                    mask: input.mask,
-                    stream: entry.slot as u32,
-                    step: match entry.rate {
-                        InputRate::Vertex => InputStep::Vertex,
-                        InputRate::Instance(rate) => InputStep::Instance(rate),
-                    },
-                    format: vertex_format(entry.format)?,
-                },
-                offset: bound
-                    .offset
-                    .checked_add(entry.offset)
-                    .ok_or(Error::InvalidArgument)?,
-                stride: bound.stride,
-            };
-            let desc = description(env, bound.buffer)?;
-            let Resource::Buffer(buffer) = desc else {
-                return Err(Error::InvalidArgument);
-            };
-            if captures_shadow(env, bound.buffer, desc) {
-                let range = vertex_capture(fetch, buffer.size(), &args, vertices.as_ref());
-                if !range.is_empty() {
-                    let captured = captures[entry.slot].get_or_insert_with(|| range.clone());
-                    captured.start = captured.start.min(range.start);
-                    captured.end = captured.end.max(range.end);
-                }
-            }
-            fetches.push(fetch);
-        }
-        for fetch in &mut fetches {
-            if let Some(range) = &captures[fetch.layout.stream as usize] {
-                fetch.offset = fetch.offset.wrapping_sub(range.start);
-            }
-        }
-        let geometry_shader = bound_shader(env, &snapshot, Stage::Geometry)
-            .filter(|shader| shader.module().stage == crate::shader::ir::Stage::Geometry);
-        let (hull_shader, domain_shader) = if tessellation.is_some() {
-            (
-                bound_shader(env, &snapshot, Stage::Hull),
-                bound_shader(env, &snapshot, Stage::Domain),
-            )
-        } else {
-            (None, None)
-        };
-        let (producer_stage, producer_shader) = if let Some(shader) = geometry_shader {
-            (Stage::Geometry, shader)
-        } else if let Some(shader) = domain_shader {
-            (Stage::Domain, shader)
-        } else {
-            (Stage::Vertex, vertex_shader)
-        };
-        let producer = producer_shader.reflection();
-        let clip_components = producer
-            .signatures
-            .output
-            .iter()
-            .filter(|element| element.system_value == SystemValue::ClipDistance)
-            .map(|element| element.mask.count_ones() as u8)
-            .sum();
-        let facts = DrawFacts {
-            fragment: pixel_reflection,
-            clip_components,
-            producer_identity: Some(u64::from(if geometry == 0 { vertex } else { geometry })),
+        let (
+            vertex,
+            pixel,
+            vertex_code,
+            pixel_code,
+            vertex_reflection,
+            geometry_reflection,
+            hull_reflection,
+            domain_reflection,
+            expanded,
+            captures,
+            fetches,
             alpha_to_coverage,
-            emulated_sample_mask: metal_mask != u32::MAX,
-            raster_samples: samples,
-            wireframe: raster.FillMode == 2,
-            geometry: geometry_shader.is_some(),
-            tessellated: tessellation.is_some(),
-            stream_output: !stream_output.is_empty() || counted_streams != 0,
-            rasterization_disabled: raster_stream.is_none(),
-            statistics: statistics_active,
-            software_statistics: pixel_shader.is_none(),
-            viewport_count: if viewport_index { VIEWPORTS as u32 } else { 1 },
-            layer_count: layer_count as u32,
-            ..Default::default()
-        };
-        let variant = Variant::select(reflection, &facts, caps);
-        let expand = variant.pulled()
-            || input_vertices > input_topology.vertices()
-            || raster_stream.is_none()
-            || (statistics_active && indexed_strip);
-        let facts = DrawFacts {
-            software_statistics: facts.software_statistics || expand,
-            ..facts
-        };
-        let variant = Variant::select(reflection, &facts, caps);
-        let views = ShaderViews::new(env, &snapshot, Stage::Vertex, reflection)?;
-        views.writes(env, &mut writes);
-        let vertex_input = StageInput {
-            shader: ShaderIdentity::new(&snapshot, Stage::Vertex, vertex_shader),
-            variant,
-            options: StageOptions {
-                raster_samples: samples,
-                sampling: Sampling::new(env, &snapshot, Stage::Vertex, reflection),
-                views: views.options,
-                ..Default::default()
-            },
-        };
-        let fragment_identity =
-            pixel_shader.map(|shader| ShaderIdentity::new(&snapshot, Stage::Pixel, shader));
-        let mut vertex_input = Some(vertex_input);
-        let expanded = if expand {
-            let (first, count, base_vertex, first_instance, instance_count, indirect) = match &args
-            {
-                DrawRange::Direct {
-                    vertices,
-                    instances,
-                    base_vertex,
-                } => (
-                    vertices.start,
-                    vertices.len() as u32,
-                    *base_vertex,
-                    instances.start,
-                    instances.len() as u32,
-                    None,
-                ),
-                DrawRange::Indirect(arguments, _, automatic) => {
-                    let (vertices, instances) = if let Some(vertices) = automatic {
-                        (*vertices, 1)
-                    } else {
-                        let index_extent = index.as_ref().map(|(_, format)| {
-                            let stride = if *format == IndexFormat::U32 { 4 } else { 2 };
-                            index_len / stride
-                        });
-                        let instance_invariant = !has_instanced_input
-                            && !statistics_active
-                            && execution.active_queries.is_empty()
-                            && stream_output.is_empty()
-                            && counted_streams == 0
-                            && !alpha_to_coverage
-                            && colors.iter().all(|c| c.blend.is_none())
-                            && depth.as_ref().is_none_or(|d| {
-                                d.state.stencil.is_none()
-                                    && !(d.state.depth_write
-                                        && d.state.depth_compare == p::Compare::NotEqual)
-                            })
-                            && [
-                                Some(vertex_shader),
-                                hull_shader,
-                                domain_shader,
-                                geometry_shader,
-                                pixel_shader,
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .all(|shader| !shader.reflection().writes_uav());
-                        let Some(limits) = indirect_bounds(
-                            env,
-                            &snapshot,
-                            &fetches,
-                            index_extent,
-                            instance_invariant,
-                        )?
-                        else {
-                            drop(cache);
-                            let direct = read_indirect_draw(env, arguments, indexed)?;
-                            return render(env, indexed, direct);
-                        };
-                        limits
-                    };
-                    (
-                        0,
-                        vertices,
-                        0,
-                        0,
-                        instances,
-                        Some((arguments.range.start / 4) as u32),
-                    )
-                }
-            };
-            let assembly = expand::Assembly {
-                count_statistics: statistics_active,
-                predicate: bound_predicate.as_ref().map(|_| !predicate_value),
-                indirect: indirect.is_some(),
-                index: index.as_ref().map(|(_, format)| expand::IndexInput {
-                    wide: *format == IndexFormat::U32,
-                }),
-                step,
-                flip_winding,
-            };
-            let primitives_per_instance = assembly.primitives(
-                count,
-                tessellation.map_or(input_vertices, |layout| layout.input_points),
-            );
-            let primitives = primitives_per_instance
-                .checked_mul(instance_count)
-                .ok_or(Error::InvalidArgument)?;
-            if primitives == 0 {
-                return Ok(());
-            }
-            let parameters = DrawParameters {
-                first,
-                base_vertex: base_vertex as u32,
-                first_instance,
-                primitives: primitives_per_instance,
-                index_offset,
-                count,
-                argument_word: indirect.unwrap_or_default(),
-                instances: instance_count,
-            };
-            let mut stage_input = |shader: Option<&crate::d3d11::desc::Shader>, stage| {
-                shader
-                    .map(|shader| {
-                        let reflection = shader.reflection();
-                        let views = ShaderViews::new(env, &snapshot, stage, reflection)?;
-                        views.writes(env, &mut writes);
-                        Ok::<_, Error>(StageInput {
-                            shader: ShaderIdentity::new(&snapshot, stage, shader),
-                            variant: Variant::select(
-                                reflection,
-                                &DrawFacts {
-                                    storage_formats: &views.options.storage_formats,
-                                    ..facts
-                                },
-                                caps,
-                            ),
-                            options: StageOptions {
-                                sampling: Sampling::new(env, &snapshot, stage, reflection),
-                                views: views.options,
-                                ..Default::default()
-                            },
-                        })
-                    })
-                    .transpose()
-            };
-            let key = ExpansionKey {
-                vertex: vertex_input.take().unwrap(),
-                geometry: stage_input(geometry_shader, Stage::Geometry)?,
-                hull: stage_input(hull_shader, Stage::Hull)?,
-                domain: stage_input(domain_shader, Stage::Domain)?,
-                fetches: fetches.iter().map(|fetch| fetch.layout).collect(),
-                assembly,
-                tessellation,
-                topology: input_topology,
-                input_vertices,
-                raster: raster_stream.map(|stream| RasterKey {
-                    bins: raster_bins
+            inexact_sample_mask,
+            placement,
+            needs_indirect_readback,
+        ) = {
+            let snapshot = context::groups(env)?;
+            let execution = env
+                .ext
+                .get::<State>()
+                .execution
+                .as_ref()
+                .ok_or(Error::Device)?;
+            let caps = execution.gpu.device().caps();
+            let mut cache = device_state(env)?.variants.borrow_mut();
+            let vertex_shader =
+                bound_shader(env, snapshot, Stage::Vertex).ok_or(Error::InvalidArgument)?;
+            let pixel_shader =
+                raster_stream.and_then(|_| bound_shader(env, snapshot, Stage::Pixel));
+            let alpha_to_coverage = blend.is_some_and(|blend| blend.AlphaToCoverageEnable != 0)
+                && pixel_shader.is_some_and(|shader| {
+                    !shader
+                        .reflection()
+                        .signatures
+                        .output
                         .iter()
-                        .map(|(bin, _, _)| {
-                            Variant::select(producer, &DrawFacts { bin: *bin, ..facts }, caps)
-                        })
-                        .collect(),
-                    fragment: fragment_identity.clone(),
-                    stream,
-                    cull: match raster.CullMode {
-                        1 => expand::Cull::None,
-                        2 => expand::Cull::Front,
-                        3 => expand::Cull::Back,
-                        _ => unreachable!(),
+                        .any(|e| e.system_value == SystemValue::Coverage)
+                });
+            let reflection = vertex_shader.reflection();
+            let pixel_reflection =
+                pixel_shader.map(|shader| (u64::from(pixel), shader.reflection()));
+            let input_layout = context::owned(env, layout).and_then(Object::input_layout);
+            let mut fetches = smallvec::SmallVec::<[VertexFetch; 8]>::new();
+            let mut captures: [Option<Range<u32>>; STREAMS] = std::array::from_fn(|_| None);
+            let mut has_instanced_input = false;
+            for input in &reflection.signatures.input {
+                if input.system_value == SystemValue::InstanceId {
+                    has_instanced_input = true;
+                    continue;
+                }
+                if input.system_value != SystemValue::None {
+                    continue;
+                }
+                let entry = input_layout.and_then(|layout| {
+                    layout.element(input.semantic.as_bytes(), input.semantic_index)
+                });
+                let Some(entry) = entry else { continue };
+                if matches!(entry.rate, InputRate::Instance(_)) {
+                    has_instanced_input = true;
+                }
+                let bound = snapshot.ia.vertices[entry.slot];
+                if bound.buffer == 0 {
+                    continue;
+                }
+                stream_buffers[entry.slot] = bound.buffer;
+                let fetch = VertexFetch {
+                    layout: FetchLayout {
+                        register: input.register,
+                        mask: input.mask,
+                        stream: entry.slot as u32,
+                        step: match entry.rate {
+                            InputRate::Vertex => InputStep::Vertex,
+                            InputRate::Instance(rate) => InputStep::Instance(rate),
+                        },
+                        format: vertex_format(entry.format)?,
                     },
-                    front_ccw: raster.FrontCounterClockwise != 0,
-                    depth_clip: raster.DepthClipEnable != 0,
-                }),
-                stream_shader: geometry,
-                stream_output,
-                stream_statistics: counted_streams,
-            };
-            let programs = cached(&mut cache.expansion, key, execution, |key| {
-                let vertex = key.vertex.expansion(vertex_shader);
-                let hs;
-                let ds;
-                let source = if let Some(layout) = key.tessellation {
-                    hs = key.hull.as_ref().unwrap().expansion(hull_shader.unwrap());
-                    ds = key
-                        .domain
-                        .as_ref()
-                        .unwrap()
-                        .expansion(domain_shader.unwrap());
-                    expand::Source::Tessellated {
-                        vertex,
-                        hull: &hs,
-                        domain: &ds,
-                        fetches: &key.fetches,
-                        assembly: key.assembly,
-                        layout,
-                    }
-                } else {
-                    expand::Source::InputAssembler {
-                        shader: vertex,
-                        fetches: &key.fetches,
-                        assembly: key.assembly,
-                    }
+                    offset: bound
+                        .offset
+                        .checked_add(entry.offset)
+                        .ok_or(Error::InvalidArgument)?,
+                    stride: bound.stride,
                 };
-                let bins: Vec<_> = key.raster.iter().flat_map(|raster| &raster.bins).collect();
-                expand::Plan {
-                    source,
-                    topology: key.topology,
-                    input_vertices: key.input_vertices,
-                    geometry: key
-                        .geometry
-                        .as_ref()
-                        .zip(geometry_shader)
-                        .map(|(input, shader)| input.expansion(shader)),
-                    raster: key.raster.as_ref().map(|raster| expand::Raster {
-                        bins: &bins,
-                        fragment: pixel_reflection.map(|(_, reflection)| reflection),
-                        stream: raster.stream,
-                        cull: raster.cull,
-                        front_ccw: raster.front_ccw,
-                        depth_clip: raster.depth_clip,
-                    }),
-                    stream_output: &key.stream_output,
-                    stream_statistics: key.stream_statistics,
+                let desc = description(env, bound.buffer)?;
+                let Resource::Buffer(buffer) = desc else {
+                    return Err(Error::InvalidArgument);
+                };
+                if captures_shadow(env, bound.buffer, desc) {
+                    let range = vertex_capture(fetch, buffer.size(), &args, vertices.as_ref());
+                    if !range.is_empty() {
+                        let captured = captures[entry.slot].get_or_insert_with(|| range.clone());
+                        captured.start = captured.start.min(range.start);
+                        captured.end = captured.end.max(range.end);
+                    }
                 }
-                .emit()
-                .map(std::rc::Rc::new)
-                .map_err(shader_error)
-            })?;
-            Some((programs, primitives, parameters))
-        } else {
-            None
-        };
-        let (pixel, pixel_code, inexact_sample_mask) = if let Some(shader) =
-            pixel_shader.filter(|_| metal_mask & active_samples != 0)
-        {
-            let views = ShaderViews::new(env, &snapshot, Stage::Pixel, shader.reflection())?;
-            views.writes(env, &mut writes);
-            let variant = Variant::select(
-                shader.reflection(),
-                &DrawFacts {
-                    storage_formats: &views.options.storage_formats,
-                    ..facts
-                },
-                caps,
-            );
-            let reflection = shader.reflection();
-            let writes_uav = reflection.writes.keys().any(|&(register, slot)| {
-                register == Register::UnorderedAccessView
-                    && slot.is_none_or(|s| s >= 64 || views.options.unbound_uavs & (1u64 << s) == 0)
-            });
-            let inexact_sample_mask = metal_mask != u32::MAX
-                && (variant.early_tests() && depth.is_some()
-                    || samples > 1 && {
-                        let reads_coverage = reflection
-                            .reads
-                            .contains_key(&(Register::InputCoverageMask, Some(0)));
-                        writes_uav
-                            || reads_coverage && (metal_mask & active_samples).count_ones() > 1
-                    });
-            let key = FragmentKey {
-                input: StageInput {
-                    shader: fragment_identity.clone().unwrap(),
-                    variant,
-                    options: StageOptions {
-                        raster_samples: samples,
-                        raster_sample_mask: metal_mask,
-                        alpha_targets,
-                        image_atomics: true,
-                        sampling: Sampling::new(env, &snapshot, Stage::Pixel, reflection),
-                        views: views.options,
-                    },
-                },
-                expanded: expanded.as_ref().map(|(programs, ..)| {
-                    (
-                        ShaderIdentity::new(&snapshot, producer_stage, producer_shader),
-                        programs.fragment_layout(),
-                    )
-                }),
+                fetches.push(fetch);
+            }
+            for fetch in &mut fetches {
+                if let Some(range) = &captures[fetch.layout.stream as usize] {
+                    fetch.offset = fetch.offset.wrapping_sub(range.start);
+                }
+            }
+            let geometry_shader = bound_shader(env, snapshot, Stage::Geometry)
+                .filter(|shader| shader.module().stage == crate::shader::ir::Stage::Geometry);
+            let (hull_shader, domain_shader) = if tessellation.is_some() {
+                (
+                    bound_shader(env, snapshot, Stage::Hull),
+                    bound_shader(env, snapshot, Stage::Domain),
+                )
+            } else {
+                (None, None)
             };
-            let translated = cached(&mut cache.fragment, key, execution, |key| {
-                let input = &key.input;
-                let options = input.options.wgsl();
-                let code = if let Some((programs, ..)) = &expanded {
-                    programs.fragment_code(shader.module(), &input.variant, producer, options)
+            let (producer_stage, producer_shader) = if let Some(shader) = geometry_shader {
+                (Stage::Geometry, shader)
+            } else if let Some(shader) = domain_shader {
+                (Stage::Domain, shader)
+            } else {
+                (Stage::Vertex, vertex_shader)
+            };
+            let producer = producer_shader.reflection();
+            let clip_components = producer
+                .signatures
+                .output
+                .iter()
+                .filter(|element| element.system_value == SystemValue::ClipDistance)
+                .map(|element| element.mask.count_ones() as u8)
+                .sum();
+            let facts = DrawFacts {
+                fragment: pixel_reflection,
+                clip_components,
+                producer_identity: Some(u64::from(if geometry == 0 { vertex } else { geometry })),
+                alpha_to_coverage,
+                emulated_sample_mask: metal_mask != u32::MAX,
+                raster_samples: samples,
+                wireframe: raster.FillMode == 2,
+                geometry: geometry_shader.is_some(),
+                tessellated: tessellation.is_some(),
+                stream_output: !stream_output.is_empty() || counted_streams != 0,
+                rasterization_disabled: raster_stream.is_none(),
+                statistics: statistics_active,
+                software_statistics: pixel_shader.is_none(),
+                viewport_count: if viewport_index { VIEWPORTS as u32 } else { 1 },
+                layer_count: layer_count as u32,
+                ..Default::default()
+            };
+            let variant = Variant::select(reflection, &facts, caps);
+            let expand = variant.pulled()
+                || input_vertices > input_topology.vertices()
+                || raster_stream.is_none()
+                || (statistics_active && indexed_strip);
+            let facts = DrawFacts {
+                software_statistics: facts.software_statistics || expand,
+                ..facts
+            };
+            let variant = Variant::select(reflection, &facts, caps);
+            let views = ShaderViews::new(env, snapshot, Stage::Vertex, reflection)?;
+            views.writes(env, &mut writes);
+            let vertex_input = StageInput {
+                shader: ShaderIdentity::new(snapshot, Stage::Vertex, vertex_shader),
+                variant,
+                options: StageOptions {
+                    raster_samples: samples,
+                    sampling: Sampling::new(env, snapshot, Stage::Vertex, reflection),
+                    views: views.options,
+                    ..Default::default()
+                },
+            };
+            let fragment_identity =
+                pixel_shader.map(|shader| ShaderIdentity::new(snapshot, Stage::Pixel, shader));
+            let mut vertex_input = Some(vertex_input);
+            let mut needs_indirect_readback = None;
+            let expanded = if expand {
+                let (first, count, base_vertex, first_instance, instance_count, indirect) =
+                    match &args {
+                        DrawRange::Direct {
+                            vertices,
+                            instances,
+                            base_vertex,
+                        } => (
+                            vertices.start,
+                            vertices.len() as u32,
+                            *base_vertex,
+                            instances.start,
+                            instances.len() as u32,
+                            None,
+                        ),
+                        DrawRange::Indirect(arguments, _, automatic) => {
+                            let (vertices, instances) = if let Some(vertices) = automatic {
+                                (*vertices, 1)
+                            } else {
+                                let index_extent = index.as_ref().map(|(_, format)| {
+                                    let stride = if *format == IndexFormat::U32 { 4 } else { 2 };
+                                    index_len / stride
+                                });
+                                let instance_invariant = !has_instanced_input
+                                    && !statistics_active
+                                    && execution.active_queries.is_empty()
+                                    && stream_output.is_empty()
+                                    && counted_streams == 0
+                                    && !alpha_to_coverage
+                                    && colors.iter().all(|c| c.blend.is_none())
+                                    && depth.as_ref().is_none_or(|d| {
+                                        d.state.stencil.is_none()
+                                            && !(d.state.depth_write
+                                                && d.state.depth_compare == p::Compare::NotEqual)
+                                    })
+                                    && [
+                                        Some(vertex_shader),
+                                        hull_shader,
+                                        domain_shader,
+                                        geometry_shader,
+                                        pixel_shader,
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .all(|shader| !shader.reflection().writes_uav());
+                                match indirect_bounds(
+                                    env,
+                                    snapshot,
+                                    &fetches,
+                                    index_extent,
+                                    instance_invariant,
+                                )? {
+                                    Some(limits) => limits,
+                                    None => {
+                                        needs_indirect_readback = Some(arguments.clone());
+                                        (0, 0)
+                                    }
+                                }
+                            };
+                            (
+                                0,
+                                vertices,
+                                0,
+                                0,
+                                instances,
+                                Some((arguments.range.start / 4) as u32),
+                            )
+                        }
+                    };
+                if needs_indirect_readback.is_some() {
+                    None
                 } else {
-                    wgsl::emit_variant(shader.module(), &input.variant, None, options)
+                    let assembly = expand::Assembly {
+                        count_statistics: statistics_active,
+                        predicate: bound_predicate.as_ref().map(|_| !predicate_value),
+                        indirect: indirect.is_some(),
+                        index: index.as_ref().map(|(_, format)| expand::IndexInput {
+                            wide: *format == IndexFormat::U32,
+                        }),
+                        step,
+                        flip_winding,
+                    };
+                    let primitives_per_instance = assembly.primitives(
+                        count,
+                        tessellation.map_or(input_vertices, |layout| layout.input_points),
+                    );
+                    let primitives = primitives_per_instance
+                        .checked_mul(instance_count)
+                        .ok_or(Error::InvalidArgument)?;
+                    if primitives == 0 {
+                        return Ok(());
+                    }
+                    let parameters = DrawParameters {
+                        first,
+                        base_vertex: base_vertex as u32,
+                        first_instance,
+                        primitives: primitives_per_instance,
+                        index_offset,
+                        count,
+                        argument_word: indirect.unwrap_or_default(),
+                        instances: instance_count,
+                    };
+                    let mut stage_input = |shader: Option<&crate::d3d11::desc::Shader>, stage| {
+                        shader
+                            .map(|shader| {
+                                let reflection = shader.reflection();
+                                let views = ShaderViews::new(env, snapshot, stage, reflection)?;
+                                views.writes(env, &mut writes);
+                                Ok::<_, Error>(StageInput {
+                                    shader: ShaderIdentity::new(snapshot, stage, shader),
+                                    variant: Variant::select(
+                                        reflection,
+                                        &DrawFacts {
+                                            storage_formats: &views.options.storage_formats,
+                                            ..facts
+                                        },
+                                        caps,
+                                    ),
+                                    options: StageOptions {
+                                        sampling: Sampling::new(env, snapshot, stage, reflection),
+                                        views: views.options,
+                                        ..Default::default()
+                                    },
+                                })
+                            })
+                            .transpose()
+                    };
+                    let key = ExpansionKey {
+                        vertex: vertex_input.take().unwrap(),
+                        geometry: stage_input(geometry_shader, Stage::Geometry)?,
+                        hull: stage_input(hull_shader, Stage::Hull)?,
+                        domain: stage_input(domain_shader, Stage::Domain)?,
+                        fetches: fetches.iter().map(|fetch| fetch.layout).collect(),
+                        assembly,
+                        tessellation,
+                        topology: input_topology,
+                        input_vertices,
+                        raster: raster_stream.map(|stream| RasterKey {
+                            bins: raster_bins
+                                .iter()
+                                .map(|(bin, _, _)| {
+                                    Variant::select(
+                                        producer,
+                                        &DrawFacts { bin: *bin, ..facts },
+                                        caps,
+                                    )
+                                })
+                                .collect(),
+                            fragment: fragment_identity.clone(),
+                            stream,
+                            cull: match raster.CullMode {
+                                1 => expand::Cull::None,
+                                2 => expand::Cull::Front,
+                                3 => expand::Cull::Back,
+                                _ => unreachable!(),
+                            },
+                            front_ccw: raster.FrontCounterClockwise != 0,
+                            depth_clip: raster.DepthClipEnable != 0,
+                        }),
+                        stream_shader: geometry,
+                        stream_output,
+                        stream_statistics: counted_streams,
+                    };
+                    let programs = cached(&mut cache.expansion, key, execution, |key| {
+                        let vertex = key.vertex.expansion(vertex_shader);
+                        let hs;
+                        let ds;
+                        let source = if let Some(layout) = key.tessellation {
+                            hs = key.hull.as_ref().unwrap().expansion(hull_shader.unwrap());
+                            ds = key
+                                .domain
+                                .as_ref()
+                                .unwrap()
+                                .expansion(domain_shader.unwrap());
+                            expand::Source::Tessellated {
+                                vertex,
+                                hull: &hs,
+                                domain: &ds,
+                                fetches: &key.fetches,
+                                assembly: key.assembly,
+                                layout,
+                            }
+                        } else {
+                            expand::Source::InputAssembler {
+                                shader: vertex,
+                                fetches: &key.fetches,
+                                assembly: key.assembly,
+                            }
+                        };
+                        let bins: Vec<_> =
+                            key.raster.iter().flat_map(|raster| &raster.bins).collect();
+                        expand::Plan {
+                            source,
+                            topology: key.topology,
+                            input_vertices: key.input_vertices,
+                            geometry: key
+                                .geometry
+                                .as_ref()
+                                .zip(geometry_shader)
+                                .map(|(input, shader)| input.expansion(shader)),
+                            raster: key.raster.as_ref().map(|raster| expand::Raster {
+                                bins: &bins,
+                                fragment: pixel_reflection.map(|(_, reflection)| reflection),
+                                stream: raster.stream,
+                                cull: raster.cull,
+                                front_ccw: raster.front_ccw,
+                                depth_clip: raster.depth_clip,
+                            }),
+                            stream_output: &key.stream_output,
+                            stream_statistics: key.stream_statistics,
+                        }
+                        .emit()
+                        .map(std::rc::Rc::new)
+                        .map_err(shader_error)
+                    })?;
+                    Some((programs, primitives, parameters))
                 }
-                .map_err(shader_error)?;
-                Translated::new(code, adv_gpu::shader::Stage::Fragment).map(std::rc::Rc::new)
-            })?;
-            (
-                Some(translated.shader.clone()),
-                Some(translated),
-                inexact_sample_mask,
-            )
-        } else if metal_mask != u32::MAX {
-            // Depth-only draws still need a mask output. An empty mask also
-            // suppresses the guest shader's side effects.
-            let shader = cached(&mut cache.masks, metal_mask, execution, |mask| {
-                let source = format!(
-                    "@fragment fn fragment_main() -> @builtin(sample_mask) u32 {{ return {mask}u; }}"
-                );
-                let id = xxhash_rust::xxh3::xxh3_64(source.as_bytes());
-                Ok(Arc::new(ModernShader::wgsl(
-                    id,
-                    &source,
-                    "fragment_main",
-                    adv_gpu::shader::Stage::Fragment,
-                )?))
-            })?;
-            (Some(shader), None, false)
-        } else {
-            (None, None, false)
+            } else {
+                None
+            };
+            if needs_indirect_readback.is_some() {
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    captures,
+                    fetches,
+                    false,
+                    false,
+                    None,
+                    needs_indirect_readback,
+                )
+            } else {
+                let (pixel, pixel_code, inexact_sample_mask) = if let Some(shader) =
+                    pixel_shader.filter(|_| metal_mask & active_samples != 0)
+                {
+                    let views = ShaderViews::new(env, snapshot, Stage::Pixel, shader.reflection())?;
+                    views.writes(env, &mut writes);
+                    let variant = Variant::select(
+                        shader.reflection(),
+                        &DrawFacts {
+                            storage_formats: &views.options.storage_formats,
+                            ..facts
+                        },
+                        caps,
+                    );
+                    let reflection = shader.reflection();
+                    let writes_uav = reflection.writes.keys().any(|&(register, slot)| {
+                        register == Register::UnorderedAccessView
+                            && slot.is_none_or(|s| {
+                                s >= 64 || views.options.unbound_uavs & (1u64 << s) == 0
+                            })
+                    });
+                    let inexact_sample_mask = metal_mask != u32::MAX
+                        && (variant.early_tests() && depth.is_some()
+                            || samples > 1 && {
+                                let reads_coverage = reflection
+                                    .reads
+                                    .contains_key(&(Register::InputCoverageMask, Some(0)));
+                                writes_uav
+                                    || reads_coverage
+                                        && (metal_mask & active_samples).count_ones() > 1
+                            });
+                    let key = FragmentKey {
+                        input: StageInput {
+                            shader: fragment_identity.clone().unwrap(),
+                            variant,
+                            options: StageOptions {
+                                raster_samples: samples,
+                                raster_sample_mask: metal_mask,
+                                alpha_targets,
+                                image_atomics: true,
+                                sampling: Sampling::new(env, snapshot, Stage::Pixel, reflection),
+                                views: views.options,
+                            },
+                        },
+                        expanded: expanded.as_ref().map(|(programs, ..)| {
+                            (
+                                ShaderIdentity::new(snapshot, producer_stage, producer_shader),
+                                programs.fragment_layout(),
+                            )
+                        }),
+                    };
+                    let translated = cached(&mut cache.fragment, key, execution, |key| {
+                        let input = &key.input;
+                        let options = input.options.wgsl();
+                        let code = if let Some((programs, ..)) = &expanded {
+                            programs.fragment_code(
+                                shader.module(),
+                                &input.variant,
+                                producer,
+                                options,
+                            )
+                        } else {
+                            wgsl::emit_variant(shader.module(), &input.variant, None, options)
+                        }
+                        .map_err(shader_error)?;
+                        Translated::new(code, adv_gpu::shader::Stage::Fragment)
+                            .map(std::rc::Rc::new)
+                    })?;
+                    (
+                        Some(translated.shader.clone()),
+                        Some(translated),
+                        inexact_sample_mask,
+                    )
+                } else if metal_mask != u32::MAX {
+                    // Depth-only draws still need a mask output. An empty mask also
+                    // suppresses the guest shader's side effects.
+                    let shader = cached(&mut cache.masks, metal_mask, execution, |mask| {
+                        let source = format!(
+                            "@fragment fn fragment_main() -> @builtin(sample_mask) u32 {{ return {mask}u; }}"
+                        );
+                        let id = xxhash_rust::xxh3::xxh3_64(source.as_bytes());
+                        Ok(Arc::new(ModernShader::wgsl(
+                            id,
+                            &source,
+                            "fragment_main",
+                            adv_gpu::shader::Stage::Fragment,
+                        )?))
+                    })?;
+                    (Some(shader), None, false)
+                } else {
+                    (None, None, false)
+                };
+                let mut vertex_code = None;
+                let mut vertex_reflection = None;
+                let mut geometry_reflection = None;
+                let mut hull_reflection = None;
+                let mut domain_reflection = None;
+                let mut placement = None;
+                let vertex = if let Some((programs, ..)) = &expanded {
+                    vertex_reflection = Some(vertex_shader.reflection_handle());
+                    geometry_reflection =
+                        geometry_shader.map(crate::d3d11::desc::Shader::reflection_handle);
+                    if programs.tessellation_stages().is_some() {
+                        hull_reflection = Some(hull_shader.unwrap().reflection_handle());
+                        domain_reflection = Some(domain_shader.unwrap().reflection_handle());
+                    }
+                    None
+                } else {
+                    let key = VertexKey {
+                        input: vertex_input.unwrap(),
+                        fragment: fragment_identity,
+                        fetches: fetches.iter().map(|fetch| fetch.layout).collect(),
+                        start: args.start(indexed),
+                    };
+                    let translated = cached(&mut cache.vertex, key, execution, |key| {
+                        let code = pulled::vertex(
+                            vertex_shader.module(),
+                            &key.input.variant,
+                            pixel_reflection.map(|(_, reflection)| reflection),
+                            key.input.options.wgsl(),
+                            &key.fetches,
+                            key.start,
+                        )
+                        .map_err(shader_error)?;
+                        Translated::new(code, adv_gpu::shader::Stage::Vertex).map(std::rc::Rc::new)
+                    })?;
+                    if execution.recording.observes()
+                        && vertex_shader.specialization.is_none()
+                        && let DrawRange::Direct { instances, .. } = &args
+                        && instances.len() == 1
+                        && let Some(vertices) = vertices.clone()
+                        && vertices.len() <= Placement::VERTICES
+                        && let Some(program) = vertex_shader.placement(false)
+                    {
+                        let sampled = pixel_shader
+                            .map(|shader| sampled_targets(env, snapshot, vertex_shader, shader))
+                            .unwrap_or_default();
+                        let varyings = (!sampled.is_empty())
+                            .then(|| vertex_shader.placement(true).cloned())
+                            .flatten();
+                        placement = Some(Placement {
+                            sampled,
+                            varyings,
+                            program: program.clone(),
+                            vertices,
+                            instance: instances.start,
+                            fetches: fetches.iter().copied().collect(),
+                            constants: (translated.code.locations.iter())
+                                .filter(|location| location.register == Register::ConstantBuffer)
+                                .map(|location| (location.slot, location.binding))
+                                .collect(),
+                        });
+                    }
+                    let shader = translated.shader.clone();
+                    vertex_code = Some(translated);
+                    Some(shader)
+                };
+                (
+                    vertex,
+                    pixel,
+                    vertex_code,
+                    pixel_code,
+                    vertex_reflection,
+                    geometry_reflection,
+                    hull_reflection,
+                    domain_reflection,
+                    expanded,
+                    captures,
+                    fetches,
+                    alpha_to_coverage && metal_mask & active_samples != 0,
+                    inexact_sample_mask,
+                    placement,
+                    None,
+                )
+            }
         };
-        let vertex_code;
-        let vertex_reflection;
-        let geometry_reflection;
-        let hull_reflection;
-        let domain_reflection;
+        if let Some(arguments) = needs_indirect_readback {
+            let direct = read_indirect_draw(env, &arguments, indexed)?;
+            return render(env, indexed, direct);
+        }
         let mut tessellation_bindings = None;
-        let mut placement = None;
-        let (vertex, vertex_slots, gs_slots) = if let Some((programs, ..)) = &expanded {
-            vertex_reflection = vertex_shader.reflection_handle();
-            geometry_reflection =
-                geometry_shader.map(crate::d3d11::desc::Shader::reflection_handle);
+        let (vertex_slots, gs_slots) = if let Some((programs, ..)) = &expanded {
             let vertex_source = if let Some((vertex, hull)) = programs.tessellation_stages() {
-                hull_reflection = hull_shader.unwrap().reflection_handle();
-                domain_reflection = domain_shader.unwrap().reflection_handle();
                 tessellation_bindings = Some((
                     (
-                        &*hull_reflection,
+                        hull_reflection.as_deref().unwrap(),
                         hull.bindings.as_slice(),
                         hull.counters.as_slice(),
                     ),
                     (
-                        &*domain_reflection,
+                        domain_reflection.as_deref().unwrap(),
                         programs.source.bindings.as_slice(),
                         programs.source.counters.as_slice(),
                     ),
@@ -2324,9 +2597,8 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
                 &programs.source
             };
             (
-                None,
                 (
-                    &*vertex_reflection,
+                    vertex_reflection.as_deref().unwrap(),
                     vertex_source.bindings.as_slice(),
                     vertex_source.counters.as_slice(),
                 ),
@@ -2339,69 +2611,10 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
                 }),
             )
         } else {
-            let key = VertexKey {
-                input: vertex_input.unwrap(),
-                fragment: fragment_identity,
-                fetches: fetches.iter().map(|fetch| fetch.layout).collect(),
-                start: args.start(indexed),
-            };
-            vertex_code = cached(&mut cache.vertex, key, execution, |key| {
-                let code = pulled::vertex(
-                    vertex_shader.module(),
-                    &key.input.variant,
-                    pixel_reflection.map(|(_, reflection)| reflection),
-                    key.input.options.wgsl(),
-                    &key.fetches,
-                    key.start,
-                )
-                .map_err(shader_error)?;
-                Translated::new(code, adv_gpu::shader::Stage::Vertex).map(std::rc::Rc::new)
-            })?;
-            if execution.recording.observes()
-                && vertex_shader.specialization.is_none()
-                && let DrawRange::Direct { instances, .. } = &args
-                && instances.len() == 1
-                && let Some(vertices) = vertices.clone()
-                && vertices.len() <= Placement::VERTICES
-                && let Some(program) = vertex_shader.placement(false)
-            {
-                let sampled = pixel_shader
-                    .map(|shader| sampled_targets(env, &snapshot, vertex_shader, shader))
-                    .unwrap_or_default();
-                let varyings = (!sampled.is_empty())
-                    .then(|| vertex_shader.placement(true).cloned())
-                    .flatten();
-                placement = Some(Placement {
-                    sampled,
-                    varyings,
-                    program: program.clone(),
-                    vertices,
-                    instance: instances.start,
-                    fetches: fetches.iter().copied().collect(),
-                    constants: (vertex_code.code.locations.iter())
-                        .filter(|location| location.register == Register::ConstantBuffer)
-                        .map(|location| (location.slot, location.binding))
-                        .collect(),
-                });
-            }
-            (
-                Some(vertex_code.shader.clone()),
-                bindings(&vertex_code.code),
-                None,
-            )
+            (bindings(&vertex_code.as_ref().unwrap().code), None)
         };
-        drop(cache);
-        let mut bind = |stage, layout| {
-            slots_for(
-                env,
-                &snapshot,
-                stage,
-                layout,
-                &mut reads,
-                &mut writes,
-                &mut captured,
-            )
-        };
+        let mut bind =
+            |stage, layout| slots_for(env, stage, layout, &mut reads, &mut writes, &mut captured);
         let vertex_bindings = bind(Stage::Vertex, vertex_slots)?;
         let geometry_bindings = gs_slots
             .map(|layout| bind(Stage::Geometry, layout))
@@ -2428,7 +2641,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             expanded,
             captures,
             fetches,
-            alpha_to_coverage && metal_mask & active_samples != 0,
+            alpha_to_coverage,
             inexact_sample_mask,
             placement,
         )
@@ -2449,7 +2662,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
         if vertex_bindings.storage.get(slot).is_some() {
             continue;
         }
-        let pointer = snapshot.ia.vertices[stream].buffer;
+        let pointer = stream_buffers[stream];
         let window = capture_buffer(
             env,
             pointer,
@@ -2567,53 +2780,50 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             queries::record_statistics(env, counters, None)?;
         }
     }
-    let make_draw = |vertex, viewport, bounds: Rect, occlusion| ModernDraw {
-        state_ids: [
-            layout,
-            snapshot.rs.state,
-            snapshot.om.blend,
-            snapshot.om.depth_stencil,
-        ]
-        .map(u64::from),
-        vertex,
-        fragment: pixel_shader.clone(),
-        colors: colors.iter().cloned().collect(),
-        color_slots: Some(color_slots),
-        depth: depth.clone(),
-        samples,
-        sample_mask,
-        inexact_sample_mask,
-        alpha_to_coverage,
-        primitive: p::Primitive {
-            topology,
-            cull: match raster.CullMode {
-                1 => p::Cull::None,
-                2 => p::Cull::Front,
-                3 => p::Cull::Back,
-                _ => unreachable!(),
-            },
-            front_ccw: raster.FrontCounterClockwise != 0,
-            wireframe: raster.FillMode == 2,
-            unclipped_depth: raster.DepthClipEnable == 0,
+    let state_ids = [layout, rs_state, om_blend, om_depth_stencil].map(u64::from);
+    let primitive = p::Primitive {
+        topology,
+        cull: match raster.CullMode {
+            1 => p::Cull::None,
+            2 => p::Cull::Front,
+            3 => p::Cull::Back,
+            _ => unreachable!(),
         },
-        area: extent.into(),
-        viewport,
-        scissor: bounds.into(),
-        stencil_reference: snapshot.om.stencil_reference,
-        blend_constant: snapshot.om.blend_factor,
-        depth_bias: [
-            raster.DepthBias as f32,
-            raster.SlopeScaledDepthBias,
-            raster.DepthBiasClamp,
-        ],
-        arguments: gated_args
-            .clone()
-            .map_or_else(|| native_args.clone(), DrawArguments::Indirect),
-        index: index.clone(),
-        occlusion,
-        predicate: None,
+        front_ccw: raster.FrontCounterClockwise != 0,
+        wireframe: raster.FillMode == 2,
+        unclipped_depth: raster.DepthClipEnable == 0,
     };
+    let depth_bias = [
+        raster.DepthBias as f32,
+        raster.SlopeScaledDepthBias,
+        raster.DepthBiasClamp,
+    ];
     let command = if let Some((programs, primitives, parameters)) = expansion {
+        let make_draw = |vertex, viewport, bounds: Rect, occlusion| ModernDraw {
+            state_ids,
+            vertex,
+            fragment: pixel_shader.clone(),
+            colors: colors.iter().cloned().collect(),
+            color_slots: Some(color_slots),
+            depth: depth.clone(),
+            samples,
+            sample_mask,
+            inexact_sample_mask,
+            alpha_to_coverage,
+            primitive,
+            area: extent.into(),
+            viewport,
+            scissor: bounds.into(),
+            stencil_reference: om_stencil_reference,
+            blend_constant: om_blend_factor,
+            depth_bias,
+            arguments: gated_args
+                .clone()
+                .map_or_else(|| native_args.clone(), DrawArguments::Indirect),
+            index: index.clone(),
+            occlusion,
+            predicate: None,
+        };
         let mut bins = Vec::new();
         for (i, (bin, viewport, bounds)) in raster_bins.into_iter().enumerate() {
             let (occlusion, statistics) = if i == 0 {
@@ -2624,6 +2834,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             let mut draw = make_draw(programs.vertex_shader(i)?, viewport, bounds, occlusion);
             if layer_count > 1 {
                 let layer = u32::from(bin.first_layer);
+                let snapshot = context::groups(env)?;
                 for (slot, color) in (0..RENDER_TARGETS)
                     .filter_map(|slot| snapshot.view(ViewSlot::rtv(slot).unwrap()))
                     .zip(&mut draw.colors)
@@ -2675,13 +2886,31 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             .parameters(indexed)
             .upload(&execution(env.ext)?.gpu, &fetches)?;
         expand::bind_draw_state(&mut vertex_bindings, state);
+        let (_, viewport, bounds) = raster_bins[0];
         Command::Draw(Box::new(crate::d3d11::recording::Draw {
-            draw: make_draw(
-                vertex_shader.unwrap(),
-                raster_bins[0].1,
-                raster_bins[0].2,
+            draw: ModernDraw {
+                state_ids,
+                vertex: vertex_shader.unwrap(),
+                fragment: pixel_shader,
+                colors: colors.into_iter().collect(),
+                color_slots: Some(color_slots),
+                depth,
+                samples,
+                sample_mask,
+                inexact_sample_mask,
+                alpha_to_coverage,
+                primitive,
+                area: extent.into(),
+                viewport,
+                scissor: bounds.into(),
+                stencil_reference: om_stencil_reference,
+                blend_constant: om_blend_factor,
+                depth_bias,
+                arguments: gated_args.map_or(native_args, DrawArguments::Indirect),
+                index,
                 occlusion,
-            ),
+                predicate: None,
+            },
             vertex: vertex_bindings,
             fragment: fragment_bindings,
             statistics,
@@ -2799,6 +3028,7 @@ fn read_indirect_draw(
         offset: 0,
     })?;
     exec.gpu.completion()?.recv().map_err(|_| Error::Device)?;
+    exec.complete_queued_queries();
     #[cfg(feature = "d3d9-counters")]
     exec.recording
         .count_indirect_readback(arguments.range.end - arguments.range.start);
@@ -2919,62 +3149,66 @@ fn compute(
     if null_device(env)? {
         return Ok(());
     }
-    let snapshot = context::groups(env)?.clone();
-    let Some(shader) = bound_shader(env, &snapshot, Stage::Compute) else {
-        return Ok(());
-    };
-    let views = ShaderViews::new(env, &snapshot, Stage::Compute, shader.reflection())?;
-    let mut writes = Vec::new();
-    views.writes(env, &mut writes);
-    let gpu_execution = env
-        .ext
-        .get::<State>()
-        .execution
-        .as_ref()
-        .ok_or(Error::Device)?;
-    let facts = DrawFacts {
-        storage_formats: &views.options.storage_formats,
-        ..Default::default()
-    };
-    let input = StageInput {
-        shader: ShaderIdentity::new(&snapshot, Stage::Compute, shader),
-        variant: Variant::select(
-            shader.reflection(),
-            &facts,
-            gpu_execution.gpu.device().caps(),
-        ),
-        options: StageOptions {
-            image_atomics: true,
-            sampling: Sampling::new(env, &snapshot, Stage::Compute, shader.reflection()),
-            views: views.options,
+    let mut writes = smallvec::SmallVec::<[(ResourceKey, bool); 4]>::new();
+    let (cached_entry, threads, predicate_ptr, predicate_value) = {
+        let snapshot = context::groups(env)?;
+        let Some(shader) = bound_shader(env, snapshot, Stage::Compute) else {
+            return Ok(());
+        };
+        let views = ShaderViews::new(env, snapshot, Stage::Compute, shader.reflection())?;
+        views.writes(env, &mut writes);
+        let gpu_execution = env
+            .ext
+            .get::<State>()
+            .execution
+            .as_ref()
+            .ok_or(Error::Device)?;
+        let facts = DrawFacts {
+            storage_formats: &views.options.storage_formats,
             ..Default::default()
-        },
+        };
+        let input = StageInput {
+            shader: ShaderIdentity::new(snapshot, Stage::Compute, shader),
+            variant: Variant::select(
+                shader.reflection(),
+                &facts,
+                gpu_execution.gpu.device().caps(),
+            ),
+            options: StageOptions {
+                image_atomics: true,
+                sampling: Sampling::new(env, snapshot, Stage::Compute, shader.reflection()),
+                views: views.options,
+                ..Default::default()
+            },
+        };
+        let threads = shader
+            .reflection()
+            .workgroup_size
+            .unwrap()
+            .into_iter()
+            .product::<u32>();
+        let cached_entry = cached(
+            &mut device_state(env)?.variants.borrow_mut().compute,
+            input,
+            gpu_execution,
+            |input| {
+                let code =
+                    wgsl::emit_variant(shader.module(), &input.variant, None, input.options.wgsl())
+                        .map_err(shader_error)?;
+                let stage = Translated::new(code, adv_gpu::shader::Stage::Compute)?;
+                let pipeline = Arc::new(gpu_execution.gpu.prepare_dispatch(stage.shader.clone())?);
+                Ok(std::rc::Rc::new((stage, pipeline)))
+            },
+        )?;
+        let (pred_ptr, pred_val) = (snapshot.predication.predicate, snapshot.predication.value);
+        (cached_entry, threads, pred_ptr, pred_val)
     };
-    let threads = shader
-        .reflection()
-        .workgroup_size
-        .unwrap()
-        .into_iter()
-        .product::<u32>();
-    let (code, pipeline) = &*cached(
-        &mut device_state(env)?.variants.borrow_mut().compute,
-        input,
-        gpu_execution,
-        |input| {
-            let code =
-                wgsl::emit_variant(shader.module(), &input.variant, None, input.options.wgsl())
-                    .map_err(shader_error)?;
-            let stage = Translated::new(code, adv_gpu::shader::Stage::Compute)?;
-            let pipeline = Arc::new(gpu_execution.gpu.prepare_dispatch(stage.shader.clone())?);
-            Ok(std::rc::Rc::new((stage, pipeline)))
-        },
-    )?;
-    let mut reads = Vec::new();
+    let (code, pipeline) = &*cached_entry;
+    let mut reads = smallvec::SmallVec::<[ResourceKey; 8]>::new();
     reads.extend(indirect_read);
     let mut retained_bytes = 0;
     let bindings = slots_for(
         env,
-        &snapshot,
         Stage::Compute,
         bindings(&code.code),
         &mut reads,
@@ -2982,7 +3216,7 @@ fn compute(
         &mut retained_bytes,
     )?;
     let mut arguments = arguments;
-    if let Some(buffer) = queries::predicate(env, snapshot.predication.predicate) {
+    if let Some(buffer) = queries::predicate(env, predicate_ptr) {
         let words = match arguments {
             DispatchArguments::Direct(groups) => queries::ArgumentWords::Direct(groups.to_vec()),
             DispatchArguments::Indirect(arguments) => queries::ArgumentWords::Indirect(arguments),
@@ -2990,7 +3224,7 @@ fn compute(
         arguments = DispatchArguments::Indirect(queries::gate_arguments(
             env.ext,
             &buffer,
-            snapshot.predication.value,
+            predicate_value,
             words,
             &reads,
         )?);
