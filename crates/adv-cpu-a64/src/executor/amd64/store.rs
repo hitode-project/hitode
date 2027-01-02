@@ -29,7 +29,8 @@ use adv_cpu_core::{
     amd64::{Amd64State, LegacyValue, SimdValue, SparseMemory, Tier0},
     fault_recovery,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 use std::ops::Range;
 
 mod links;
@@ -44,10 +45,42 @@ type Origin = (u64, usize);
 const VENEER_WORDS: usize = 3;
 const VENEER_SLOTS: usize = 256;
 const VENEER_SLAB_BYTES: usize = VENEER_SLOTS * VENEER_WORDS * 4;
-/// Cap on cumulative hot-section bytes compacted into `ArenaKind::Hot` since
-/// the last cache clear so steady-state hot working sets pack into at most two
-/// 512 KiB sub-arenas (64 × 16 KiB pages, within Apple Silicon L1 iTLB).
+/// Cap on cumulative hot-section bytes compacted into `ArenaKind::Hot` per
+/// epoch so steady-state hot working sets pack into at most two 512 KiB
+/// sub-arenas (64 × 16 KiB pages, within Apple Silicon L1 iTLB).
 const COMPACT_BUDGET: usize = 1 << 20;
+/// Minimum free veneer slots reserved in any chunk before allowing cross-domain
+/// hot compaction into the current domain's `hot_arena`.
+const VENEER_RESERVE: usize = 64;
+/// Sample working-set heat every `HEAT_SAMPLE_STRIDE` normal serial exits.
+const HEAT_SAMPLE_STRIDE: u32 = 4;
+/// Heat samples required before seeding a unit for `hot_arena` compaction.
+const COMPACT_HEAT: u8 = 3;
+/// Maximum units compacted in one synchronous DFS trace batch (`write_batch` +
+/// single `cache.sync`).
+const MAX_COMPACT_BATCH: usize = 24;
+/// Maximum DFS call/jump depth when packing a hot seed and its callees.
+const MAX_COMPACT_DEPTH: u8 = 6;
+/// Maximum direct children enqueued per compacted unit.
+const MAX_COMPACT_CHILDREN: usize = 4;
+/// Maximum pending seeds buffered in `compact_queue`.
+const MAX_COMPACT_QUEUE: usize = 256;
+/// Cold sample threshold before considering a scene-transition epoch rotation.
+const ROTATE_COLD_SAMPLES: u16 = 128;
+/// Cap on epoch rotations per 128 MiB branch domain.
+const MAX_ROTATIONS_PER_DOMAIN: u8 = 6;
+/// Sentinel `compact_epoch` for entries excluded from compaction.
+const COMPACT_EXCLUDED: u16 = u16::MAX;
+
+#[inline]
+const fn next_compact_epoch(epoch: u16) -> u16 {
+    let next = epoch.wrapping_add(1);
+    if next == 0 || next == COMPACT_EXCLUDED {
+        1
+    } else {
+        next
+    }
+}
 
 /// One independently reusable range. An older body can still be linked
 /// after a checked rebuild, so record every placement, not just the last.
@@ -77,21 +110,25 @@ impl Chunk {
         *next += VENEER_WORDS * 4;
         Some(at)
     }
+
+    pub(super) fn free_veneers(&self) -> usize {
+        match self.veneers {
+            Some((next, end)) => end.saturating_sub(next) / (VENEER_WORDS * 4),
+            None => VENEER_SLOTS,
+        }
+    }
 }
+
+type Runs = Box<[(u64, usize)]>;
 
 enum Promotion {
     MonoSha256,
     None,
     Discover,
-    Counting {
-        heat: Heat,
-        insns: Vec<Instruction>,
-    },
-    Pending(u64, Box<[(u64, usize)]>),
-    /// Hot-working-set compaction of an identical Tier-1 trace into `ArenaKind::Hot`.
-    Compacting(u64, Box<[(u64, usize)]>),
+    Counting(Box<(Heat, Vec<Instruction>)>),
+    Pending(Box<(u64, Runs)>),
     /// Runs in execution order, frozen for checked and bounded rebuilds.
-    Stitched(Box<[(u64, usize)]>),
+    Stitched(Box<Runs>),
 }
 
 struct Region {
@@ -115,30 +152,63 @@ struct Entry {
     counter: usize,
     body: usize,
     /// Backedges which wait for the region. One from another entry makes this
-    /// entry its dependent, so its source cannot retire first.
-    back: Vec<Patch>,
+    /// entry its dependent, so its source cannot retire first. Boxed because
+    /// >99% of entries are not loop heads.
+    #[allow(clippy::box_collection)]
+    back: Option<Box<Vec<Patch>>>,
     region: Option<Box<Region>>,
     promotion: Promotion,
     /// Index into the kernels of the chunk containing the Tier 1 body.
-    kernel: Option<usize>,
+    kernel: Option<u32>,
     count: u64,
     /// Guest IP of the final instruction (used to preserve loop-discovery
     /// `latch` metadata if this entry is compacted into `ArenaKind::Hot`).
     tail_ip: u64,
+    /// Until the owner asks for this entry, its bytes count against prewarming.
+    ahead: u32,
     /// Bitmask of guest GPRs (`0..16`, bit 4 = `RSP`) guarded at the entry.
     entry_guarded_regs: u16,
+    /// Epoch in which this entry was placed in `ArenaKind::Hot` (`0` = cold,
+    /// `COMPACT_EXCLUDED` = excluded from compaction).
+    compact_epoch: u16,
     guards: tier1::GuardPolicy,
+    /// Saturating working-set heat sample counter for active `hot_arena` compaction.
+    hot_hits: u8,
     can_discover: bool,
     sampled: bool,
-    /// True once placed into `CodeCache`'s dedicated `ArenaKind::Hot` sub-arena
-    /// (or excluded from compaction), preventing redundant re-compaction.
-    compacted: bool,
     /// True once a caller linked a dead-flag-eliding fast branch directly to
     /// this entry; an entry guard failure must rebuild and execute this entry
     /// so its flag-killing prefix runs before returning to the owner.
     fast_flag_entry: bool,
-    /// Until the owner asks for this entry, its bytes count against prewarming.
-    ahead: u32,
+}
+
+impl Entry {
+    #[inline]
+    pub(super) fn back_slice(&self) -> &[Patch] {
+        self.back.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(super) fn has_back(&self) -> bool {
+        self.back.as_deref().is_some_and(|v| !v.is_empty())
+    }
+
+    #[inline]
+    pub(super) fn push_back(&mut self, patch: Patch) {
+        self.back
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(patch);
+    }
+
+    #[inline]
+    pub(super) fn take_back(&mut self) -> Vec<Patch> {
+        self.back.take().map_or_else(Vec::new, |b| *b)
+    }
+
+    #[inline]
+    pub(super) fn is_compacted(&self, epoch: u16) -> bool {
+        self.compact_epoch == epoch
+    }
 }
 
 fn code_pages(insns: &[Instruction]) -> impl Iterator<Item = u64> {
@@ -468,12 +538,18 @@ pub(super) enum Run {
     Replay,
 }
 
-#[derive(Default)]
 pub(super) struct Store {
     cache: Option<CodeCache>,
     compiler: Option<Compiler64>,
     pub async_tier2_compilations: u64,
     compacted_bytes: usize,
+    compact_epoch: u16,
+    compact_domain: usize,
+    compact_rotations: u8,
+    heat_ticks: u32,
+    cold_sample_hits: u16,
+    hot_sample_hits: u16,
+    compact_queue: VecDeque<u64>,
     pool: Option<Pool>,
     pub offloaded_loop_runs: u64,
     pub offloaded_iterations: u64,
@@ -483,6 +559,7 @@ pub(super) struct Store {
     sample_offset: u64,
     pub ssa_recoveries: u64,
     pub features: Option<HostFeatures>,
+    cached_features: HostFeatures,
     values: FxHashMap<u64, SimdValue>,
     legacy: FxHashMap<u64, LegacyValue>,
     unavailable: bool,
@@ -509,6 +586,70 @@ pub(super) struct Store {
     pub faults: usize,
     #[cfg(test)]
     pub rep_blocks: u64,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            cache: None,
+            compiler: None,
+            async_tier2_compilations: 0,
+            compacted_bytes: 0,
+            compact_epoch: 1,
+            compact_domain: 0,
+            compact_rotations: 0,
+            heat_ticks: 0,
+            cold_sample_hits: 0,
+            hot_sample_hits: 0,
+            compact_queue: VecDeque::new(),
+            pool: None,
+            offloaded_loop_runs: 0,
+            offloaded_iterations: 0,
+            charged: 0,
+            counts: LoopCounts::default(),
+            sample_offset: 0,
+            ssa_recoveries: 0,
+            features: None,
+            cached_features: HostFeatures::get(),
+            values: FxHashMap::default(),
+            legacy: FxHashMap::default(),
+            unavailable: false,
+            identity: (0, 0),
+            mapping_unlock_generation: 0,
+            entries: FxHashMap::default(),
+            chunks: Vec::new(),
+            pages: FxHashMap::default(),
+            edges: Edges::default(),
+            prefixes: FxHashMap::default(),
+            redirects: Redirects::default(),
+            counters: Vec::new(),
+            free_counters: Vec::new(),
+            ibt: Ibt::default(),
+            fibers: Vec::new(),
+            current: 0,
+            warm: warm::Warm::default(),
+            completed: false,
+            paused: false,
+            pause_budget: 0,
+            #[cfg(test)]
+            exact_values: 0,
+            #[cfg(test)]
+            faults: 0,
+            #[cfg(test)]
+            rep_blocks: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Dispatch {
+    entry_pc: usize,
+    body: usize,
+    counter: usize,
+    has_enter: bool,
+    ordinary: bool,
+    promotable: bool,
+    mono_sha256: bool,
 }
 
 /// Linked code sees only the runtime prefix. Its loop helper borrows
@@ -571,6 +712,11 @@ impl Store {
             })
     }
 
+    #[inline]
+    fn host_features(&self) -> HostFeatures {
+        self.features.unwrap_or(self.cached_features)
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.pages.clear();
@@ -582,6 +728,13 @@ impl Store {
         self.chunks.clear();
         self.redirects.clear_originals();
         self.compacted_bytes = 0;
+        self.compact_epoch = 1;
+        self.compact_domain = 0;
+        self.compact_rotations = 0;
+        self.heat_ticks = 0;
+        self.cold_sample_hits = 0;
+        self.hot_sample_hits = 0;
+        self.compact_queue.clear();
         self.warm.reset();
         self.reset_links();
         if let Some(cache) = &mut self.cache {
@@ -664,13 +817,13 @@ impl Store {
             if placed.get().born != born {
                 continue;
             }
-            let entry = placed.remove();
+            let mut entry = placed.remove();
             self.warm.release(entry.ahead);
             self.free_counters.push(entry.counter);
             self.edges
                 .dependents(&self.entries, (rip, entry.born), &mut stale);
             self.ibt.remove(rip);
-            retired.push((rip, entry.back));
+            retired.push((rip, entry.take_back()));
         }
         if retired.is_empty() {
             return;
@@ -741,14 +894,14 @@ impl Store {
             };
             // A checked rebuild or a rollover can replace the entry even
             // without a guest code write.
-            let compact_only = match entry.promotion {
-                Promotion::Pending(ticket, _) if ticket == result.ticket => false,
-                Promotion::Compacting(ticket, _) if ticket == result.ticket => true,
-                _ => continue,
+            let Promotion::Pending(b) = &entry.promotion else {
+                continue;
             };
-            let bridge = (!compact_only
-                && result.ssa.as_ref().is_some_and(|s| s.linkable)
-                && !entry.back.is_empty()
+            if b.0 != result.ticket {
+                continue;
+            }
+            let bridge = (result.ssa.as_ref().is_some_and(|s| s.linkable)
+                && entry.has_back()
                 && entry.kernel.is_none()
                 && result.kernel.is_none()
                 && result.plan.is_none())
@@ -825,48 +978,6 @@ impl Store {
                 .push((result.rip, entry.born));
             let hot_bytes = result.unit.hot_end * 4;
             dirty = true;
-            if compact_only {
-                let previous = match std::mem::replace(&mut entry.promotion, Promotion::None) {
-                    Promotion::Compacting(_, runs) => runs,
-                    _ => unreachable!(),
-                };
-                entry.promotion = if !entry.back.is_empty() {
-                    Promotion::Discover
-                } else if previous.is_empty() {
-                    Promotion::None
-                } else {
-                    Promotion::Stitched(previous)
-                };
-                entry.entry_guarded_regs = result.unit.entry_guarded_regs;
-                entry.compacted = true;
-                self.compacted_bytes += hot_bytes;
-                if let Some(cold) = placed.cold {
-                    crate::jit_map::record64(
-                        root,
-                        &result.unit.words[..result.unit.hot_end],
-                        result.rip,
-                        result.count as u32,
-                        "a64-hot",
-                    );
-                    crate::jit_map::record64(
-                        cold,
-                        &result.unit.words[result.unit.hot_end..],
-                        result.rip,
-                        0,
-                        "a64-hot-cold",
-                    );
-                } else {
-                    crate::jit_map::record64(
-                        root,
-                        &result.unit.words,
-                        result.rip,
-                        result.count as u32,
-                        "a64-hot",
-                    );
-                }
-                self.compact_relink(result.rip, root, result.unit.entry, result.unit.links);
-                continue;
-            }
             let ssa = result.ssa.and_then(|ssa| {
                 let offset = cache.used();
                 let start = cache.append(&ssa.words)?;
@@ -884,12 +995,13 @@ impl Store {
             });
             if let Some(kernel) = result.kernel {
                 let kernels = &mut self.chunks[(entry.root - cache.base()) / CHUNK].kernels;
-                entry.kernel = Some(kernels.len());
+                entry.kernel = Some(kernels.len() as u32);
                 kernels.push(Box::new(kernel));
             }
             let owned = entry.kernel.is_some() || result.plan.is_some() || ssa.is_some();
             if ssa.is_none() {
-                entry.compacted = true;
+                entry.compact_epoch = self.compact_epoch;
+                entry.hot_hits = 0;
                 self.compacted_bytes += hot_bytes;
             }
             if let Some(cold) = placed.cold {
@@ -917,7 +1029,7 @@ impl Store {
                 );
             }
             if let Some(runs) = result.runs {
-                entry.promotion = Promotion::Stitched(runs);
+                entry.promotion = Promotion::Stitched(Box::new(runs));
                 self.prefixes.retain(|&(head, _), _| head != result.rip);
             } else {
                 entry.promotion = Promotion::None;
@@ -966,7 +1078,7 @@ impl Store {
         }
         if !discovering {
             let entry = self.entries.get_mut(&rip).unwrap();
-            for patch in std::mem::take(&mut entry.back) {
+            for patch in entry.take_back() {
                 self.edges.enter(cache, &mut self.chunks, rip, patch, body);
             }
         }
@@ -1018,7 +1130,7 @@ impl Store {
             }
         }
         let entry = self.entries.get_mut(&rip).unwrap();
-        for mut patch in std::mem::take(&mut entry.back) {
+        for mut patch in entry.take_back() {
             if patch.fast_flags {
                 let cold = patch.cold;
                 link(cache, &mut self.chunks, &mut patch, cold);
@@ -1221,7 +1333,7 @@ impl Store {
         if let Promotion::Stitched(runs) = &entry.promotion
             && !runs.is_empty()
         {
-            for &(start, len) in runs {
+            for &(start, len) in runs.iter() {
                 if insns.len() == count {
                     break;
                 }
@@ -1247,81 +1359,349 @@ impl Store {
         Some(insns)
     }
 
-    /// Submits an existing hot Tier-1 entry for identical-trace compaction into
-    /// `ArenaKind::Hot`.
-    fn submit_compact_target(&mut self, memory: &mut SparseMemory, rip: u64) {
-        if self
-            .compiler
-            .as_ref()
-            .is_none_or(|c| c.outstanding >= crate::policy::amd64::MAX_JOBS)
-        {
-            return;
-        }
-        let Some(entry) = self.entries.get(&rip) else {
+    fn sync_compact_domain(&mut self) {
+        let Some(cache) = self.cache.as_ref() else {
             return;
         };
-        let same_domain = self.cache.as_ref().is_some_and(|c| {
-            (entry.root - c.base()) / DOMAIN == c.used().saturating_sub(1) / DOMAIN
-        });
-        if entry.compacted
-            || !same_domain
-            || entry.sampled
+        let cur_domain = cache.used().saturating_sub(1) / DOMAIN;
+        if cur_domain != self.compact_domain {
+            self.compact_domain = cur_domain;
+            self.compact_rotations = 0;
+            self.compacted_bytes = 0;
+            self.compact_epoch = next_compact_epoch(self.compact_epoch);
+            self.cold_sample_hits = 0;
+            self.hot_sample_hits = 0;
+            self.compact_queue.clear();
+        }
+    }
+
+    /// Returns `true` when `rip` is an eligible Tier-1 entry that has not yet
+    /// been compacted in the current epoch and can be placed into the current
+    /// domain's `hot_arena` without risking veneer exhaustion.
+    fn can_compact_into_hot_arena(&self, rip: u64) -> bool {
+        let Some(cache) = self.cache.as_ref() else {
+            return false;
+        };
+        let Some(entry) = self.entries.get(&rip) else {
+            return false;
+        };
+        if entry.compact_epoch == self.compact_epoch
+            || entry.compact_epoch == COMPACT_EXCLUDED
+            || entry.ahead != 0
             || entry.region.is_some()
             || entry.kernel.is_some()
             || !matches!(entry.promotion, Promotion::None | Promotion::Stitched(_))
         {
+            return false;
+        }
+        let base = cache.base();
+        let cur_domain = cache.used().saturating_sub(1) / DOMAIN;
+        let entry_off = entry.root - base;
+        if entry_off / DOMAIN == cur_domain {
+            return true;
+        }
+        // Entry was placed in an earlier 128 MiB domain (e.g., during startup
+        // before crossing 128 MiB). Permit compacting it into the current
+        // domain's `hot_arena` only when veneer headroom is guaranteed.
+        let hot_chunk = cache
+            .split_arena_chunk(ArenaKind::Hot, CHUNK)
+            .unwrap_or(cache.used() / CHUNK);
+        if let Some(chunk) = self.chunks.get(hot_chunk)
+            && chunk.free_veneers() < VENEER_RESERVE
+        {
+            return false;
+        }
+        let hot_off = cache
+            .split_arena_chunk(ArenaKind::Hot, CHUNK)
+            .map_or(cache.used(), |idx| idx * CHUNK);
+        let mut cursor = self.edges.linked.walk(rip);
+        while let Some(patch) = self.edges.linked.next(&mut cursor) {
+            if !links::live(&self.entries, patch.source) || patch.veneer != 0 {
+                continue;
+            }
+            let caller_off = patch.at - base;
+            if caller_off.abs_diff(hot_off) + HOT_COLD_ARENA < DOMAIN {
+                continue;
+            }
+            let caller_chunk = caller_off / CHUNK;
+            if self
+                .chunks
+                .get(caller_chunk)
+                .is_none_or(|c| c.free_veneers() < VENEER_RESERVE)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn enqueue_compact_seed(&mut self, rip: u64) {
+        if self.compact_queue.len() >= MAX_COMPACT_QUEUE {
             return;
         }
-        let Some(insns) = self.decode_existing(memory, rip) else {
-            if let Some(entry) = self.entries.get_mut(&rip) {
-                entry.compacted = true;
+        if !self.compact_queue.contains(&rip) {
+            self.compact_queue.push_back(rip);
+        }
+    }
+
+    /// Lightweight working-set heat sampling at `Store::serial` exit boundaries.
+    /// Captures hot units even when execution exits frequently on host calls,
+    /// syscalls, or indirect dispatch before exhausting a full 64K fuel slice,
+    /// and rotates the `hot_arena` epoch on scene transitions.
+    fn sample_working_set(
+        &mut self,
+        memory: &mut SparseMemory,
+        entry_rip: u64,
+        exit_rip: u64,
+        ibt_miss: bool,
+    ) {
+        if self
+            .cache
+            .as_ref()
+            .is_none_or(|c| c.used() <= 2 * HOT_COLD_ARENA)
+        {
+            return;
+        }
+        self.sync_compact_domain();
+        let epoch = self.compact_epoch;
+        let under_budget = self.compacted_bytes < COMPACT_BUDGET;
+        let mut seeds = [0u64; 2];
+        let mut seed_len = 0usize;
+        let mut observe = |target: u64, weight: u8| {
+            let Some(entry) = self.entries.get_mut(&target) else {
+                return;
+            };
+            if entry.compact_epoch == epoch {
+                self.hot_sample_hits = self.hot_sample_hits.saturating_add(1);
+                return;
             }
+            if entry.compact_epoch == COMPACT_EXCLUDED
+                || entry.ahead != 0
+                || entry.region.is_some()
+                || entry.kernel.is_some()
+                || !matches!(entry.promotion, Promotion::None | Promotion::Stitched(_))
+            {
+                return;
+            }
+            self.cold_sample_hits = self.cold_sample_hits.saturating_add(1);
+            entry.hot_hits = entry.hot_hits.saturating_add(weight);
+            if under_budget && entry.hot_hits >= COMPACT_HEAT && seed_len < seeds.len() {
+                seeds[seed_len] = target;
+                seed_len += 1;
+            }
+        };
+        observe(entry_rip, 1 + u8::from(ibt_miss));
+        if exit_rip != entry_rip {
+            observe(exit_rip, 1);
+        }
+        for &seed in &seeds[..seed_len] {
+            self.enqueue_compact_seed(seed);
+        }
+        // Detect a scene transition once the current epoch's 1 MiB hot budget is
+        // full: if >= 50% of active samples fall outside the current epoch,
+        // rotate to a fresh <= 1 MiB `hot_arena` (bounded per domain).
+        if self.compacted_bytes >= COMPACT_BUDGET {
+            if self.cold_sample_hits >= ROTATE_COLD_SAMPLES
+                && self.cold_sample_hits >= self.hot_sample_hits
+                && self.compact_rotations < MAX_ROTATIONS_PER_DOMAIN
+            {
+                self.compact_epoch = next_compact_epoch(self.compact_epoch);
+                self.compacted_bytes = 0;
+                self.compact_rotations += 1;
+                self.cold_sample_hits = 0;
+                self.hot_sample_hits = 0;
+                self.compact_queue.clear();
+                if let Some(cache) = self.cache.as_mut() {
+                    cache.close_split_arena(ArenaKind::Hot);
+                }
+                self.enqueue_compact_seed(entry_rip);
+                if exit_rip != entry_rip {
+                    self.enqueue_compact_seed(exit_rip);
+                }
+            } else if self.cold_sample_hits.saturating_add(self.hot_sample_hits)
+                >= 2 * ROTATE_COLD_SAMPLES
+            {
+                self.cold_sample_hits >>= 1;
+                self.hot_sample_hits >>= 1;
+            }
+        }
+        if !self.compact_queue.is_empty() && self.compacted_bytes < COMPACT_BUDGET {
+            self.compact_batch(memory, MAX_COMPACT_BATCH);
+        }
+    }
+
+    /// Collects up to `MAX_COMPACT_CHILDREN` direct hot successor RIPs of `insns`
+    /// prioritized by call -> unconditional jump -> fallthrough -> executed Jcc.
+    fn hot_children(&self, rip: u64, insns: &[Instruction]) -> Vec<u64> {
+        let mut calls = Vec::new();
+        let mut jumps = Vec::new();
+        let mut branches = Vec::new();
+        let push_unique = |list: &mut Vec<u64>, target: u64| {
+            if target != rip && !list.contains(&target) {
+                list.push(target);
+            }
+        };
+        for insn in insns {
+            if insn.is_call_near() {
+                push_unique(&mut calls, insn.near_branch_target());
+            } else if insn.is_jmp_short_or_near() {
+                push_unique(&mut jumps, insn.near_branch_target());
+            } else if insn.is_jcc_short_or_near() {
+                let to = insn.near_branch_target();
+                if self.entries.get(&to).is_some_and(|e| {
+                    e.ahead == 0 && (self.counters[e.counter] > 0 || e.hot_hits > 0)
+                }) {
+                    push_unique(&mut branches, to);
+                }
+            }
+        }
+        if let Some(last) = insns.last()
+            && !matches!(last.mnemonic(), M::Jmp | M::Ret)
+        {
+            push_unique(&mut jumps, last.next_ip());
+        }
+        let mut out = Vec::with_capacity(MAX_COMPACT_CHILDREN);
+        for target in calls.into_iter().chain(jumps).chain(branches) {
+            if out.len() >= MAX_COMPACT_CHILDREN {
+                break;
+            }
+            if !out.contains(&target) && self.can_compact_into_hot_arena(target) {
+                out.push(target);
+            }
+        }
+        out
+    }
+
+    /// Compacts a hot seed and its DFS trace callees immediately in one batch.
+    fn compact_from_seed(&mut self, memory: &mut SparseMemory, seed: u64) {
+        self.sync_compact_domain();
+        if self.compacted_bytes >= COMPACT_BUDGET {
             return;
-        };
-        let exit_live = flags::exit_liveness(memory, &insns);
-        let entry = self.entries.get_mut(&rip).unwrap();
-        let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
-            rip,
-            identity: self.identity,
-            insns,
-            extended: false,
-            path: true,
-            window: memory.aperture().map(Into::into),
-            features: self.features.unwrap_or_else(HostFeatures::get),
-            counter: entry.counter,
-            guards: entry.guards,
-            exit_live,
-            pointer: 0,
-        }) else {
+        }
+        self.compact_queue.push_front(seed);
+        self.compact_batch(memory, MAX_COMPACT_BATCH);
+    }
+
+    /// Compacts up to `max_units` queued hot entries and their direct callees in
+    /// DFS trace order into `ArenaKind::Hot`, under a single W^X `write_batch`
+    /// and a single `cache.sync()`, with two-phase batch relinking so intra-batch
+    /// caller->callee links bind directly inside `hot_arena` with zero veneers.
+    fn compact_batch(&mut self, memory: &mut SparseMemory, max_units: usize) {
+        if self.compacted_bytes >= COMPACT_BUDGET
+            || self.compact_queue.is_empty()
+            || self.cache.is_none()
+        {
             return;
-        };
-        let previous = match std::mem::replace(&mut entry.promotion, Promotion::None) {
-            Promotion::Stitched(runs) => runs,
-            _ => Box::default(),
-        };
-        entry.promotion = Promotion::Compacting(ticket, previous);
+        }
+        self.sync_compact_domain();
+        let window = memory.aperture().map(Into::into);
+        let features = self.host_features();
+        let epoch = self.compact_epoch;
+        let mut dfs: Vec<(u64, u8)> = Vec::with_capacity(max_units);
+        let mut seen: FxHashSet<u64> = FxHashSet::default();
+        let mut placed_batch: Vec<(u64, usize, usize, Vec<tier1::Link>)> =
+            Vec::with_capacity(max_units);
+
+        let _batch = crate::cache::write_batch();
+        while placed_batch.len() < max_units && self.compacted_bytes < COMPACT_BUDGET {
+            let (rip, depth) = if let Some(item) = dfs.pop() {
+                item
+            } else if let Some(seed) = self.compact_queue.pop_front() {
+                (seed, 0)
+            } else {
+                break;
+            };
+            if !seen.insert(rip) || !self.can_compact_into_hot_arena(rip) {
+                continue;
+            }
+            let Some(insns) = self.decode_existing(memory, rip) else {
+                if let Some(entry) = self.entries.get_mut(&rip) {
+                    entry.compact_epoch = COMPACT_EXCLUDED;
+                }
+                continue;
+            };
+            let exit_live = flags::exit_liveness(memory, &insns);
+            let (counter, guards, count) = {
+                let entry = &self.entries[&rip];
+                (entry.counter, entry.guards, entry.count)
+            };
+            let mut unit =
+                tier1::compile(&insns, window, features, false, counter, guards, &exit_live);
+            let cache = self.cache.as_mut().unwrap();
+            let Ok(placed) = append(
+                cache,
+                &mut self.chunks,
+                &mut self.redirects,
+                &mut unit,
+                true,
+                ArenaKind::Hot,
+            ) else {
+                // Never trigger cache rollover for opportunistic compaction.
+                break;
+            };
+            let root = placed.root;
+            let body = root + unit.entry;
+            let hot_bytes = unit.hot_end * 4;
+            let entry = self.entries.get_mut(&rip).unwrap();
+            let born = entry.born;
+            entry.root = root;
+            entry.body = body;
+            entry.entry_guarded_regs = unit.entry_guarded_regs;
+            entry.compact_epoch = epoch;
+            entry.hot_hits = 0;
+            self.compacted_bytes += hot_bytes;
+            let base = self.cache.as_ref().unwrap().base();
+            self.chunks[(root - base) / CHUNK].owners.push((rip, born));
+            if let Some(cold) = placed.cold {
+                crate::jit_map::record64(
+                    root,
+                    &unit.words[..unit.hot_end],
+                    rip,
+                    count as u32,
+                    "a64-hot",
+                );
+                crate::jit_map::record64(cold, &unit.words[unit.hot_end..], rip, 0, "a64-hot-cold");
+            } else {
+                crate::jit_map::record64(root, &unit.words, rip, count as u32, "a64-hot");
+            }
+            placed_batch.push((rip, root, unit.entry, unit.links));
+            if depth < MAX_COMPACT_DEPTH {
+                let children = self.hot_children(rip, &insns);
+                // Push in reverse so the highest-priority callee is popped and
+                // placed immediately adjacent to its caller in `hot_arena`.
+                for child in children.into_iter().rev() {
+                    if !seen.contains(&child) {
+                        dfs.push((child, depth + 1));
+                    }
+                }
+            }
+        }
+        if placed_batch.is_empty() {
+            return;
+        }
+        for (rip, root, start, links) in placed_batch {
+            self.compact_relink(rip, root, start, links);
+        }
+        if let Some(cache) = self.cache.as_mut() {
+            cache.sync();
+        }
     }
 
     /// A chain that runs out of fuel already identifies a busy entry and
     /// supplies its registers. No branch poll or scan of the cache is needed.
     fn grow(&mut self, memory: &mut SparseMemory, state: &Amd64State) {
         let rip = state.rip;
+        self.sync_compact_domain();
         let can_compact = self.compacted_bytes < COMPACT_BUDGET
             && self
                 .cache
                 .as_ref()
                 .is_some_and(|c| c.used() > 2 * HOT_COLD_ARENA);
-        let cache_domain = self
-            .cache
-            .as_ref()
-            .map(|c| (c.base(), c.used().saturating_sub(1) / DOMAIN));
+        let compactable = can_compact && self.can_compact_into_hot_arena(rip);
         let Some(entry) = self.entries.get_mut(&rip) else {
             return;
         };
-        let same_domain =
-            cache_domain.is_some_and(|(base, dom)| (entry.root - base) / DOMAIN == dom);
-        let want_compact = can_compact && same_domain && !entry.compacted;
-        if (entry.sampled && !want_compact)
+        if (entry.sampled && !compactable)
             || entry.region.is_some()
             || entry.kernel.is_some()
             || !matches!(entry.promotion, Promotion::None | Promotion::Stitched(_))
@@ -1331,55 +1711,36 @@ impl Store {
         let was_sampled = entry.sampled;
         entry.sampled = true;
         let original = entry.count;
-        let (path, compact_only) = if was_sampled {
-            let Some(insns) = self.decode_existing(memory, rip) else {
-                if let Some(entry) = self.entries.get_mut(&rip) {
-                    entry.compacted = true;
-                }
-                return;
-            };
-            (insns, true)
-        } else {
-            let mut path = decode_path(memory, rip, MAX_INSTRUCTIONS, u64::MAX);
-            if path.is_empty()
-                || path
-                    .iter()
-                    .any(|i| i.is_string_instruction() || LegacyValue::supports(i))
-            {
-                if let Some(entry) = self.entries.get_mut(&rip) {
-                    entry.compacted = true;
-                }
-                return;
+        if was_sampled {
+            self.compact_from_seed(memory, rip);
+            return;
+        }
+        let mut path = decode_path(memory, rip, MAX_INSTRUCTIONS, u64::MAX);
+        if path.is_empty()
+            || path
+                .iter()
+                .any(|i| i.is_string_instruction() || LegacyValue::supports(i))
+        {
+            if let Some(entry) = self.entries.get_mut(&rip) {
+                entry.compact_epoch = COMPACT_EXCLUDED;
             }
-            self.extend(memory, &mut path, Some(state), MAX_INSTRUCTIONS);
-            let same = match &self.entries[&rip].promotion {
-                Promotion::Stitched(runs) => paths(&path)
-                    .map(|part| (part[0].ip(), part.len()))
-                    .eq(runs.iter().copied()),
-                _ => paths(&path).nth(1).is_none() && path.len() as u64 <= original,
-            };
-            let no_growth = same
-                || (path.len() as u64 <= original && !path.iter().any(|i| i.mnemonic() == M::Call));
-            if no_growth {
-                if !want_compact {
-                    return;
-                }
-                let exact = if same && path.len() as u64 == original {
-                    path
-                } else {
-                    let Some(insns) = self.decode_existing(memory, rip) else {
-                        if let Some(entry) = self.entries.get_mut(&rip) {
-                            entry.compacted = true;
-                        }
-                        return;
-                    };
-                    insns
-                };
-                (exact, true)
-            } else {
-                (path, false)
-            }
+            return;
+        }
+        self.extend(memory, &mut path, Some(state), MAX_INSTRUCTIONS);
+        let same = match &self.entries[&rip].promotion {
+            Promotion::Stitched(runs) => paths(&path)
+                .map(|part| (part[0].ip(), part.len()))
+                .eq(runs.iter().copied()),
+            _ => paths(&path).nth(1).is_none() && path.len() as u64 <= original,
         };
+        let no_growth = same
+            || (path.len() as u64 <= original && !path.iter().any(|i| i.mnemonic() == M::Call));
+        if no_growth {
+            if compactable {
+                self.compact_from_seed(memory, rip);
+            }
+            return;
+        }
         if self.compiler.is_none() {
             self.compiler = Compiler64::new().ok();
         }
@@ -1393,37 +1754,16 @@ impl Store {
             }
             return;
         }
-        // Collect up to 2 direct unconditional (or observed-hot) targets to
-        // sweep the hot working set into `ArenaKind::Hot` alongside `rip`
-        // without wasting compaction budget on untaken cold Jcc arms.
-        let mut sweep_targets = [0u64; 2];
-        let mut sweep_len = 0usize;
-        if can_compact {
-            for insn in &path {
-                if sweep_len == sweep_targets.len() {
-                    break;
-                }
-                let unconditional = insn.is_call_near() || insn.is_jmp_short_or_near();
-                if unconditional || insn.is_jcc_short_or_near() {
-                    let to = insn.near_branch_target();
-                    let observed_hot = unconditional
-                        || self
-                            .entries
-                            .get(&to)
-                            .is_some_and(|e| self.counters[e.counter] > 0);
-                    if to != rip && observed_hot && !sweep_targets[..sweep_len].contains(&to) {
-                        sweep_targets[sweep_len] = to;
-                        sweep_len += 1;
-                    }
-                }
-            }
-        }
-        if !compact_only {
-            for part in paths(&path) {
-                watch_path(memory, part);
-            }
+        let sweep_targets = if can_compact {
+            self.hot_children(rip, &path)
+        } else {
+            Vec::new()
+        };
+        for part in paths(&path) {
+            watch_path(memory, part);
         }
         let exit_live = flags::exit_liveness(memory, &path);
+        let features = self.host_features();
         let entry = self.entries.get_mut(&rip).unwrap();
         let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
             rip,
@@ -1432,7 +1772,7 @@ impl Store {
             extended: false,
             path: true,
             window: memory.aperture().map(Into::into),
-            features: self.features.unwrap_or_else(HostFeatures::get),
+            features,
             counter: entry.counter,
             guards: entry.guards,
             exit_live,
@@ -1441,35 +1781,32 @@ impl Store {
             entry.sampled = was_sampled;
             return;
         };
-        if !compact_only {
-            for base in code_pages(&path) {
-                let users = &mut self
-                    .pages
-                    .entry(base)
-                    .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
-                    .1;
-                let origin = (rip, entry.born);
-                if users.last() != Some(&origin) {
-                    users.push(origin);
-                }
+        for base in code_pages(&path) {
+            let users = &mut self
+                .pages
+                .entry(base)
+                .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
+                .1;
+            let origin = (rip, entry.born);
+            if users.last() != Some(&origin) {
+                users.push(origin);
             }
-            for i in &path {
-                if let Some(value) = SimdValue::decode(i) {
-                    self.values.insert(i.ip(), value);
-                }
+        }
+        for i in &path {
+            if let Some(value) = SimdValue::decode(i) {
+                self.values.insert(i.ip(), value);
             }
         }
         let previous = match std::mem::replace(&mut entry.promotion, Promotion::None) {
-            Promotion::Stitched(runs) => runs,
+            Promotion::Stitched(runs) => *runs,
             _ => Box::default(),
         };
-        entry.promotion = if compact_only {
-            Promotion::Compacting(ticket, previous)
-        } else {
-            Promotion::Pending(ticket, previous)
-        };
-        for &target in &sweep_targets[..sweep_len] {
-            self.submit_compact_target(memory, target);
+        entry.promotion = Promotion::Pending(Box::new((ticket, previous)));
+        if !sweep_targets.is_empty() {
+            for target in sweep_targets {
+                self.enqueue_compact_seed(target);
+            }
+            self.compact_batch(memory, MAX_COMPACT_BATCH);
         }
     }
 
@@ -1484,9 +1821,12 @@ impl Store {
             return;
         };
         if let Some(entry) = self.entries.get(&first.ip()) {
-            if let Promotion::Stitched(runs)
-            | Promotion::Pending(_, runs)
-            | Promotion::Compacting(_, runs) = &entry.promotion
+            let runs: Option<&[(u64, usize)]> = match &entry.promotion {
+                Promotion::Stitched(runs) => Some(runs),
+                Promotion::Pending(b) => Some(&b.1),
+                _ => None,
+            };
+            if let Some(runs) = runs
                 && !runs.is_empty()
             {
                 let count = entry.count.min(fuel) as usize;
@@ -1569,9 +1909,14 @@ impl Store {
                 }
             }
         }
+        self.sync_compact_domain();
         let reserved = warm.as_ref().map(|ready| ready.counter);
         let existing = self.entries.get(&rip).map(|e| e.counter);
-        let keep_hot = !prefix && self.entries.get(&rip).is_some_and(|e| e.compacted);
+        let keep_hot = !prefix
+            && self
+                .entries
+                .get(&rip)
+                .is_some_and(|e| e.is_compacted(self.compact_epoch));
         let counter = reserved.or(existing).unwrap_or_else(|| {
             let free = self.free_counters.last().copied();
             free.unwrap_or(self.counters.len())
@@ -1582,6 +1927,7 @@ impl Store {
         } else {
             guards
         };
+        let features = self.host_features();
         let mut unit = if let Some(ready) = warm {
             ready.unit
         } else {
@@ -1593,7 +1939,7 @@ impl Store {
             tier1::compile(
                 &insns,
                 memory.aperture().map(Into::into),
-                self.features.unwrap_or_else(HostFeatures::get),
+                features,
                 false,
                 counter,
                 effective_guards,
@@ -1660,11 +2006,11 @@ impl Store {
             && !matches!(end.mnemonic(), M::Ret | M::Call)
             && !(end.mnemonic() == M::Jmp && end.op0_kind() != K::NearBranch64);
         if stitched {
-            promotion = Promotion::Stitched(
+            promotion = Promotion::Stitched(Box::new(
                 paths(&insns)
                     .map(|part| (part[0].ip(), part.len()))
                     .collect(),
-            );
+            ));
         }
         let candidate = !stitched && tier2::candidate(&insns);
         if candidate && self.compiler.is_none() {
@@ -1685,16 +2031,18 @@ impl Store {
         let mut born = cache.emitted();
         let mut replacing = false;
         let mut prev_sampled = false;
-        let mut prev_compacted = false;
+        let mut prev_compact_epoch = 0u16;
+        let mut prev_hot_hits = 0u8;
         if let Some(old) = self.entries.get_mut(&rip) {
             replacing = true;
             born = old.born;
             prev_sampled = old.sampled;
-            prev_compacted = old.compacted;
+            prev_compact_epoch = old.compact_epoch;
+            prev_hot_hits = old.hot_hits;
             self.warm.release(old.ahead);
             // External latches still own live patches after a guard rebuild.
             // This head stays a dependent of each of them.
-            back = std::mem::take(&mut old.back);
+            back = old.take_back();
             back.retain(|patch| patch.latch.is_some());
             if !back.is_empty() && matches!(promotion, Promotion::None) {
                 promotion = Promotion::Discover;
@@ -1712,18 +2060,16 @@ impl Store {
             }
         }
         if candidate && self.compiler.is_some() {
-            promotion = Promotion::Counting {
-                heat: Heat::default(),
-                insns,
-            };
+            promotion = Promotion::Counting(Box::new((Heat::default(), insns)));
         }
         let chunk = &mut self.chunks[(root - cache.base()) / CHUNK];
         chunk.owners.push(origin);
         let kernel = kernel.map(|kernel| {
             let kernels = &mut chunk.kernels;
             kernels.push(kernel);
-            kernels.len() - 1
+            (kernels.len() - 1) as u32
         });
+        let back = (!back.is_empty()).then(|| Box::new(back));
         self.entries.insert(
             rip,
             Entry {
@@ -1737,13 +2083,14 @@ impl Store {
                 kernel,
                 count,
                 tail_ip: latch,
+                ahead: 0,
                 entry_guarded_regs,
+                compact_epoch: prev_compact_epoch,
                 guards: effective_guards,
+                hot_hits: prev_hot_hits,
                 can_discover,
                 sampled: prev_sampled,
-                compacted: prev_compacted,
                 fast_flag_entry: false,
-                ahead: 0,
             },
         );
         if replacing && !waiting {
@@ -1782,7 +2129,7 @@ impl Store {
             let mut patch = Patch::new(l, root, origin);
             // Leave the cold backedge with the owner until it earns a region.
             if l.target == rip && candidate {
-                self.entries.get_mut(&rip).unwrap().back.push(patch);
+                self.entries.get_mut(&rip).unwrap().push_back(patch);
                 continue;
             }
             if !stitched
@@ -1824,7 +2171,7 @@ impl Store {
             // These edges still return to the owner. Their sources can
             // run entirely inside a chain and need no counters of their own.
             let insns = entry
-                .back
+                .back_slice()
                 .iter()
                 .filter_map(|patch| patch.latch)
                 .find_map(|latch| tier2::recover(memory, rip, latch));
@@ -1836,7 +2183,7 @@ impl Store {
                 let _batch = crate::cache::write_batch();
                 let cache = self.cache.as_mut().unwrap();
                 let body = entry.body;
-                for patch in std::mem::take(&mut entry.back) {
+                for patch in entry.take_back() {
                     self.edges.enter(cache, &mut self.chunks, rip, patch, body);
                 }
                 cache.sync();
@@ -1859,21 +2206,20 @@ impl Store {
                     .1
                     .push((rip, entry.born));
             }
-            entry.promotion = Promotion::Counting {
-                heat: Heat(HOT),
-                insns,
-            };
-        } else if !matches!(entry.promotion, Promotion::Counting { .. }) {
+            entry.promotion = Promotion::Counting(Box::new((Heat(HOT), insns)));
+        } else if !matches!(entry.promotion, Promotion::Counting(_)) {
             return;
         }
+        let features = self.host_features();
         let entry = self.entries.get_mut(&rip).unwrap();
-        if let Promotion::Counting { heat, insns } = &mut entry.promotion
-            && heat.arrive(HOT)
+        if let Promotion::Counting(counting) = &mut entry.promotion
+            && counting.0.arrive(HOT)
             && self
                 .compiler
                 .as_ref()
                 .is_some_and(|c| c.outstanding < crate::policy::amd64::MAX_JOBS)
         {
+            let insns = &counting.1;
             let exit_live = flags::exit_liveness(memory, insns);
             if let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
                 rip,
@@ -1882,13 +2228,13 @@ impl Store {
                 extended: insns.len() as u64 > entry.count,
                 path: false,
                 window: memory.aperture().map(Into::into),
-                features: self.features.unwrap_or_else(HostFeatures::get),
+                features,
                 counter: entry.counter,
                 guards: entry.guards,
                 exit_live,
                 pointer: state.regs[5].wrapping_sub(state.regs[4]),
             }) {
-                entry.promotion = Promotion::Pending(ticket, Box::default());
+                entry.promotion = Promotion::Pending(Box::new((ticket, Box::default())));
             }
         }
     }
@@ -1965,6 +2311,28 @@ impl Store {
             return Run::Complete;
         }
         let counter = entry.counter;
+        // Fast path: 99% of dispatches enter an existing plain Tier-1 unit with
+        // sufficient fuel. Avoid a second HashMap lookup in `serial()`.
+        if entry.region.is_none()
+            && entry.kernel.is_none()
+            && fuel >= entry.count
+            && !(matches!(entry.promotion, Promotion::Discover)
+                && plan::hot(self.counters[counter]))
+        {
+            let target = Dispatch {
+                entry_pc: entry.root,
+                body: entry.body,
+                counter,
+                has_enter: false,
+                ordinary: true,
+                promotable: matches!(
+                    entry.promotion,
+                    Promotion::Discover | Promotion::Counting(_)
+                ),
+                mono_sha256: matches!(entry.promotion, Promotion::MonoSha256),
+            };
+            return self.serial_run(memory, state, fuel, limit.is_none(), rip, target);
+        }
         if let Some(region) = &mut entry.region
             && let Some(plan) = &mut region.plan
             && let count = plan.count
@@ -1973,7 +2341,7 @@ impl Store {
                 memory,
                 state,
                 limit.unwrap_or(u64::MAX),
-                self.features.unwrap_or_else(HostFeatures::get),
+                self.features.unwrap_or(self.cached_features),
                 &mut self.pool,
             )
         {
@@ -2005,7 +2373,7 @@ impl Store {
         if let Some(kernel) = entry.kernel
             && let Some(iterations) = self.chunks
                 [(entry.root - self.cache.as_ref().unwrap().base()) / CHUNK]
-                .kernels[kernel]
+                .kernels[kernel as usize]
                 .run(memory, state, fuel)
         {
             self.counts.kernel_runs += 1;
@@ -2038,9 +2406,10 @@ impl Store {
                 if let Some(relink) = relink {
                     let _batch = crate::cache::write_batch();
                     let cache = self.cache.as_mut().unwrap();
-                    for patch in &mut entry.back {
+                    let region_root = region.root;
+                    for patch in entry.back.as_deref_mut().into_iter().flatten() {
                         let to = match relink {
-                            Relink::Form(offset) if !patch.fast_flags => region.root + offset,
+                            Relink::Form(offset) if !patch.fast_flags => region_root + offset,
                             _ => patch.cold,
                         };
                         link(cache, &mut self.chunks, patch, to);
@@ -2127,27 +2496,48 @@ impl Store {
         } else {
             (entry.root, false)
         };
-        if !matches!(entry.promotion, Promotion::MonoSha256) && self.ibt.lookup(rip) != entry.body {
-            self.ibt.insert(rip, entry.body);
-        }
-        let ordinary = entry.region.is_none()
-            || fuel < entry.count
-            || matches!(entry.promotion, Promotion::Stitched(_));
-        let counter = entry.counter;
+        let target = Dispatch {
+            entry_pc,
+            body: entry.body,
+            counter: entry.counter,
+            has_enter,
+            ordinary: entry.region.is_none()
+                || fuel < entry.count
+                || matches!(entry.promotion, Promotion::Stitched(_)),
+            promotable: matches!(
+                entry.promotion,
+                Promotion::Discover | Promotion::Counting(_)
+            ),
+            mono_sha256: matches!(entry.promotion, Promotion::MonoSha256),
+        };
+        self.serial_run(memory, state, fuel, sample, rip, target)
+    }
+
+    fn serial_run(
+        &mut self,
+        memory: &mut SparseMemory,
+        state: &mut Amd64State,
+        fuel: u64,
+        sample: bool,
+        rip: u64,
+        target: Dispatch,
+    ) -> Run {
+        let ibt_miss = !target.mono_sha256 && self.ibt.ensure_present(rip, target.body);
+        let features = self.host_features();
         let fiber = &mut self.fibers[self.current];
         let mut runtime = fiber.begin(
             state,
             self.ibt.as_ptr(),
             memory.native_tlb(),
-            self.features.unwrap_or_else(HostFeatures::get),
+            features,
             self.counters.as_mut_ptr(),
         );
         let base = self.cache.as_ref().unwrap().base();
-        let root = if has_enter {
-            entry_pc
+        let root = if target.has_enter {
+            target.entry_pc
         } else {
-            runtime.entry_body = entry_pc;
-            self.chunks[(entry_pc - base) / CHUNK]
+            runtime.entry_body = target.entry_pc;
+            self.chunks[(target.entry_pc - base) / CHUNK]
                 .stubs
                 .expect("Tier 1 chunk stubs")
                 .0
@@ -2243,8 +2633,8 @@ impl Store {
         fiber.finish(runtime);
         // Observe only the dispatched root. An entry guard can give the
         // whole budget back, in which case the checked retry owns the visit.
-        if ordinary && remaining < fuel && !plan::hot(self.counters[counter]) {
-            self.counters[counter] += 1;
+        if target.ordinary && remaining < fuel && !plan::hot(self.counters[target.counter]) {
+            self.counters[target.counter] += 1;
         }
         if result & 0xff == abi::GUARD_MID {
             let reg = ((result >> 8) & 0xf) as u8;
@@ -2327,12 +2717,13 @@ impl Store {
                     (self.sample_offset + remaining + 1) % (MAX_INSTRUCTIONS as u64 + 1);
                 self.grow(memory, state);
             }
-            if state.rip == rip
-                && matches!(
-                    self.entries[&rip].promotion,
-                    Promotion::Discover | Promotion::Counting { .. }
-                )
-            {
+            if remaining < fuel && self.identity.1 == memory.code_generation() {
+                self.heat_ticks = self.heat_ticks.wrapping_add(1);
+                if ibt_miss || (self.heat_ticks & (HEAT_SAMPLE_STRIDE - 1)) == 0 {
+                    self.sample_working_set(memory, rip, state.rip, ibt_miss);
+                }
+            }
+            if target.promotable && state.rip == rip {
                 self.promote(memory, state);
             }
             return Run::Complete;

@@ -624,11 +624,17 @@ fn emit_site(
         match i.mnemonic() {
             _ if fusion.is_some() || direct => {
                 let set = fusion.is_some_and(flags::Demand::needs_nzcv);
+                let consumer_jcc = insns
+                    .get(n + 1)
+                    .is_some_and(|next| next.is_jcc_short_or_near());
                 let discard_z = matches!(i.mnemonic(), M::Cmp | M::Test)
                     && (i.mnemonic() == M::Cmp || demand.keep.is_none())
-                    && fusion
-                        .is_none_or(|f| !f.compare_needs_z(i.mnemonic(), n, width(i), demand.keep));
-                l.fast_alu(i, set, discard_z);
+                    && fusion.is_none_or(|f| {
+                        !f.compare_needs_z(i.mnemonic(), n, width(i), demand.keep, consumer_jcc)
+                    });
+                let eq_only =
+                    fusion.is_some_and(|f| matches!(f.condition, Some(Cond::Eq | Cond::Ne)));
+                l.fast_alu(i, set, discard_z, eq_only);
             }
             _ if i.is_jcc_short_or_near() => {
                 let to = insns
@@ -715,27 +721,33 @@ fn emit_site(
             M::Push | M::Call | M::Pushf | M::Pushfq => {
                 let bytes = if i.mnemonic() == M::Pushf { 2 } else { 8 };
                 let call = i.mnemonic() == M::Call;
-                if call && i.next_ip() > u32::MAX as u64 {
+                let src = if call && i.next_ip() > u32::MAX as u64 {
                     // The stack store and the return check or unlinked edge need
                     // the same full-width return address.
                     let label = l.a.label();
                     l.a.ldr_literal(r(0), label);
                     literals.push((i.next_ip(), label));
+                    r(0)
                 } else if call {
-                    imm(&mut l.a, r(0), i.next_ip())
+                    imm(&mut l.a, r(0), i.next_ip());
+                    r(0)
                 } else if matches!(i.mnemonic(), M::Pushf | M::Pushfq) {
                     abi::publish_flags(&mut l.a, r(0));
                     l.a.emit(a::orr_imm(X, r(0), r(0), 2));
+                    r(0)
+                } else if i.op0_kind() == K::Register && gpr(i.op0_register()).bits == 64 {
+                    abi::pinned(gpr(i.op0_register()).index)
                 } else {
                     l.elide = proof.operand_elide[n];
                     l.stack_offset = None;
                     l.source(i, 0, r(0));
                     l.elide = proof.elide[n];
                     l.stack_offset = proof.stack[n];
-                }
-                if !l.frame(r(0), bytes, true) {
+                    r(0)
+                };
+                if !l.frame(src, bytes, true) {
                     l.a.emit(a::sub_imm(X, EA, RSP, bytes, false));
-                    l.memory(r(0), bytes, true, l.elide);
+                    l.memory(src, bytes, true, l.elide);
                 }
                 if call && n + 1 < insns.len() {
                     resumes.push(i.next_ip());
@@ -764,9 +776,18 @@ fn emit_site(
             }
             M::Pop | M::Ret | M::Popf | M::Popfq => {
                 let bytes = if i.mnemonic() == M::Popf { 2 } else { 8 };
-                if !l.frame(NEXT, bytes, false) {
+                let direct_pop = i.mnemonic() == M::Pop
+                    && i.op0_kind() == K::Register
+                    && i.op0_register() != R::RSP
+                    && gpr(i.op0_register()).bits == 64;
+                let dst = if direct_pop {
+                    abi::pinned(gpr(i.op0_register()).index)
+                } else {
+                    NEXT
+                };
+                if !l.frame(dst, bytes, false) {
                     l.place = Place::register(4);
-                    l.memory(NEXT, bytes, false, l.elide);
+                    l.memory(dst, bytes, false, l.elide);
                 }
                 if i.mnemonic() == M::Ret {
                     if let Some(resume) = resumes.pop() {
@@ -814,7 +835,9 @@ fn emit_site(
                     l.a.emit(a::add_imm(X, RSP, RSP, 8, false));
                 } else {
                     l.a.emit(a::add_imm(X, RSP, RSP, 8, false));
-                    l.write(gpr(i.op0_register()), NEXT);
+                    if !direct_pop {
+                        l.write(gpr(i.op0_register()), NEXT);
+                    }
                 }
             }
             M::Jmp => {

@@ -626,7 +626,13 @@ pub(super) fn prove_mid(
         let i = &insns[idx];
         let cmp_clobbers = matches!(i.mnemonic(), M::Cmp | M::Test)
             && (plan.ops.get(idx + 1).is_some_and(|next| {
-                next.compare_needs_z(i.mnemonic(), idx, width(i), plan.ops[idx].keep)
+                next.compare_needs_z(
+                    i.mnemonic(),
+                    idx,
+                    width(i),
+                    plan.ops[idx].keep,
+                    insns[idx + 1].is_jcc_short_or_near(),
+                )
             }) || (i.mnemonic() == M::Test
                 && plan.ops[idx].write == 0
                 && plan.ops[idx].keep.is_some()));

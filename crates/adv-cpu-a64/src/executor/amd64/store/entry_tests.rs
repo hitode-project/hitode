@@ -837,8 +837,9 @@ fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
 
     let cold_mid_root = e.code.native.entries[&mid].root;
     let cold_leaf_root = e.code.native.entries[&leaf].root;
-    assert!(!e.code.native.entries[&mid].compacted);
-    assert!(!e.code.native.entries[&leaf].compacted);
+    let epoch = e.code.native.compact_epoch;
+    assert!(!e.code.native.entries[&mid].is_compacted(epoch));
+    assert!(!e.code.native.entries[&leaf].is_compacted(epoch));
 
     // Simulate post-boot cold code exceeding 2 * HOT_COLD_ARENA so compaction
     // activates, keeping chunk 0's stubs/veneers intact.
@@ -856,8 +857,9 @@ fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
     e.code.native.grow(&mut e.memory, &e.state);
     e.code.native.finish_compilation();
 
-    assert!(e.code.native.entries[&mid].compacted);
-    assert!(e.code.native.entries[&leaf].compacted);
+    let epoch = e.code.native.compact_epoch;
+    assert!(e.code.native.entries[&mid].is_compacted(epoch));
+    assert!(e.code.native.entries[&leaf].is_compacted(epoch));
     assert!(!e.code.native.optimized(mid));
     assert!(!e.code.native.optimized(leaf));
     assert!(e.code.native.compacted_bytes > 0);
@@ -1014,10 +1016,222 @@ fn rejected_loop_discovery_stays_linked_across_hot_compaction() {
     e.state.rip = tail;
     e.code.native.grow(&mut e.memory, &e.state);
     e.code.native.finish_compilation();
-    assert!(e.code.native.entries[&tail].compacted);
+    let epoch = e.code.native.compact_epoch;
+    assert!(e.code.native.entries[&tail].is_compacted(epoch));
     assert!(matches!(
         e.code.native.entries[&G].promotion,
         Promotion::None
     ));
-    assert!(e.code.native.entries[&G].back.is_empty());
+    assert!(!e.code.native.entries[&G].has_back());
+}
+
+// spec: A64-AMD64-1, A64-CTL-1
+#[test]
+fn working_set_heat_sampling_compacts_hot_chain_without_fuel_exhaustion() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    // Short chain ending at `int3` so execution ALWAYS exits before exhausting
+    // COMPUTATION_SLICE (simulating frequent host-thunk / syscall exits):
+    //   head (G):      add eax, 1; call mid; int3
+    //   mid  (G+0x40): add eax, 2; jmp leaf  (tail-calls leaf)
+    //   leaf (G+0x80): add eax, 4; ret 0     (ret imm16 prevents stitching)
+    let mid = G + 0x40;
+    let leaf = G + 0x80;
+    let mut head_code = vec![0x83, 0xc0, 1, 0xe8]; // add eax,1; call mid
+    head_code.extend((mid.wrapping_sub(G + 8) as i32).to_le_bytes());
+    head_code.push(0xcc);
+    let mut e = executor(&head_code);
+    let mut mid_code = vec![0x83, 0xc0, 2, 0xe9]; // add eax,2; jmp leaf
+    mid_code.extend((leaf.wrapping_sub(mid + 8) as i32).to_le_bytes());
+    e.memory.write(mid, &mid_code).unwrap();
+    e.memory
+        .write(leaf, &[0x83, 0xc0, 4, 0xc2, 0, 0]) // add eax, 4; ret 0
+        .unwrap();
+
+    // Place all three units in Cold first (distinct dispatches keep mid & leaf
+    // separate from head because leaf ends with `ret 0`).
+    let saved_sp = e.state.regs[4];
+    for &(rip, fuel) in &[(leaf, 1u64), (mid, 2), (G, 8)] {
+        e.state.rip = rip;
+        e.state.regs[0] = 0;
+        e.state.regs[4] = saved_sp;
+        assert_eq!(e.dispatch(fuel), None);
+    }
+    let cold_head = e.code.native.entries[&G].root;
+    let cold_mid = e.code.native.entries[&mid].root;
+    let cold_leaf = e.code.native.entries[&leaf].root;
+
+    // Simulate > 1 MiB of cold code so working-set compaction activates.
+    {
+        let cache = e.code.native.cache.as_mut().unwrap();
+        let pad = vec![a::NOP; HOT_COLD_ARENA / 2];
+        assert!(cache.append(&pad).is_some());
+    }
+
+    // Run repeated short slices (fuel = 16, NEVER hitting COMPUTATION_SLICE or
+    // grow()). Working-set heat sampling must compact head -> mid -> leaf into
+    // a single 16 KiB-aligned `hot_arena` in DFS trace order!
+    for _ in 0..(usize::from(COMPACT_HEAT) * HEAT_SAMPLE_STRIDE as usize + 2) {
+        e.state.rip = G;
+        e.state.regs[0] = 10;
+        e.state.regs[4] = saved_sp;
+        assert_eq!(e.dispatch(16), None);
+        assert_eq!((e.state.rip, e.state.regs[0]), (G + 8, 17));
+    }
+
+    let epoch = e.code.native.compact_epoch;
+    assert!(e.code.native.entries[&G].is_compacted(epoch));
+    assert!(e.code.native.entries[&mid].is_compacted(epoch));
+    assert!(e.code.native.entries[&leaf].is_compacted(epoch));
+    let hot_range = e
+        .code
+        .native
+        .cache
+        .as_ref()
+        .unwrap()
+        .split_arena_range(ArenaKind::Hot)
+        .expect("hot sub-arena opened by working-set heat sampling");
+    assert_eq!(
+        hot_range.start & ((16 << 10) - 1),
+        0,
+        "hot sub-arena should align to a 16 KiB Apple Silicon page boundary"
+    );
+    let hot_head = e.code.native.entries[&G].root;
+    let hot_mid = e.code.native.entries[&mid].root;
+    let hot_leaf = e.code.native.entries[&leaf].root;
+    assert_ne!(hot_head, cold_head);
+    assert_ne!(hot_mid, cold_mid);
+    assert_ne!(hot_leaf, cold_leaf);
+    assert!(hot_range.contains(&hot_head));
+    assert!(hot_range.contains(&hot_mid));
+    assert!(hot_range.contains(&hot_leaf));
+    assert!(
+        hot_head < hot_mid && hot_mid < hot_leaf,
+        "DFS compaction should place caller -> callee -> leaf contiguously in order"
+    );
+    assert!(
+        hot_leaf - hot_head < 4096,
+        "hot chain should pack within a single 4 KiB / 16 KiB page"
+    );
+}
+
+// spec: A64-AMD64-1, A64-CTL-1
+#[test]
+fn hot_compaction_rotates_epoch_on_scene_transition_within_budget() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    let scene2 = G + 0x100;
+    let mut e = executor(&[0x83, 0xc0, 1, 0xcc]); // scene1: add eax, 1; int3
+    e.memory.write(scene2, &[0x83, 0xc0, 5, 0xcc]).unwrap(); // scene2: add eax, 5; int3
+
+    e.state.rip = G;
+    assert_eq!(e.dispatch(2), None);
+    e.state.rip = scene2;
+    assert_eq!(e.dispatch(2), None);
+    {
+        let cache = e.code.native.cache.as_mut().unwrap();
+        let pad = vec![a::NOP; HOT_COLD_ARENA / 2];
+        assert!(cache.append(&pad).is_some());
+    }
+
+    // Fill scene1's epoch budget artificially, then run scene2 repeatedly to
+    // trigger scene-transition epoch rotation.
+    let epoch1 = e.code.native.compact_epoch;
+    e.code.native.compacted_bytes = COMPACT_BUDGET;
+    e.code.native.cold_sample_hits = ROTATE_COLD_SAMPLES - 1;
+    e.code.native.hot_sample_hits = 0;
+
+    for _ in 0..(HEAT_SAMPLE_STRIDE as usize * 2) {
+        e.state.rip = scene2;
+        e.state.regs[0] = 0;
+        assert_eq!(e.dispatch(2), None);
+        assert_eq!((e.state.rip, e.state.regs[0]), (scene2 + 3, 5));
+    }
+    let epoch2 = e.code.native.compact_epoch;
+    assert_ne!(epoch2, epoch1, "scene transition must rotate compact_epoch");
+    assert!(e.code.native.entries[&scene2].is_compacted(epoch2));
+    assert!(e.code.native.compacted_bytes < COMPACT_BUDGET);
+}
+
+// spec: A64-AMD64-1
+#[test]
+fn push_pop_narrow_test_and_zero_idiom_cut_hot_arm64_words() {
+    use super::super::ssa_run_tests::{G, executor};
+    use crate::translate::front::amd64::trace;
+
+    // Prologue/epilogue + narrow bool check + zero idiom + 32-bit imm + setne:
+    //   push rbp; push rbx; mov eax, 0x55555555; test al, al; jz +2;
+    //   xor ecx, ecx; test edx, esi; setne bl; pop rbx; pop rbp; ret
+    let code = [
+        0x55, // push rbp
+        0x53, // push rbx
+        0xb8, 0x55, 0x55, 0x55, 0x55, // mov eax, 0x55555555
+        0x84, 0xc0, // test al, al
+        0x74, 0x02, // jz +2
+        0x31, 0xc9, // xor ecx, ecx
+        0x85, 0xf2, // test edx, esi
+        0x0f, 0x95, 0xc3, // setne bl
+        0x5b, // pop rbx
+        0x5d, // pop rbp
+        0xc3, // ret
+    ];
+    let mut e = executor(&code);
+    let mut reference = executor(&code);
+    let path = trace(&mut e.memory, G);
+    let window = e.memory.aperture().map(Into::into);
+    let unit = tier1::compile(&path, window, HostFeatures::get(), false, 0, false, &[]);
+    // `mov eax, 0x55555555` uses single-word `orr w, wzr, #0x55555555`,
+    // `test al, al; jz` uses `tst w, #0xff` without `ubfx`,
+    // `push`/`pop` operate directly on pinned GPRs without scratch `mov`.
+    assert!(
+        unit.hot_end <= 42,
+        "expected tight hot word count <= 42, got {}",
+        unit.hot_end
+    );
+    // Verify `xor eax, eax` with live flags avoids `mrs nzcv` (0xd53b_4200).
+    let zero_unit = tier1::compile(
+        &[decode(&[0x31, 0xc0], G)], // xor eax, eax
+        window,
+        HostFeatures::get(),
+        false,
+        0,
+        false,
+        &[],
+    );
+    let has_mrs_nzcv = zero_unit.words[..zero_unit.hot_end]
+        .iter()
+        .any(|&w| (w & !31) == 0xd53b_4200);
+    assert!(
+        !has_mrs_nzcv,
+        "xor eax, eax with live flags must avoid mrs nzcv"
+    );
+
+    // Differential verification across both zero and non-zero `edx & esi` and `al`.
+    let ret_target = G + 0x200;
+    e.memory.write(ret_target, &[0xcc]).unwrap();
+    reference.memory.write(ret_target, &[0xcc]).unwrap();
+    let sp = e.state.regs[4];
+    for &(al, edx, esi) in &[(0u64, 0x5df4793u64, 0u64), (1, 7, 3), (0x100, 8, 8)] {
+        e.memory.write(sp, &ret_target.to_le_bytes()).unwrap();
+        reference
+            .memory
+            .write(sp, &ret_target.to_le_bytes())
+            .unwrap();
+        for cpu in [&mut e, &mut reference] {
+            cpu.state.rip = G;
+            cpu.state.regs[0] = al;
+            cpu.state.regs[1] = 0xdead_beef;
+            cpu.state.regs[2] = edx;
+            cpu.state.regs[3] = 0x1234;
+            cpu.state.regs[4] = sp;
+            cpu.state.regs[5] = 0x5678;
+            cpu.state.regs[6] = esi;
+            cpu.state.rflags = 0x202;
+        }
+        assert_eq!(e.dispatch(16), None);
+        while reference.state.rip != ret_target {
+            reference.state.step(&mut reference.memory).unwrap();
+        }
+        assert_eq!(e.state, reference.state);
+    }
 }

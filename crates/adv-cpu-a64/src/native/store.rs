@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::cache::{
-    CodeCache, HOT_COLD_ARENA, HOT_COLD_ARENA_TBZ, links::Links, relocate_split_code,
+    ArenaKind, CodeCache, HOT_COLD_ARENA, HOT_COLD_ARENA_TBZ, has_cross_split_tbz, links::Links,
+    relocate_split_code,
 };
 use crate::encode::{NOP, Reg, Size, add_imm, b, bl, br};
 use crate::facts::Key;
@@ -1981,6 +1982,7 @@ impl<R> CodeStore<R> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn place_tier1(
         &mut self,
         eip: u32,
@@ -1988,6 +1990,7 @@ impl<R> CodeStore<R> {
         unit: &Unit,
         key: Key,
         record_cost: bool,
+        arena: ArenaKind,
         mut counter: impl FnMut(u32) -> (u64, u32),
     ) -> Option<Tier1Unit> {
         let _w = crate::cache::write_batch();
@@ -2001,17 +2004,36 @@ impl<R> CodeStore<R> {
         let total_bytes = work.words.len() * 4;
         let hot_bytes = work.hot_end * 4;
         let cold_bytes = total_bytes.saturating_sub(hot_bytes);
-        let use_split = unit.tables.is_empty()
+        let split_hot = arena == ArenaKind::Hot
+            && unit.tables.is_empty()
+            && hot_bytes > 0
+            && cold_bytes > 0
+            && total_bytes <= HOT_COLD_ARENA
+            && !has_cross_split_tbz(&work.words[..work.hot_end], cold_bytes);
+        let split_cold = arena == ArenaKind::Cold
+            && unit.tables.is_empty()
             && hot_bytes > 0
             && cold_bytes > 0
             && total_bytes <= HOT_COLD_ARENA_TBZ;
+        let contig_hot = arena == ArenaKind::Hot
+            && !split_hot
+            && !work.far_overflow
+            && unit.tables.is_empty()
+            && total_bytes > 0
+            && total_bytes <= HOT_COLD_ARENA;
 
-        let (entry, hot_base, cold_base) = if use_split {
-            let placement = self.cache.reserve_split_with_tail(
+        let (entry, hot_base, cold_base) = if split_hot || split_cold {
+            let max_span = if split_hot {
+                HOT_COLD_ARENA
+            } else {
+                HOT_COLD_ARENA_TBZ
+            };
+            let placement = self.cache.reserve_split_in_arena_with_tail(
+                arena,
                 hot_bytes,
                 cold_bytes,
                 slots * VENEER,
-                HOT_COLD_ARENA_TBZ,
+                max_span,
             )?;
             self.chunks[self.current].reserved += slots;
             let cold_delta = placement.cold as isize - (placement.hot + hot_bytes) as isize;
@@ -2053,7 +2075,7 @@ impl<R> CodeStore<R> {
                 eip,
                 work.retired,
                 work.marks,
-                "a64",
+                if split_hot { "a64-hot" } else { "a64" },
             );
             self.chunks[self.current].record_placed(placement.hot, eip);
             self.chunks[self.current].record_cold_placed(
@@ -2077,6 +2099,32 @@ impl<R> CodeStore<R> {
                 retired: work.retired,
             };
             (entry, placement.hot, placement.cold)
+        } else if contig_hot {
+            let base =
+                self.cache
+                    .prepare_hot_with_tail(total_bytes, slots * VENEER, HOT_COLD_ARENA)?;
+            self.chunks[self.current].reserved += slots;
+            for &(index, to) in work.far {
+                let pc = base + index * 4;
+                let offset = i32::try_from(to as i64 - pc as i64)
+                    .ok()
+                    .filter(|offset| (-(1 << 27)..(1 << 27)).contains(offset))
+                    .expect("hot far branch inside one domain");
+                let is_bl = (work.words[index] & 0xfc00_0000) == 0x9400_0000;
+                work.words[index] = if is_bl { bl(offset) } else { b(offset) };
+            }
+            self.cache.commit_hot(base, work.words);
+            self.faults.append(base, work.sites);
+            let entry = Tier1Unit {
+                unit: base,
+                body: base + work.version.body,
+                miss: work.version.miss.map(|offset| base + offset),
+                retired: work.retired,
+            };
+            crate::jit_map::record(base, work.words, eip, work.retired, work.marks, "a64-hot");
+            self.chunks[self.current].record_placed(base, eip);
+            self.record_owner(eip);
+            (entry, base, base + hot_bytes)
         } else {
             if work.far_overflow
                 || !self.chunks[self.current].reserve(&mut self.cache, total_bytes, slots)
@@ -2953,6 +3001,7 @@ mod tests {
                 &empty_unit,
                 Key::default(),
                 false,
+                ArenaKind::Cold,
                 |_| (0, 0),
             )
             .expect("first split unit");
@@ -2982,6 +3031,7 @@ mod tests {
                 &empty_unit,
                 Key::default(),
                 false,
+                ArenaKind::Cold,
                 |_| (0, 0),
             )
             .expect("second split unit");

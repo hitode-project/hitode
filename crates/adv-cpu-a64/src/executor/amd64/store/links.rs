@@ -127,18 +127,13 @@ impl Edges {
             && entry.count <= TRACE as u64
             && entry.can_discover
             && entry.region.is_none()
-            && matches!(
-                entry.promotion,
-                Promotion::None | Promotion::Discover | Promotion::Compacting(..)
-            )
+            && matches!(entry.promotion, Promotion::None | Promotion::Discover)
         {
             // The head retains a patch into the source until installation.
             // Retiring that source must retire the head as well.
             self.dependents.push(patch.source.0, (target, entry.born));
-            entry.back.push(patch);
-            if !matches!(entry.promotion, Promotion::Compacting(..)) {
-                entry.promotion = Promotion::Discover;
-            }
+            entry.push_back(patch);
+            entry.promotion = Promotion::Discover;
         } else {
             self.enter(cache, chunks, target, patch, entry.body);
         }
@@ -180,7 +175,7 @@ impl Edges {
         let mut all = self.dependents.take(retired.0);
         while let Some(head) = self.dependents.pop(&mut all) {
             if entries.get(&head.0).is_some_and(|e| {
-                e.born == head.1 && e.back.iter().any(|patch| patch.source == retired)
+                e.born == head.1 && e.back_slice().iter().any(|patch| patch.source == retired)
             }) {
                 stale.push(head);
             }
@@ -233,7 +228,7 @@ impl Edges {
 fn depends(entries: &Entries, &(rip, born): &Origin) -> bool {
     entries
         .get(&rip)
-        .is_some_and(|e| e.born == born && !e.back.is_empty())
+        .is_some_and(|e| e.born == born && e.has_back())
 }
 
 #[cfg(test)]

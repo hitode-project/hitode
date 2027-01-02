@@ -103,6 +103,20 @@ pub(super) fn imm(a: &mut Asm, rd: Reg, value: u64) {
         a.emit(a::orr_imm(X, rd, Reg::ZR, value));
         return;
     }
+    if parts[2] == 0 && parts[3] == 0 {
+        if parts[1] == u16::MAX {
+            a.emit(a::movn(W, rd, !parts[0], 0));
+            return;
+        }
+        if parts[0] == u16::MAX {
+            a.emit(a::movn(W, rd, !parts[1], 16));
+            return;
+        }
+        if a::bitmask(W, value).is_some() {
+            a.emit(a::orr_imm(W, rd, Reg::ZR, value));
+            return;
+        }
+    }
     if ones > zeros {
         let first = parts.iter().position(|&p| p != u16::MAX).unwrap();
         a.emit(a::movn(X, rd, !parts[first], (first * 16) as u32));
@@ -195,37 +209,51 @@ pub(super) fn publish_flags(a: &mut Asm, to: Reg) {
 /// The owner return PC must be saved before a Tier 1 root calls its stub.
 pub(super) const SAVE_LINK: u32 = a::stp(X, Index::Pre, r(29), Reg::LR, SP, -16);
 
+const HOST_SAVE_BYTES: u32 = 5 * 16 + (KEPT.end - KEPT.start) as u32 / 2 * 16;
+
 fn save_rest(a: &mut Asm) {
+    a.emit(a::sub_imm(X, SP, SP, HOST_SAVE_BYTES, false));
+    let mut off = 0i32;
     for n in (19..29).step_by(2) {
-        a.emit(a::stp(X, Index::Pre, r(n), r(n + 1), SP, -16));
+        a.emit(a::stp(X, Index::Offset, r(n), r(n + 1), SP, off));
+        off += 16;
     }
     for n in KEPT.step_by(2) {
         a.emit(a::stp_v(
             D,
-            Index::Pre,
+            Index::Offset,
             VReg::new(n),
             VReg::new(n + 1),
             SP,
-            -16,
+            off,
         ));
+        off += 16;
     }
+    debug_assert_eq!(off as u32, HOST_SAVE_BYTES);
 }
 
 fn restore_host(a: &mut Asm) {
-    for n in KEPT.step_by(2).rev() {
+    let mut off = 0i32;
+    for n in (19..29).step_by(2) {
+        a.emit(a::ldp(X, Index::Offset, r(n), r(n + 1), SP, off));
+        off += 16;
+    }
+    for n in KEPT.step_by(2) {
         a.emit(a::ldp_v(
             D,
-            Index::Post,
+            Index::Offset,
             VReg::new(n),
             VReg::new(n + 1),
             SP,
-            16,
+            off,
         ));
+        off += 16;
     }
-    for n in (19..29).step_by(2).rev() {
-        a.emit(a::ldp(X, Index::Post, r(n), r(n + 1), SP, 16));
-    }
-    a.emit(a::ldp(X, Index::Post, r(29), Reg::LR, SP, 16));
+    debug_assert_eq!(off as u32, HOST_SAVE_BYTES);
+    a.emit_all(&[
+        a::add_imm(X, SP, SP, HOST_SAVE_BYTES, false),
+        a::ldp(X, Index::Post, r(29), Reg::LR, SP, 16),
+    ]);
 }
 
 /// Start `f(state, runtime, base, fuel) -> leave` around a body that owns the

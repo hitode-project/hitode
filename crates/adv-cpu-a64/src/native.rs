@@ -727,6 +727,12 @@ pub(crate) struct Native {
     /// Set after a full-cache clear when the lease was blocked from growing in
     /// place; the next top-level `run` entry tries to relocate safely.
     want_relocate: bool,
+    /// Lightweight working-set heat sampler for compacting hot 32-bit Tier-1
+    /// units into `ArenaKind::Hot` (<= 1 MiB = <= 64 × 16 KiB iTLB pages).
+    hot_sample_ticks: u32,
+    hot_samples: [(u32, u8); 64],
+    compacted_bytes: usize,
+    compacted_eips: rustc_hash::FxHashSet<u32>,
     /// Live timestamp bridge, including runs without a trap handler.
     pub(crate) clock: *mut std::ffi::c_void,
 }
@@ -1153,6 +1159,10 @@ impl Native {
             features,
             runtime,
             want_relocate: false,
+            hot_sample_ticks: 0,
+            hot_samples: [(0, 0); 64],
+            compacted_bytes: 0,
+            compacted_eips: rustc_hash::FxHashSet::default(),
             clock: std::ptr::null_mut(),
         };
         native.code.select_chunk(0);
@@ -1227,6 +1237,9 @@ impl Native {
         }
         self.forget_dynamic();
         self.code.retire_chunk(index);
+        self.compacted_bytes = 0;
+        self.compacted_eips.clear();
+        self.hot_samples = [(0, 0); 64];
         self.code.sync();
     }
 
@@ -5323,5 +5336,78 @@ mod tests {
             memory.read(sibling_data, 4).unwrap(),
             &0xdead_beefu32.to_le_bytes()
         );
+    }
+
+    // spec: A64-CTL-1, A64-CTL-4
+    #[test]
+    fn hot_tier1_compaction_packs_32bit_working_set_into_hot_arena() {
+        use crate::cache::{ArenaKind, HOT_COLD_ARENA};
+        use crate::encode::NOP;
+        use adv_cpu_core::memory::EXEC;
+
+        let mut memory = Memory::window_at_host_size(0, GuestWindow::guest_span(), 16384).unwrap();
+        let mut native = Native::new(memory.window_base().unwrap()).unwrap();
+        native.first_visits = false;
+        let code_page = 0x1_0000u32;
+        let stack_page = 0x2_0000u32;
+        memory.map(code_page, 0x4000, READ | EXEC).unwrap();
+        memory.map(stack_page, 0x4000, READ | WRITE).unwrap();
+        let callee = code_page + 0x100;
+        // 75 NOPs consume trace room below `INLINE_ROOM` so `call callee` stays
+        // a real inter-unit link rather than being inlined into `head`.
+        let mut head = vec![0x90; 75];
+        head.extend_from_slice(&[0x83, 0xc0, 0x01, 0xe8]);
+        let call_next = code_page + head.len() as u32 + 4;
+        head.extend_from_slice(&(callee.wrapping_sub(call_next) as i32).to_le_bytes());
+        let stop = call_next;
+        head.push(0xcc);
+        memory.write(code_page, &head).unwrap();
+        memory.write(callee, &[0x83, 0xc0, 0x05, 0xc3]).unwrap();
+        native.observe_stop(stop);
+
+        // Place both units initially in Cold and run once.
+        let mut state = cpu(code_page, stack_page + 0x800, 0);
+        state.regs[0] = 0;
+        let run = native
+            .run(&mut state, &mut memory, stop, 200, std::ptr::null_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.exit, Exit::Dispatch);
+        assert_eq!((state.eip, state.regs[0]), (stop, 6));
+        let cold_head = native.code.tier1(code_page).unwrap().unit;
+        let cold_callee = native.code.tier1(callee).unwrap().unit;
+
+        // Advance past 2 * HOT_COLD_ARENA so working-set heat sampling activates.
+        let pad = vec![NOP; HOT_COLD_ARENA / 2];
+        assert!(native.code.cache.append(&pad).is_some());
+
+        // Repeatedly execute short slices (never hitting SLICE budget):
+        // working-set sampling must compact both head and callee into ArenaKind::Hot.
+        for _ in 0..32 {
+            let mut s = cpu(code_page, stack_page + 0x800, 0);
+            s.regs[0] = 10;
+            let r = native
+                .run(&mut s, &mut memory, stop, 200, std::ptr::null_mut())
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.exit, Exit::Dispatch);
+            assert_eq!((s.eip, s.regs[0]), (stop, 16));
+        }
+        assert!(native.compacted_eips.contains(&code_page));
+        assert!(native.compacted_eips.contains(&callee));
+        assert!(native.compacted_bytes > 0);
+        let hot_range = native
+            .code
+            .cache
+            .split_arena_range(ArenaKind::Hot)
+            .expect("32-bit hot sub-arena opened");
+        assert_eq!(hot_range.start & ((16 << 10) - 1), 0);
+        let hot_head = native.code.tier1(code_page).unwrap().unit;
+        let hot_callee = native.code.tier1(callee).unwrap().unit;
+        assert_ne!(hot_head, cold_head);
+        assert_ne!(hot_callee, cold_callee);
+        assert!(hot_range.contains(&hot_head));
+        assert!(hot_range.contains(&hot_callee));
+        assert!(hot_head.abs_diff(hot_callee) < 4096);
     }
 }

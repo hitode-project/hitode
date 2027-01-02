@@ -47,6 +47,10 @@ pub(crate) const CHUNK: usize = 8 << 20;
 #[cfg_attr(not(test), allow(dead_code))]
 pub const HOT_COLD_ARENA: usize = 512 << 10;
 
+/// 16 KiB page alignment for newly opened `Hot` sub-arenas so a 1 MiB hot
+/// working set packs into at most 64 Apple Silicon iTLB pages without straddling.
+const HOT_PAGE_ALIGN: usize = 16 << 10;
+
 /// Maximum sub-arena span that also keeps AArch64 `tbz`/`tbnz` (±32 KiB) in
 /// range without branch widening.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -546,15 +550,27 @@ impl CodeCache {
         tail: usize,
         max_span: usize,
     ) -> Option<SplitPlacement> {
-        self.reserve_split_core(
+        self.reserve_split_in_arena_with_tail(
             ArenaKind::Cold,
             hot_bytes,
             cold_bytes,
-            CHUNK,
-            max_span,
-            false,
             tail,
+            max_span,
         )
+    }
+
+    /// Atomically reserves paired hot/cold ranges in the selected `kind`
+    /// sub-arena and `tail` bytes from `self.limit`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reserve_split_in_arena_with_tail(
+        &mut self,
+        kind: ArenaKind,
+        hot_bytes: usize,
+        cold_bytes: usize,
+        tail: usize,
+        max_span: usize,
+    ) -> Option<SplitPlacement> {
+        self.reserve_split_core(kind, hot_bytes, cold_bytes, CHUNK, max_span, false, tail)
     }
 
     /// Ensures the dedicated `Hot` sub-arena in the current chunk has at least
@@ -595,18 +611,28 @@ impl CodeCache {
         if cur_avail < max_bytes {
             return None;
         }
-        let max_arena = cur_avail.min(max_span) & !3;
+        let align_pad = if max_span >= HOT_PAGE_ALIGN {
+            let pad = (HOT_PAGE_ALIGN - (self.used % HOT_PAGE_ALIGN)) % HOT_PAGE_ALIGN;
+            if cur_avail >= pad.saturating_add(max_bytes) {
+                pad
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let max_arena = (cur_avail - align_pad).min(max_span) & !3;
         let mut arena_size = max_arena;
-        if !self.ensure(arena_size.checked_add(tail)?) {
-            if !self.ensure(max_bytes.checked_add(tail)?) {
+        if !self.ensure(align_pad.checked_add(arena_size)?.checked_add(tail)?) {
+            if !self.ensure(align_pad.checked_add(max_bytes)?.checked_add(tail)?) {
                 return None;
             }
-            let avail_in_lease = self.len.saturating_sub(self.used + tail);
+            let avail_in_lease = self.len.saturating_sub(self.used + align_pad + tail);
             arena_size = avail_in_lease.min(arena_size) & !3;
             debug_assert!(arena_size >= max_bytes);
         }
         self.limit -= tail;
-        let start = self.used;
+        let start = self.used + align_pad;
         let end = start + arena_size;
         self.used = end;
         self.hot_arena = Some(SubArena {
@@ -802,7 +828,17 @@ impl CodeCache {
         let cur_cap = domain_end.min(self.limit);
         let cur_avail = cur_cap.saturating_sub(self.used.saturating_add(tail));
         let (skip, max_arena) = if cur_avail >= total {
-            (0, cur_avail.min(max_span) & !3)
+            let align_pad = if kind == ArenaKind::Hot && max_span >= HOT_PAGE_ALIGN {
+                let pad = (HOT_PAGE_ALIGN - (self.used % HOT_PAGE_ALIGN)) % HOT_PAGE_ALIGN;
+                if cur_avail >= pad.saturating_add(total) {
+                    pad
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            (align_pad, (cur_avail - align_pad).min(max_span) & !3)
         } else if advance_domain {
             let skip = domain_end - self.used;
             let next_end = domain_end.saturating_add(domain).min(self.limit);
@@ -826,7 +862,7 @@ impl CodeCache {
         }
 
         self.limit -= tail;
-        if skip != 0 {
+        if skip != 0 && self.used + skip >= domain_end {
             self.arena = None;
         }
         self.used += skip;
@@ -1014,6 +1050,27 @@ pub fn relocate_split_word(
             Some((word & 0x9f00_001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7_ffff) << 5))
         }
     }
+}
+
+/// Returns `true` if any `tbz`/`tbnz` instruction in `hot` branches into
+/// `cold` (which limits split separation to `±32 KiB`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn has_cross_split_tbz(hot: &[u32], cold_bytes: usize) -> bool {
+    if cold_bytes == 0 {
+        return false;
+    }
+    let hot_bytes = hot.len() * 4;
+    let total_bytes = hot_bytes + cold_bytes;
+    for (i, &word) in hot.iter().enumerate() {
+        if (word & 0x7e00_0000) == 0x3600_0000 {
+            let disp_bytes = sign_extend((word >> 5) & 0x3fff, 14) as isize * 4;
+            let target = (i * 4) as isize + disp_bytes;
+            if target >= hot_bytes as isize && target <= total_bytes as isize {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Relocates PC-relative instructions across `hot` and `cold` when `cold` is

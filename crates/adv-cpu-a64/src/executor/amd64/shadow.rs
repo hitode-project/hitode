@@ -436,6 +436,37 @@ impl Ibt {
         0
     }
 
+    /// Ensures `(rip, body)` is present in the 2-way IBT in a single set probe.
+    /// Returns `true` when it was missing or stale and had to be inserted.
+    pub fn ensure_present(&mut self, rip: u64, body: usize) -> bool {
+        if body == 0 {
+            return false;
+        }
+        self.ensure();
+        let base = slot(rip) * WAYS;
+        if self.entries[base].rip == rip && self.entries[base].body == body {
+            return false;
+        }
+        if self.entries[base + 1].rip == rip && self.entries[base + 1].body == body {
+            return false;
+        }
+        if self.entries[base].rip == rip && self.entries[base].body != 0 {
+            self.entries[base].body = body;
+            return true;
+        }
+        if self.entries[base + 1].rip == rip && self.entries[base + 1].body != 0 {
+            let prev = self.entries[base];
+            self.entries[base] = Target { rip, body };
+            self.entries[base + 1] = prev;
+            return true;
+        }
+        if self.entries[base].body != 0 {
+            self.entries[base + 1] = self.entries[base];
+        }
+        self.entries[base] = Target { rip, body };
+        true
+    }
+
     pub fn insert(&mut self, rip: u64, body: usize) {
         if body == 0 {
             return;

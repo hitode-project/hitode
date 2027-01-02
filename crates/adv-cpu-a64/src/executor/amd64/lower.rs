@@ -422,9 +422,23 @@ impl Lower<'_> {
             }
             return;
         }
+        if bits >= 32
+            && i.op0_kind() == K::Register
+            && i.op1_kind() == K::Register
+            && i.op0_register() == i.op1_register()
+            && matches!(op, M::Xor | M::Sub)
+            && self.keep.is_none()
+        {
+            let dst = abi::pinned(gpr(i.op0_register()).index);
+            self.a.emit(a::movz(size, dst, 0, 0));
+            if self.want != 0 {
+                self.settle_zero(op, self.want);
+            }
+            return;
+        }
         if bits >= 32 && i.op0_kind() == K::Register && matches!(op, M::And | M::Or | M::Xor) {
             let set = self.want & (F::ZF | F::SF) != 0 && nibble(self.want) != 1 << SIGN;
-            self.fast_alu(i, set, false);
+            self.fast_alu(i, set, false, false);
             return self.logic_flags(op, bits, abi::pinned(gpr(i.op0_register()).index), true);
         }
         if bits >= 32
@@ -435,7 +449,7 @@ impl Lower<'_> {
             && nibble(self.want) != 1 << SIGN
         {
             let need_z = self.want & F::PF != 0;
-            self.fast_alu(i, true, !need_z);
+            self.fast_alu(i, true, !need_z, false);
             return self.logic_flags(op, bits, if need_z { r(6) } else { Reg::ZR }, true);
         }
         let immediate = super::flags::alu_immediate(i);

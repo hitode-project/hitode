@@ -209,7 +209,7 @@ fn held() -> Guest {
     let mut g = Guest::new(&[(G, &full_unit()), (CALLEE, &jump), (OTHER, &[0x90, 0xcc])]);
     g.run(G, TRACE as u64);
     g.run(CALLEE, 1);
-    assert_eq!(g.store.entries[&G].back.len(), 1);
+    assert_eq!(g.store.entries[&G].back_slice().len(), 1);
     g
 }
 
@@ -218,7 +218,7 @@ fn held() -> Guest {
 fn a_held_backedge_outlives_its_head_but_not_its_source() {
     let mut g = held();
     let latch = g.root(CALLEE);
-    let mut patch = g.store.entries[&G].back[0];
+    let mut patch = g.store.entries[&G].back_slice()[0];
     let cold = g.word(patch);
     // As after the head's form took the backedge over.
     let body = g.store.entries[&G].body;
@@ -237,7 +237,7 @@ fn a_held_backedge_outlives_its_head_but_not_its_source() {
     // The next head holds the same branch and can find its loop.
     g.run(G, TRACE as u64);
     let head = &g.store.entries[&G];
-    assert!(head.back.iter().any(|held| held.at == patch.at));
+    assert!(head.back_slice().iter().any(|held| held.at == patch.at));
     assert!(matches!(head.promotion, Promotion::Discover));
     // Sweeping retains only the current head's dependency on the latch.
     g.store.edges.forget_dead(&g.store.entries);
@@ -247,7 +247,7 @@ fn a_held_backedge_outlives_its_head_but_not_its_source() {
     g.run(OTHER, 1);
     assert!(!g.placed(G) && !g.placed(CALLEE));
     g.run(G, TRACE as u64);
-    assert!(g.store.entries[&G].back.is_empty());
+    assert!(!g.store.entries[&G].has_back());
 }
 
 // spec: A64-AMD64-1, A64-AMD64-4, A64-CTL-9
@@ -259,7 +259,7 @@ fn a_rejected_backedge_is_an_ordinary_branch() {
         g.run(G, TRACE as u64);
     }
     // The bytes between the two pages are no loop.
-    assert!(g.store.entries[&G].back.is_empty());
+    assert!(!g.store.entries[&G].has_back());
     assert!(g.linked(G).iter().any(|patch| patch.source.0 == CALLEE));
     let head = g.root(G);
     g.memory.write(CALLEE, &[0x90, 0xcc]).unwrap();
@@ -453,7 +453,7 @@ fn a_rewritten_latch_leaves_no_backedge_in_the_new_head() {
         ),
         Run::Complete
     ));
-    assert!(store.entries[&0x1000].back.is_empty());
+    assert!(!store.entries[&0x1000].has_back());
     store.cache_mut().unwrap().select(2 * CHUNK - 4, 2 * CHUNK);
     state.rip = 0x3000;
     assert!(matches!(

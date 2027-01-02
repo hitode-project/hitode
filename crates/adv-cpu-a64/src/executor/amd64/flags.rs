@@ -126,16 +126,26 @@ impl Demand {
     /// True when a fused `CMP`/`TEST` at `producer` must materialize its result
     /// in `r(6)` for a fresh consumer on this instruction; false lets `fast_alu`
     /// emit `Reg::ZR` (`cmp`/`tst`) without clobbering `Reuse::guard` (`x6`).
-    pub fn compare_needs_z(&self, op: M, producer: usize, bits: u32, keep: Option<u8>) -> bool {
+    pub fn compare_needs_z(
+        &self,
+        op: M,
+        producer: usize,
+        bits: u32,
+        keep: Option<u8>,
+        is_jcc: bool,
+    ) -> bool {
         if !self.needs_nzcv() {
             return false;
         }
-        if (op == M::Test && keep.is_some()) || bits < 32 {
+        if op == M::Test && keep.is_some() {
             return true;
         }
         let reads_z = |mask: u32, known_zero: bool| -> bool {
             if mask == 0 || known_zero {
                 return false;
+            }
+            if bits < 32 {
+                return true;
             }
             if op == M::Test {
                 mask & F::PF != 0 || super::lower::nibble(mask) == 1 << abi::SIGN
@@ -143,8 +153,8 @@ impl Demand {
                 mask & (F::PF | F::AF) != 0
             }
         };
-        let fallthrough_zero = self.condition == Some(Cond::Ne);
-        let taken_zero = self.condition == Some(Cond::Eq);
+        let fallthrough_zero = is_jcc && self.condition == Some(Cond::Ne);
+        let taken_zero = is_jcc && self.condition == Some(Cond::Eq);
         if reads_z(self.settle, fallthrough_zero) || reads_z(self.taken, taken_zero) {
             return true;
         }
@@ -1211,14 +1221,36 @@ impl Lower<'_> {
 
     /// Emit the instruction in its architectural destination and leave at
     /// most NZCV. An observer of its flags computes them from the inputs.
-    pub fn fast_alu(&mut self, i: &Instruction, set: bool, discard_z: bool) {
+    pub fn fast_alu(&mut self, i: &Instruction, set: bool, discard_z: bool, eq_only: bool) {
         let op = i.mnemonic();
-        let size = if width(i) == 64 { X } else { W };
+        let bits = width(i);
+        let size = if bits == 64 { X } else { W };
         let compare = matches!(op, M::Cmp | M::Test);
         let short = alu_immediate(i);
         let arithmetic = matches!(op, M::Add | M::Sub | M::Cmp | M::Inc | M::Dec);
         if compare && !set && self.keep.is_none() && !i.op_kinds().any(|k| k == K::Memory) {
             return;
+        }
+        // Narrow `test r8/r16, r8/r16|imm` and `cmp r8/r16, 0` fused with `jz`/`jnz`:
+        // test the in-place register bits directly with `tst w_pinned, #mask`,
+        // avoiding `ubfx` extraction and preserving `x6` (`Reuse::guard`).
+        if set && discard_z && self.keep.is_none() && bits < 32 && i.op0_kind() == K::Register {
+            let reg = gpr(i.op0_register());
+            let lane_mask = (1u64 << reg.bits) - 1;
+            let mask = if (op == M::Test || (op == M::Cmp && eq_only)) && zero_test(i) {
+                Some(lane_mask << reg.shift)
+            } else if op == M::Test && !matches!(i.op1_kind(), K::Register | K::Memory) {
+                let raw = i.immediate(1) & lane_mask;
+                (raw != 0).then_some(raw << reg.shift)
+            } else {
+                None
+            };
+            if let Some(mask) = mask
+                && a::bitmask(W, mask).is_some()
+            {
+                self.a.emit(a::tst_imm(W, abi::pinned(reg.index), mask));
+                return;
+            }
         }
         // `xor r, r` / `sub r, r` with dead flags: break false read dependency.
         if !set

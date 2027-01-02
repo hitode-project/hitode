@@ -239,6 +239,7 @@ impl Backend64 for Amd64Cpu {
 
     fn host_interrupt_pending(&self) -> bool {
         self.host_interrupts
+            && self.interrupt.load(Ordering::Relaxed) & adv_sync::pending::INTERRUPT != 0
             && self.interrupt.load(Ordering::Acquire) & adv_sync::pending::INTERRUPT != 0
     }
 
