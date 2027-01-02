@@ -381,14 +381,14 @@ fn rewrite_prefix(path: &Path, old_a: &Path, old_b: &Path, new_base: &Path) -> O
 fn ios_imports_prefix(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
 
-    if !path.is_absolute()
-        || path
-            .components()
+    let components: Vec<_> = path.components().collect();
+    if !matches!(components.first(), Some(Component::RootDir))
+        || components
+            .iter()
             .any(|component| matches!(component, Component::ParentDir))
     {
         return None;
     }
-    let components: Vec<_> = path.components().collect();
     for (index, window) in components.windows(8).enumerate() {
         let normal = |offset: usize, expected: &str| matches!(window[offset], Component::Normal(value) if value == expected);
         let container_id = matches!(window[3], Component::Normal(value) if !value.is_empty());

@@ -4,14 +4,15 @@ function managedPath(value: string): ManagedPath | null {
   if (!value.startsWith("/")) return null;
   const containerMarker = "/Containers/Data/Application/";
   const containerIndex = value.indexOf(containerMarker);
-  const importsMarker = "/Library/Application Support/org.hitode.launcher/imports/";
-  const importsIndex = value.indexOf(importsMarker);
-  if (containerIndex < 0 || importsIndex < 0 || importsIndex <= containerIndex) return null;
+  if (containerIndex < 0) return null;
+  if (value.slice(0, containerIndex).split("/").some((component) => component === "..")) return null;
 
   const containerStart = containerIndex + containerMarker.length;
   const containerEnd = value.indexOf("/", containerStart);
+  const importsMarker = "/Library/Application Support/org.hitode.launcher/imports/";
   if (containerEnd <= containerStart || !value.startsWith(importsMarker, containerEnd)) return null;
-  const tail = value.slice(importsIndex + importsMarker.length);
+
+  const tail = value.slice(containerEnd + importsMarker.length);
   const separator = tail.indexOf("/");
   const id = separator < 0 ? tail : tail.slice(0, separator);
   if (!/^[A-Za-z0-9_-]+$/.test(id)) return null;
@@ -31,17 +32,20 @@ function pathsShareCopy(copy: ManagedPath, game: ManagedPath) {
     && (copy.suffix === "" || game.suffix === copy.suffix || game.suffix.startsWith(copy.suffix + "/"));
 }
 
-export function containsManagedCopy(folder: string, path: string) {
-  if (path === folder || path.startsWith(folder + "/")) return true;
-  const game = managedPath(path);
-  const copy = managedPath(folder);
-  return game !== null && copy !== null && pathsShareCopy(copy, game);
-}
-
 export function isStaleManagedCopy(folder: string, path: string) {
   const game = managedPath(path);
   const copy = managedPath(folder);
   return game !== null && copy !== null
     && game.container !== copy.container
     && pathsShareCopy(copy, game);
+}
+
+export function isAssociatedManagedCopy(
+  folder: string,
+  game: { path: string; offline: string | null },
+) {
+  if (!game.offline) {
+    return game.path === folder || game.path.startsWith(folder + "/");
+  }
+  return game.offline === "missing" && isStaleManagedCopy(folder, game.path);
 }
