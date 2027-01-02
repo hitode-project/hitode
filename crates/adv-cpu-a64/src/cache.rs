@@ -64,6 +64,18 @@ pub struct SplitPlacement {
     pub cold: usize,
 }
 
+/// Selects which bounded split sub-arena receives a placement.
+///
+/// `Cold` holds initial Tier-1 translations (including boot-only code);
+/// `Hot` holds promoted/compacted steady-state units in a separate dense
+/// sub-arena so hot code stays packed in minimal L1i / iTLB pages.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArenaKind {
+    Cold,
+    Hot,
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 struct SubArena {
@@ -103,9 +115,12 @@ pub struct CodeCache {
     dirty: Vec<(usize, usize)>,
     /// Monotonic generation updated after every icache synchronization (A64-CTL-3).
     sync_generation: u64,
-    /// Active bounded sub-arena where hot code grows upward and cold code grows
-    /// downward (`arena.end <= self.used <= self.limit`).
+    /// Active bounded sub-arena for cold Tier-1 placements where hot code grows
+    /// upward and cold code grows downward (`arena.end <= self.used <= self.limit`).
     arena: Option<SubArena>,
+    /// Dedicated bounded sub-arena for hot promoted/compacted placements, kept
+    /// physically disjoint from cold Tier-1 allocations.
+    hot_arena: Option<SubArena>,
 }
 
 /// Sort and coalesce overlapping or nearby dirty ranges (within one 128-byte
@@ -204,6 +219,7 @@ impl CodeCache {
             dirty: Vec::new(),
             sync_generation: next_sync_generation(),
             arena: None,
+            hot_arena: None,
         })
     }
 
@@ -285,6 +301,7 @@ impl CodeCache {
         self.used = next;
         self.limit = self.max_len;
         self.arena = None;
+        self.hot_arena = None;
         true
     }
 
@@ -303,6 +320,7 @@ impl CodeCache {
         self.used = start;
         self.limit = end;
         self.arena = None;
+        self.hot_arena = None;
     }
 
     /// Each patchable cross-domain edge can claim its own tail slot.
@@ -370,6 +388,7 @@ impl CodeCache {
         self.limit = self.max_len;
         self.dirty.clear();
         self.arena = None;
+        self.hot_arena = None;
         Some(self.exec.as_ptr() as usize)
     }
 
@@ -391,11 +410,70 @@ impl CodeCache {
         Some(address)
     }
 
-    /// Free bytes remaining inside the currently open hot/cold sub-arena, if any.
+    fn arena_slot(&self, kind: ArenaKind) -> Option<SubArena> {
+        match kind {
+            ArenaKind::Cold => self.arena,
+            ArenaKind::Hot => self.hot_arena,
+        }
+    }
+
+    fn arena_slot_mut(&mut self, kind: ArenaKind) -> &mut Option<SubArena> {
+        match kind {
+            ArenaKind::Cold => &mut self.arena,
+            ArenaKind::Hot => &mut self.hot_arena,
+        }
+    }
+
+    /// Free bytes remaining inside the currently open cold hot/cold sub-arena,
+    /// if any.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn split_arena_remaining(&self) -> usize {
-        self.arena
-            .map_or(0, |arena| arena.cold.saturating_sub(arena.hot))
+        self.split_arena_remaining_for(ArenaKind::Cold)
+    }
+
+    /// Free bytes remaining inside the currently open `kind` sub-arena, if any
+    /// and still valid within the active limit/domain.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn split_arena_remaining_for(&self, kind: ArenaKind) -> usize {
+        let Some(arena) = self.arena_slot(kind) else {
+            return 0;
+        };
+        if arena.end > self.limit {
+            return 0;
+        }
+        if kind == ArenaKind::Cold && self.used > (arena.start / CHUNK + 1) * CHUNK {
+            return 0;
+        }
+        arena.cold.saturating_sub(arena.hot)
+    }
+
+    /// Domain/chunk index owning the active `kind` sub-arena, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn split_arena_chunk(&self, kind: ArenaKind, domain: usize) -> Option<usize> {
+        let arena = self.arena_slot(kind)?;
+        if arena.end > self.limit {
+            return None;
+        }
+        if kind == ArenaKind::Cold && self.used > (arena.start / domain + 1) * domain {
+            return None;
+        }
+        Some(arena.start / domain)
+    }
+
+    /// Closes the active `kind` sub-arena so the next split allocation opens a
+    /// fresh sub-arena at the current cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn close_split_arena(&mut self, kind: ArenaKind) {
+        *self.arena_slot_mut(kind) = None;
+    }
+
+    /// Executable byte range currently occupied by the active `kind` sub-arena,
+    /// for diagnostics and tests.
+    #[cfg(test)]
+    pub fn split_arena_range(&self, kind: ArenaKind) -> Option<Range<usize>> {
+        let arena = self.arena_slot(kind)?;
+        let base = self.base();
+        Some(base + arena.start..base + arena.end)
     }
 
     /// Reserves paired hot and cold ranges inside the current chunk/limit
@@ -409,7 +487,15 @@ impl CodeCache {
         cold_bytes: usize,
         max_span: usize,
     ) -> Option<SplitPlacement> {
-        self.reserve_split_core(hot_bytes, cold_bytes, CHUNK, max_span, false, 0)
+        self.reserve_split_core(
+            ArenaKind::Cold,
+            hot_bytes,
+            cold_bytes,
+            CHUNK,
+            max_span,
+            false,
+            0,
+        )
     }
 
     /// Reserves paired hot and cold ranges within one `domain`-byte chunk
@@ -423,7 +509,22 @@ impl CodeCache {
         domain: usize,
         max_span: usize,
     ) -> Option<SplitPlacement> {
-        self.reserve_split_core(hot_bytes, cold_bytes, domain, max_span, true, 0)
+        self.reserve_split_in_arena(ArenaKind::Cold, hot_bytes, cold_bytes, domain, max_span)
+    }
+
+    /// Reserves paired hot and cold ranges in the selected `kind` sub-arena
+    /// within one `domain`-byte chunk, advancing to the next `domain` and
+    /// growing the lease in place when needed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reserve_split_in_arena(
+        &mut self,
+        kind: ArenaKind,
+        hot_bytes: usize,
+        cold_bytes: usize,
+        domain: usize,
+        max_span: usize,
+    ) -> Option<SplitPlacement> {
+        self.reserve_split_core(kind, hot_bytes, cold_bytes, domain, max_span, true, 0)
     }
 
     /// Atomically reserves paired hot/cold ranges and `tail` bytes from
@@ -436,7 +537,97 @@ impl CodeCache {
         tail: usize,
         max_span: usize,
     ) -> Option<SplitPlacement> {
-        self.reserve_split_core(hot_bytes, cold_bytes, CHUNK, max_span, false, tail)
+        self.reserve_split_core(
+            ArenaKind::Cold,
+            hot_bytes,
+            cold_bytes,
+            CHUNK,
+            max_span,
+            false,
+            tail,
+        )
+    }
+
+    /// Ensures the dedicated `Hot` sub-arena in the current chunk has at least
+    /// `max_bytes` of contiguous free space and reserves `tail` bytes from
+    /// `self.limit` (for downward veneers), returning the executable start
+    /// address without advancing the hot cursor yet.
+    ///
+    /// Pair with [`CodeCache::commit_hot`] using the exact emitted words
+    /// (`words.len() * 4 <= max_bytes`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn prepare_hot_with_tail(
+        &mut self,
+        max_bytes: usize,
+        tail: usize,
+        max_span: usize,
+    ) -> Option<usize> {
+        assert!(max_bytes.is_multiple_of(4));
+        assert!(max_span >= 4 && max_span.is_multiple_of(4));
+        if max_bytes == 0 || max_bytes > max_span {
+            return None;
+        }
+        if let Some(arena) = self.hot_arena {
+            let arena_domain_end = (arena.start / CHUNK + 1) * CHUNK;
+            let free = arena.cold - arena.hot;
+            if self.used <= arena_domain_end && arena.end <= self.limit && free >= max_bytes {
+                if tail != 0 {
+                    if !self.ensure(tail) {
+                        return None;
+                    }
+                    self.limit -= tail;
+                }
+                return Some(self.base() + arena.hot);
+            }
+        }
+        let domain_end = (self.used / CHUNK + 1) * CHUNK;
+        let cur_cap = domain_end.min(self.limit);
+        let cur_avail = cur_cap.saturating_sub(self.used.saturating_add(tail));
+        if cur_avail < max_bytes {
+            return None;
+        }
+        let max_arena = cur_avail.min(max_span) & !3;
+        let mut arena_size = max_arena;
+        if !self.ensure(arena_size.checked_add(tail)?) {
+            if !self.ensure(max_bytes.checked_add(tail)?) {
+                return None;
+            }
+            let avail_in_lease = self.len.saturating_sub(self.used + tail);
+            arena_size = avail_in_lease.min(arena_size) & !3;
+            debug_assert!(arena_size >= max_bytes);
+        }
+        self.limit -= tail;
+        let start = self.used;
+        let end = start + arena_size;
+        self.used = end;
+        self.hot_arena = Some(SubArena {
+            start,
+            end,
+            hot: start,
+            cold: end,
+        });
+        Some(self.base() + start)
+    }
+
+    /// Writes `words` at the address returned by [`CodeCache::prepare_hot_with_tail`]
+    /// and advances the dedicated `Hot` sub-arena cursor by the exact written
+    /// byte length.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn commit_hot(&mut self, address: usize, words: &[u32]) {
+        let bytes = words.len() * 4;
+        let offset = address
+            .checked_sub(self.base())
+            .expect("hot commit address inside the cache");
+        let arena = self.hot_arena.as_mut().expect("active hot sub-arena");
+        assert_eq!(offset, arena.hot, "hot commit matches active hot cursor");
+        assert!(
+            arena.hot + bytes <= arena.cold,
+            "hot commit fits within hot sub-arena"
+        );
+        arena.hot += bytes;
+        if !words.is_empty() {
+            self.emit_at(offset, words);
+        }
     }
 
     /// Writes `hot` and `cold` words into a previously reserved
@@ -489,8 +680,10 @@ impl CodeCache {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
     fn reserve_split_core(
         &mut self,
+        kind: ArenaKind,
         hot_bytes: usize,
         cold_bytes: usize,
         domain: usize,
@@ -531,16 +724,21 @@ impl CodeCache {
             }
         };
 
-        // Fast path: reuse the active sub-arena when it belongs to the current
-        // domain, fits `total`, and keeps hot↔cold within `max_span`.
+        // Fast path: reuse the active `kind` sub-arena when it fits `total` and
+        // keeps hot↔cold within `max_span`. `Hot` sub-arenas survive `self.used`
+        // advancing into later cold chunks (when `tail == 0`) so promoted and
+        // compacted units stay densely packed in minimal iTLB/L1i pages.
         if total <= max_span
-            && let Some(arena) = self.arena
+            && let Some(arena) = self.arena_slot(kind)
         {
             let arena_domain_end = (arena.start / domain + 1) * domain;
+            let domain_ok = match kind {
+                ArenaKind::Cold => self.used <= arena_domain_end,
+                ArenaKind::Hot => tail == 0 || self.used <= arena_domain_end,
+            };
             let free = arena.cold - arena.hot;
             let span_ok = cold_bytes == 0 || free <= max_span;
-            if self.used <= arena_domain_end && arena.end <= self.limit && free >= total && span_ok
-            {
+            if domain_ok && arena.end <= self.limit && free >= total && span_ok {
                 if tail != 0 {
                     if !self.ensure(tail) {
                         return None;
@@ -548,7 +746,7 @@ impl CodeCache {
                     self.limit -= tail;
                 }
                 let base = self.base();
-                let placement = alloc_from_arena(self.arena.as_mut().unwrap(), base);
+                let placement = alloc_from_arena(self.arena_slot_mut(kind).as_mut().unwrap(), base);
                 return Some(placement);
             }
         }
@@ -616,6 +814,9 @@ impl CodeCache {
         }
 
         self.limit -= tail;
+        if skip != 0 {
+            self.arena = None;
+        }
         self.used += skip;
         let start = self.used;
         let end = start + arena_size;
@@ -628,7 +829,7 @@ impl CodeCache {
         };
         let base = self.base();
         let placement = alloc_from_arena(&mut arena, base);
-        self.arena = Some(arena);
+        *self.arena_slot_mut(kind) = Some(arena);
         Some(placement)
     }
 
@@ -679,6 +880,7 @@ impl CodeCache {
         self.order.clear();
         self.limit = self.max_len;
         self.arena = None;
+        self.hot_arena = None;
         // Later appends reuse the space and are synchronized themselves.
         self.dirty.retain(|&(start, _)| start < keep);
     }
@@ -1787,5 +1989,92 @@ pub(crate) mod tests {
         assert!(tbz_delta > 0 && tbz_delta < HOT_COLD_ARENA_TBZ as isize);
         assert!(relocate_split_code(&mut hot, &mut cold, tbz_delta, &[]));
         assert_eq!(hot[0], tbz(true, Reg::new(0), 0, 8 + tbz_delta as i32));
+    }
+
+    // spec: A64-CTL-1, A64-CTL-2
+    #[test]
+    fn cold_and_hot_split_sub_arenas_stay_disjoint_and_reset_on_lifecycle_ops() {
+        let mut cache = CodeCache::with_limit(2 * CHUNK, 4 * CHUNK, 2 * CHUNK).unwrap();
+        let base = cache.base();
+
+        // Interleave Cold and Hot split allocations in chunk 0.
+        let c0 = cache
+            .reserve_split_in_arena(ArenaKind::Cold, 64, 64, CHUNK, HOT_COLD_ARENA)
+            .unwrap();
+        let h0 = cache
+            .reserve_split_in_arena(ArenaKind::Hot, 32, 32, CHUNK, HOT_COLD_ARENA)
+            .unwrap();
+        let c1 = cache
+            .reserve_split_in_arena(ArenaKind::Cold, 64, 64, CHUNK, HOT_COLD_ARENA)
+            .unwrap();
+        let h1 = cache
+            .reserve_split_in_arena(ArenaKind::Hot, 32, 32, CHUNK, HOT_COLD_ARENA)
+            .unwrap();
+
+        let cold_range = cache.split_arena_range(ArenaKind::Cold).unwrap();
+        let hot_range = cache.split_arena_range(ArenaKind::Hot).unwrap();
+        assert!(
+            cold_range.end <= hot_range.start || hot_range.end <= cold_range.start,
+            "cold {cold_range:#x?} and hot {hot_range:#x?} sub-arenas must be disjoint"
+        );
+        assert_eq!(c1.hot, c0.hot + 64);
+        assert_eq!(c1.cold + 64, c0.cold);
+        assert_eq!(h1.hot, h0.hot + 32);
+        assert_eq!(h1.cold + 32, h0.cold);
+        assert_eq!(cache.split_arena_chunk(ArenaKind::Cold, CHUNK), Some(0));
+        assert_eq!(cache.split_arena_chunk(ArenaKind::Hot, CHUNK), Some(0));
+
+        // Advance Cold into chunk 1 via `ensure_in_domain`: Hot sub-arena in
+        // chunk 0 must remain live so subsequent Hot units still pack densely
+        // with h0/h1.
+        assert!(cache.ensure(CHUNK - 16 - cache.used()));
+        cache.used = CHUNK - 16;
+        assert!(cache.ensure_in_domain(64, CHUNK));
+        let c2 = cache
+            .reserve_split_in_arena(ArenaKind::Cold, 64, 64, CHUNK, HOT_COLD_ARENA)
+            .unwrap();
+        assert_eq!((c2.hot - base) / CHUNK, 1);
+        assert_eq!(cache.split_arena_chunk(ArenaKind::Cold, CHUNK), Some(1));
+        assert_eq!(cache.split_arena_chunk(ArenaKind::Hot, CHUNK), Some(0));
+        let h2 = cache
+            .reserve_split_in_arena(ArenaKind::Hot, 32, 0, CHUNK, HOT_COLD_ARENA)
+            .unwrap();
+        assert_eq!(h2.hot, h1.hot + 32);
+        assert_eq!(h2.cold, h2.hot + 32);
+        assert!(hot_range.contains(&h2.hot));
+
+        // `select` resets both Cold and Hot sub-arenas; `prepare_hot_with_tail` +
+        // `commit_hot` writes executable code at the hot cursor and reserves tail.
+        cache.select(CHUNK, 2 * CHUNK);
+        assert_eq!(cache.split_arena_remaining_for(ArenaKind::Cold), 0);
+        assert_eq!(cache.split_arena_remaining_for(ArenaKind::Hot), 0);
+        assert!(cache.split_arena_range(ArenaKind::Hot).is_none());
+        let fn_addr = cache.prepare_hot_with_tail(64, 24, HOT_COLD_ARENA).unwrap();
+        assert_eq!(cache.limit, 2 * CHUNK - 24);
+        let code = [movz(W, Reg::new(0), 123, 0), ret(Reg::LR)];
+        cache.commit_hot(fn_addr, &code);
+        let next_fn = cache.prepare_hot_with_tail(64, 12, HOT_COLD_ARENA).unwrap();
+        assert_eq!(next_fn, fn_addr + 8);
+        cache.commit_hot(next_fn, &[movz(W, Reg::new(0), 456, 0), ret(Reg::LR)]);
+        cache.sync();
+        assert_eq!(call(fn_addr), 123);
+        assert_eq!(call(next_fn), 456);
+
+        // `truncate` clears both arenas.
+        cache.truncate(0);
+        assert_eq!(cache.split_arena_remaining_for(ArenaKind::Cold), 0);
+        assert_eq!(cache.split_arena_remaining_for(ArenaKind::Hot), 0);
+        assert!(cache.split_arena_range(ArenaKind::Hot).is_none());
+
+        // `relocate` (when a larger lease is available) also clears both arenas.
+        let _ = cache
+            .reserve_split_in_arena(ArenaKind::Hot, 32, 32, CHUNK, HOT_COLD_ARENA)
+            .unwrap();
+        assert!(cache.split_arena_range(ArenaKind::Hot).is_some());
+        if cache.relocate(3 * CHUNK).is_some() {
+            assert_eq!(cache.split_arena_remaining_for(ArenaKind::Cold), 0);
+            assert_eq!(cache.split_arena_remaining_for(ArenaKind::Hot), 0);
+            assert!(cache.split_arena_range(ArenaKind::Hot).is_none());
+        }
     }
 }

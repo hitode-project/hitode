@@ -6,14 +6,14 @@ use super::{
     compile::{Compiler64, Job},
     fault, flags,
     kernels::Kernel,
-    memory::{Original, Redirects},
+    memory::{MAX_MAPPING_RESTORES, Original, RESTORE_GRANULE_SHIFT, Redirects},
     offload::{OffloadPlan, Outcome, Pool},
     plan::{self, Bridge, Relink},
     shadow::{Fiber, Ibt, LoopCounts, Runtime},
     ssa, tier1, tier2,
 };
 use crate::{
-    cache::{CHUNK, CodeCache, HOT_COLD_ARENA, relocate_split_code},
+    cache::{ArenaKind, CHUNK, CodeCache, HOT_COLD_ARENA, relocate_split_code},
     encode as a,
     policy::{
         amd64::{HOT, PAUSE_BURST, TRACE},
@@ -44,6 +44,10 @@ type Origin = (u64, usize);
 const VENEER_WORDS: usize = 3;
 const VENEER_SLOTS: usize = 256;
 const VENEER_SLAB_BYTES: usize = VENEER_SLOTS * VENEER_WORDS * 4;
+/// Cap on cumulative hot-section bytes compacted into `ArenaKind::Hot` since
+/// the last cache clear so steady-state hot working sets pack into a few
+/// 512 KiB sub-arenas without unbounded background recompilation.
+const COMPACT_BUDGET: usize = 4 << 20;
 
 /// One independently reusable range. An older body can still be linked
 /// after a checked rebuild, so record every placement, not just the last.
@@ -84,6 +88,8 @@ enum Promotion {
         insns: Vec<Instruction>,
     },
     Pending(u64, Box<[(u64, usize)]>),
+    /// Hot-working-set compaction of an identical Tier-1 trace into `ArenaKind::Hot`.
+    Compacting(u64, Box<[(u64, usize)]>),
     /// Runs in execution order, frozen for checked and bounded rebuilds.
     Stitched(Box<[(u64, usize)]>),
 }
@@ -119,6 +125,9 @@ struct Entry {
     can_discover: bool,
     checked: bool,
     sampled: bool,
+    /// True once placed into `CodeCache`'s dedicated `ArenaKind::Hot` sub-arena
+    /// (or excluded from compaction), preventing redundant re-compaction.
+    compacted: bool,
     /// True once a caller linked a dead-flag-eliding fast branch directly to
     /// this entry; an entry guard failure must rebuild and execute this entry
     /// so its flag-killing prefix runs before returning to the owner.
@@ -134,12 +143,10 @@ fn code_pages(insns: &[Instruction]) -> impl Iterator<Item = u64> {
     })
 }
 
-const MAX_MAPPING_RESTORES: u8 = 4;
-
 impl Redirects {
     fn redirect(&mut self, cache: &mut CodeCache, site: Site, addr: u64) {
         let pc = cache.base() + site.offset;
-        self.originals.entry(pc).or_insert_with(|| Original {
+        self.insert_original(pc, || Original {
             rip: site.tlb_rip.unwrap(),
             word: cache.word(pc),
             addr,
@@ -152,20 +159,69 @@ impl Redirects {
         );
     }
 
-    /// Re-check all redirected sites after a mapping/protection change (e.g.
-    /// VirtualProtect or clearing PAGE_GUARD on a 16 KiB host granule) and
-    /// restore sites whose faulting operand is now directly accessible.
-    fn restore_on_mapping_change(&mut self, cache: &mut CodeCache, memory: &SparseMemory) {
-        if self.originals.is_empty() {
+    /// Re-check redirected sites on unlocked granules after a mapping/protection
+    /// upgrade (e.g. VirtualProtect or clearing PAGE_GUARD on a 16 KiB host
+    /// granule) and restore sites whose faulting operand is now directly accessible.
+    fn restore_on_mapping_change(
+        &mut self,
+        cache: &mut CodeCache,
+        memory: &SparseMemory,
+        unlocked_ranges: Option<&[(u64, u64)]>,
+    ) {
+        if self.by_granule.is_empty() {
             return;
         }
-        let mut restored_pcs = Vec::new();
-        for (&pc, &orig) in &self.originals {
-            if self.mapping_restores.get(&orig.rip).copied().unwrap_or(0) >= MAX_MAPPING_RESTORES {
-                continue;
+        let mut restored_pcs: Vec<(usize, Original)> = Vec::new();
+        let mut inspect_bucket = |pcs: &[usize]| {
+            for &pc in pcs {
+                let Some(&orig) = self.originals.get(&pc) else {
+                    continue;
+                };
+                if self.mapping_restores.get(&orig.rip).copied().unwrap_or(0)
+                    >= MAX_MAPPING_RESTORES
+                {
+                    continue;
+                }
+                if memory.directly_accessible(orig.addr, orig.width as usize, orig.write)
+                    && !restored_pcs.iter().any(|&(seen, _)| seen == pc)
+                {
+                    restored_pcs.push((pc, orig));
+                }
             }
-            if memory.directly_accessible(orig.addr, orig.width as usize, orig.write) {
-                restored_pcs.push((pc, orig));
+        };
+        if let Some(ranges) = unlocked_ranges {
+            let total_granules: u64 = ranges
+                .iter()
+                .map(|&(start, last)| {
+                    (last >> RESTORE_GRANULE_SHIFT)
+                        .saturating_sub(start >> RESTORE_GRANULE_SHIFT)
+                        .saturating_add(1)
+                })
+                .fold(0u64, u64::saturating_add);
+            if total_granules <= self.by_granule.len() as u64 {
+                for &(start, last) in ranges {
+                    let first_g = start >> RESTORE_GRANULE_SHIFT;
+                    let last_g = last >> RESTORE_GRANULE_SHIFT;
+                    for g in first_g..=last_g {
+                        if let Some(pcs) = self.by_granule.get(&g) {
+                            inspect_bucket(pcs);
+                        }
+                    }
+                }
+            } else {
+                for (&g, pcs) in &self.by_granule {
+                    let matches = ranges.iter().any(|&(start, last)| {
+                        g >= (start >> RESTORE_GRANULE_SHIFT)
+                            && g <= (last >> RESTORE_GRANULE_SHIFT)
+                    });
+                    if matches {
+                        inspect_bucket(pcs);
+                    }
+                }
+            }
+        } else {
+            for pcs in self.by_granule.values() {
+                inspect_bucket(pcs);
             }
         }
         if restored_pcs.is_empty() {
@@ -173,7 +229,7 @@ impl Redirects {
         }
         let _batch = crate::cache::write_batch();
         for (pc, orig) in restored_pcs {
-            self.originals.remove(&pc);
+            self.remove_original(pc);
             self.known.remove(&orig.rip);
             self.fault_counts.remove(&orig.rip);
             *self.mapping_restores.entry(orig.rip).or_default() += 1;
@@ -195,14 +251,19 @@ fn append(
     redirects: &mut Redirects,
     unit: &mut tier1::Unit,
     split: bool,
+    arena: ArenaKind,
 ) -> Result<Placement, usize> {
     let total_bytes = unit.words.len() * 4;
     let hot_bytes = unit.hot_end * 4;
     let cold_bytes = total_bytes.saturating_sub(hot_bytes);
-    let use_split = split && hot_bytes > 0 && cold_bytes > 0 && total_bytes <= HOT_COLD_ARENA;
+    let use_split = split
+        && hot_bytes > 0
+        && (cold_bytes > 0 || arena == ArenaKind::Hot)
+        && total_bytes <= HOT_COLD_ARENA;
 
-    let active_chunk = (use_split && cache.split_arena_remaining() >= total_bytes)
-        .then(|| (cache.used() - 1) / CHUNK)
+    let active_chunk = (use_split && cache.split_arena_remaining_for(arena) >= total_bytes)
+        .then(|| cache.split_arena_chunk(arena, CHUNK))
+        .flatten()
         .filter(|&idx| {
             chunks
                 .get(idx)
@@ -254,20 +315,35 @@ fn append(
                 .expect("reserved chunk veneer slab");
             veneers = Some((start, start + VENEER_SLAB_BYTES));
         }
+        if use_split
+            && cache
+                .split_arena_chunk(arena, CHUNK)
+                .is_some_and(|old| old != idx)
+        {
+            cache.close_split_arena(arena);
+        }
         (idx, stubs, veneers)
     };
 
     let (placement, hot_off, cold_off) = if use_split {
         let split_pos = cache
-            .reserve_split_in_domain(hot_bytes, cold_bytes, CHUNK, HOT_COLD_ARENA)
+            .reserve_split_in_arena(arena, hot_bytes, cold_bytes, CHUNK, HOT_COLD_ARENA)
             .expect("reserved split AMD64 body");
         debug_assert_eq!((split_pos.hot - cache.base()) / CHUNK, index);
-        debug_assert_eq!((split_pos.cold - cache.base()) / CHUNK, index);
-        let cold_delta = split_pos.cold as isize - (split_pos.hot + hot_bytes) as isize;
-        let data_ranges = unit.cold_data.as_slice();
-        let (hot_words, cold_words) = unit.words.split_at_mut(unit.hot_end);
-        let relocated = relocate_split_code(hot_words, cold_words, cold_delta, data_ranges);
-        assert!(relocated, "AMD64 Tier-1 split relocation exceeded reach");
+        if cold_bytes > 0 {
+            debug_assert_eq!((split_pos.cold - cache.base()) / CHUNK, index);
+        }
+        let cold_delta = if cold_bytes > 0 {
+            split_pos.cold as isize - (split_pos.hot + hot_bytes) as isize
+        } else {
+            0
+        };
+        if cold_bytes > 0 {
+            let data_ranges = unit.cold_data.as_slice();
+            let (hot_words, cold_words) = unit.words.split_at_mut(unit.hot_end);
+            let relocated = relocate_split_code(hot_words, cold_words, cold_delta, data_ranges);
+            assert!(relocated, "AMD64 Tier-1 split relocation exceeded reach");
+        }
         if let Some(bind) = &unit.stubs {
             let (_enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
             let addr_of = |at: usize| {
@@ -291,18 +367,20 @@ fn append(
             &unit.words[..unit.hot_end],
             &unit.words[unit.hot_end..],
         );
-        for l in &mut unit.links {
-            if l.offset >= hot_bytes {
-                l.offset = (l.offset as isize + cold_delta) as usize;
-            }
-            if l.cold >= hot_bytes {
-                l.cold = (l.cold as isize + cold_delta) as usize;
+        if cold_delta != 0 {
+            for l in &mut unit.links {
+                if l.offset >= hot_bytes {
+                    l.offset = (l.offset as isize + cold_delta) as usize;
+                }
+                if l.cold >= hot_bytes {
+                    l.cold = (l.cold as isize + cold_delta) as usize;
+                }
             }
         }
         (
             Placement {
                 root: split_pos.hot,
-                cold: Some(split_pos.cold),
+                cold: (cold_bytes > 0).then_some(split_pos.cold),
             },
             split_pos.hot - cache.base(),
             split_pos.cold - cache.base(),
@@ -388,6 +466,7 @@ pub(super) struct Store {
     cache: Option<CodeCache>,
     compiler: Option<Compiler64>,
     pub async_tier2_compilations: u64,
+    compacted_bytes: usize,
     pool: Option<Pool>,
     pub offloaded_loop_runs: u64,
     pub offloaded_iterations: u64,
@@ -401,7 +480,7 @@ pub(super) struct Store {
     legacy: FxHashMap<u64, LegacyValue>,
     unavailable: bool,
     identity: (u64, u64),
-    mapping_generation: u64,
+    mapping_unlock_generation: u64,
     entries: FxHashMap<u64, Entry>,
     chunks: Vec<Chunk>,
     pages: FxHashMap<u64, (u64, Vec<Origin>)>,
@@ -494,7 +573,8 @@ impl Store {
         self.values.clear();
         self.legacy.clear();
         self.chunks.clear();
-        self.redirects.originals.clear();
+        self.redirects.clear_originals();
+        self.compacted_bytes = 0;
         self.warm.reset();
         self.reset_links();
         if let Some(cache) = &mut self.cache {
@@ -518,8 +598,7 @@ impl Store {
         let Range { start, end } = cache.chunk_range(index);
         let base = cache.base();
         self.redirects
-            .originals
-            .retain(|pc, _| !(start..end).contains(&(*pc - base)));
+            .retain_originals(|pc| !(start..end).contains(&(pc - base)));
         let owners = std::mem::take(&mut self.chunks[index].owners);
         self.retire(owners);
         // Bounded prefixes have no owner in their chunk.
@@ -562,10 +641,7 @@ impl Store {
                 false
             });
         }
-        self.redirects.known.clear();
-        self.redirects.fault_counts.clear();
-        self.redirects.checked_restores.clear();
-        self.redirects.mapping_restores.clear();
+        self.redirects.reset_state();
         self.retire(stale);
     }
 
@@ -610,10 +686,7 @@ impl Store {
     fn reset_links(&mut self) {
         self.ibt.clear();
         self.prefixes.clear();
-        self.redirects.known.clear();
-        self.redirects.fault_counts.clear();
-        self.redirects.checked_restores.clear();
-        self.redirects.mapping_restores.clear();
+        self.redirects.reset_state();
         self.reset_fibers();
     }
 
@@ -654,11 +727,13 @@ impl Store {
             };
             // A checked rebuild or a rollover can replace the entry even
             // without a guest code write.
-            if !matches!(entry.promotion, Promotion::Pending(ticket, _) if ticket == result.ticket)
-            {
-                continue;
-            }
-            let bridge = (result.ssa.as_ref().is_some_and(|s| s.linkable)
+            let compact_only = match entry.promotion {
+                Promotion::Pending(ticket, _) if ticket == result.ticket => false,
+                Promotion::Compacting(ticket, _) if ticket == result.ticket => true,
+                _ => continue,
+            };
+            let bridge = (!compact_only
+                && result.ssa.as_ref().is_some_and(|s| s.linkable)
                 && !entry.back.is_empty()
                 && entry.kernel.is_none()
                 && result.kernel.is_none()
@@ -671,37 +746,109 @@ impl Store {
                 ));
                 offset
             });
-            // Both bodies live in the same chunk, including their recovery sites.
-            let private = result.ssa.as_ref().map_or(0, |ssa| ssa.words.len());
-            let bytes = (result.unit.words.len() + private) * 4
-                + VENEER_SLAB_BYTES
-                + result
-                    .unit
-                    .stubs
-                    .as_ref()
-                    .map_or(0, |s| abi::stubs(s.guest).0.len() * 4);
-            while !self.cache.as_mut().unwrap().ensure_in_domain(bytes, CHUNK) {
-                self.rollover(bytes);
-                if !self.entries.contains_key(&result.rip) {
-                    break;
+            let placed = if result.ssa.is_some() {
+                // Both bodies live in the same chunk, including their recovery sites.
+                let private = result.ssa.as_ref().map_or(0, |ssa| ssa.words.len());
+                let bytes = (result.unit.words.len() + private) * 4
+                    + VENEER_SLAB_BYTES
+                    + result
+                        .unit
+                        .stubs
+                        .as_ref()
+                        .map_or(0, |s| abi::stubs(s.guest).0.len() * 4);
+                while !self.cache.as_mut().unwrap().ensure_in_domain(bytes, CHUNK) {
+                    self.rollover(bytes);
+                    if !self.entries.contains_key(&result.rip) {
+                        break;
+                    }
                 }
-            }
+                if !self.entries.contains_key(&result.rip) {
+                    continue;
+                }
+                let cache = self.cache.as_mut().unwrap();
+                append(
+                    cache,
+                    &mut self.chunks,
+                    &mut self.redirects,
+                    &mut result.unit,
+                    false,
+                    ArenaKind::Cold,
+                )
+                .expect("reserved optimized body")
+            } else {
+                let mut placed = None;
+                while placed.is_none() {
+                    let cache = self.cache.as_mut().unwrap();
+                    match append(
+                        cache,
+                        &mut self.chunks,
+                        &mut self.redirects,
+                        &mut result.unit,
+                        true,
+                        ArenaKind::Hot,
+                    ) {
+                        Ok(pos) => placed = Some(pos),
+                        Err(need) => {
+                            self.rollover(need);
+                            if !self.entries.contains_key(&result.rip) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some(pos) = placed else {
+                    continue;
+                };
+                pos
+            };
             let Some(entry) = self.entries.get_mut(&result.rip) else {
                 continue;
             };
             let cache = self.cache.as_mut().unwrap();
-            let placed = append(
-                cache,
-                &mut self.chunks,
-                &mut self.redirects,
-                &mut result.unit,
-                result.ssa.is_none(),
-            )
-            .expect("reserved optimized body");
             let root = placed.root;
             self.chunks[(root - cache.base()) / CHUNK]
                 .owners
                 .push((result.rip, entry.born));
+            let hot_bytes = result.unit.hot_end * 4;
+            if compact_only {
+                let previous = match std::mem::replace(&mut entry.promotion, Promotion::None) {
+                    Promotion::Compacting(_, runs) => runs,
+                    _ => unreachable!(),
+                };
+                entry.promotion = if previous.is_empty() {
+                    Promotion::None
+                } else {
+                    Promotion::Stitched(previous)
+                };
+                entry.compacted = true;
+                self.compacted_bytes += hot_bytes;
+                if let Some(cold) = placed.cold {
+                    crate::jit_map::record64(
+                        root,
+                        &result.unit.words[..result.unit.hot_end],
+                        result.rip,
+                        result.count as u32,
+                        "a64-hot",
+                    );
+                    crate::jit_map::record64(
+                        cold,
+                        &result.unit.words[result.unit.hot_end..],
+                        result.rip,
+                        0,
+                        "a64-hot-cold",
+                    );
+                } else {
+                    crate::jit_map::record64(
+                        root,
+                        &result.unit.words,
+                        result.rip,
+                        result.count as u32,
+                        "a64-hot",
+                    );
+                }
+                self.compact_relink(result.rip, root, result.unit.entry, result.unit.links);
+                continue;
+            }
             let ssa = result.ssa.and_then(|ssa| {
                 let offset = cache.used();
                 let start = cache.append(&ssa.words)?;
@@ -723,6 +870,10 @@ impl Store {
                 kernels.push(Box::new(kernel));
             }
             let owned = entry.kernel.is_some() || result.plan.is_some() || ssa.is_some();
+            if ssa.is_none() {
+                entry.compacted = true;
+                self.compacted_bytes += hot_bytes;
+            }
             if let Some(cold) = placed.cold {
                 crate::jit_map::record64(
                     root,
@@ -768,6 +919,36 @@ impl Store {
                 self.join(result.rip);
             }
         }
+    }
+
+    /// Repoints an identical Tier-1 entry whose code was compacted into
+    /// `ArenaKind::Hot`, preserving `fast_flags` direct callers and `entry.region`.
+    fn compact_relink(&mut self, rip: u64, root: usize, start: usize, links: Vec<tier1::Link>) {
+        let entry = self.entries.get_mut(&rip).unwrap();
+        let cache = self.cache.as_mut().unwrap();
+        let body = root + start;
+        entry.root = root;
+        entry.body = body;
+        let origin = (rip, entry.born);
+        if !matches!(entry.promotion, Promotion::MonoSha256) {
+            self.ibt.update(rip, body);
+        }
+        let mut cursor = self.edges.linked.walk(rip);
+        while let Some(mut patch) = self.edges.linked.next(&mut cursor) {
+            if links::live(&self.entries, patch.source) {
+                link(cache, &mut self.chunks, &mut patch, body);
+            }
+        }
+        let entry = self.entries.get_mut(&rip).unwrap();
+        for patch in std::mem::take(&mut entry.back) {
+            self.edges.enter(cache, &mut self.chunks, rip, patch, body);
+        }
+        for l in &links {
+            let patch = Patch::new(l, root, origin);
+            self.edges
+                .connect(cache, &mut self.chunks, &mut self.entries, patch, l.target);
+        }
+        cache.sync();
     }
 
     /// Runs a region between its neighbors without the owner. The owner
@@ -976,41 +1157,163 @@ impl Store {
         }
     }
 
-    /// A chain that runs out of fuel already identifies a busy entry and
-    /// supplies its registers. No branch poll or scan of the cache is needed.
-    fn grow(&mut self, memory: &mut SparseMemory, state: &Amd64State) {
-        let rip = state.rip;
-        let Some(entry) = self.entries.get_mut(&rip) else {
+    /// Reconstructs the exact Tier-1 guest instructions currently owned by `rip`.
+    fn decode_existing(&self, memory: &mut SparseMemory, rip: u64) -> Option<Vec<Instruction>> {
+        let entry = self.entries.get(&rip)?;
+        let count = entry.count as usize;
+        let mut insns = Vec::with_capacity(count);
+        if let Promotion::Stitched(runs) = &entry.promotion
+            && !runs.is_empty()
+        {
+            for &(start, len) in runs {
+                if insns.len() == count {
+                    break;
+                }
+                insns.extend(trace_until(
+                    memory,
+                    start,
+                    len.min(count - insns.len()),
+                    u64::MAX,
+                ));
+            }
+            orient_branches(&mut insns);
+        } else {
+            insns = trace_until(memory, rip, count, u64::MAX);
+        }
+        if insns.len() != count
+            || insns.is_empty()
+            || insns
+                .iter()
+                .any(|i| i.is_string_instruction() || LegacyValue::supports(i))
+        {
+            return None;
+        }
+        Some(insns)
+    }
+
+    /// Submits an existing hot Tier-1 entry for identical-trace compaction into
+    /// `ArenaKind::Hot`.
+    fn submit_compact_target(&mut self, memory: &mut SparseMemory, rip: u64) {
+        if self
+            .compiler
+            .as_ref()
+            .is_none_or(|c| c.outstanding >= crate::policy::amd64::MAX_JOBS)
+        {
+            return;
+        }
+        let Some(entry) = self.entries.get(&rip) else {
             return;
         };
-        if entry.sampled
+        if entry.compacted
+            || entry.sampled
             || entry.region.is_some()
             || entry.kernel.is_some()
             || !matches!(entry.promotion, Promotion::None | Promotion::Stitched(_))
         {
             return;
         }
+        let Some(insns) = self.decode_existing(memory, rip) else {
+            if let Some(entry) = self.entries.get_mut(&rip) {
+                entry.compacted = true;
+            }
+            return;
+        };
+        let exit_live = flags::exit_liveness(memory, &insns);
+        let entry = self.entries.get_mut(&rip).unwrap();
+        let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
+            rip,
+            identity: self.identity,
+            insns,
+            extended: false,
+            path: true,
+            window: memory.aperture().map(Into::into),
+            features: self.features.unwrap_or_else(HostFeatures::get),
+            counter: entry.counter,
+            checked: entry.checked,
+            exit_live,
+            pointer: 0,
+        }) else {
+            return;
+        };
+        let previous = match std::mem::replace(&mut entry.promotion, Promotion::None) {
+            Promotion::Stitched(runs) => runs,
+            _ => Box::default(),
+        };
+        entry.promotion = Promotion::Compacting(ticket, previous);
+    }
+
+    /// A chain that runs out of fuel already identifies a busy entry and
+    /// supplies its registers. No branch poll or scan of the cache is needed.
+    fn grow(&mut self, memory: &mut SparseMemory, state: &Amd64State) {
+        let rip = state.rip;
+        let can_compact = self.compacted_bytes < COMPACT_BUDGET
+            && self
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.used() > 2 * HOT_COLD_ARENA);
+        let Some(entry) = self.entries.get_mut(&rip) else {
+            return;
+        };
+        let want_compact = can_compact && !entry.compacted;
+        if (entry.sampled && !want_compact)
+            || entry.region.is_some()
+            || entry.kernel.is_some()
+            || !matches!(entry.promotion, Promotion::None | Promotion::Stitched(_))
+        {
+            return;
+        }
+        let was_sampled = entry.sampled;
         entry.sampled = true;
         let original = entry.count;
-        let mut path = decode_path(memory, rip, MAX_INSTRUCTIONS, u64::MAX);
-        if path.is_empty()
-            || path
-                .iter()
-                .any(|i| i.is_string_instruction() || LegacyValue::supports(i))
-        {
-            return;
-        }
-        self.extend(memory, &mut path, Some(state), MAX_INSTRUCTIONS);
-        let same = match &self.entries[&rip].promotion {
-            Promotion::Stitched(runs) => paths(&path)
-                .map(|part| (part[0].ip(), part.len()))
-                .eq(runs.iter().copied()),
-            _ => paths(&path).nth(1).is_none() && path.len() as u64 <= original,
+        let (path, compact_only) = if was_sampled {
+            let Some(insns) = self.decode_existing(memory, rip) else {
+                if let Some(entry) = self.entries.get_mut(&rip) {
+                    entry.compacted = true;
+                }
+                return;
+            };
+            (insns, true)
+        } else {
+            let mut path = decode_path(memory, rip, MAX_INSTRUCTIONS, u64::MAX);
+            if path.is_empty()
+                || path
+                    .iter()
+                    .any(|i| i.is_string_instruction() || LegacyValue::supports(i))
+            {
+                if let Some(entry) = self.entries.get_mut(&rip) {
+                    entry.compacted = true;
+                }
+                return;
+            }
+            self.extend(memory, &mut path, Some(state), MAX_INSTRUCTIONS);
+            let same = match &self.entries[&rip].promotion {
+                Promotion::Stitched(runs) => paths(&path)
+                    .map(|part| (part[0].ip(), part.len()))
+                    .eq(runs.iter().copied()),
+                _ => paths(&path).nth(1).is_none() && path.len() as u64 <= original,
+            };
+            let no_growth = same
+                || (path.len() as u64 <= original && !path.iter().any(|i| i.mnemonic() == M::Call));
+            if no_growth {
+                if !want_compact {
+                    return;
+                }
+                let exact = if same && path.len() as u64 == original {
+                    path
+                } else {
+                    let Some(insns) = self.decode_existing(memory, rip) else {
+                        if let Some(entry) = self.entries.get_mut(&rip) {
+                            entry.compacted = true;
+                        }
+                        return;
+                    };
+                    insns
+                };
+                (exact, true)
+            } else {
+                (path, false)
+            }
         };
-        if same || (path.len() as u64 <= original && !path.iter().any(|i| i.mnemonic() == M::Call))
-        {
-            return;
-        }
         if self.compiler.is_none() {
             self.compiler = Compiler64::new().ok();
         }
@@ -1020,12 +1323,33 @@ impl Store {
             .is_none_or(|c| c.outstanding == crate::policy::amd64::MAX_JOBS)
         {
             if self.compiler.is_some() {
-                self.entries.get_mut(&rip).unwrap().sampled = false;
+                self.entries.get_mut(&rip).unwrap().sampled = was_sampled;
             }
             return;
         }
-        for part in paths(&path) {
-            watch_path(memory, part);
+        // Collect up to 2 direct linked targets to sweep the hot working set
+        // into `ArenaKind::Hot` alongside `rip`.
+        let mut sweep_targets = [0u64; 2];
+        let mut sweep_len = 0usize;
+        if can_compact {
+            for insn in &path {
+                if sweep_len == sweep_targets.len() {
+                    break;
+                }
+                if insn.is_call_near() || insn.is_jmp_short_or_near() || insn.is_jcc_short_or_near()
+                {
+                    let to = insn.near_branch_target();
+                    if to != rip && !sweep_targets[..sweep_len].contains(&to) {
+                        sweep_targets[sweep_len] = to;
+                        sweep_len += 1;
+                    }
+                }
+            }
+        }
+        if !compact_only {
+            for part in paths(&path) {
+                watch_path(memory, part);
+            }
         }
         let exit_live = flags::exit_liveness(memory, &path);
         let entry = self.entries.get_mut(&rip).unwrap();
@@ -1042,30 +1366,39 @@ impl Store {
             exit_live,
             pointer: state.regs[5].wrapping_sub(state.regs[4]),
         }) else {
-            entry.sampled = false;
+            entry.sampled = was_sampled;
             return;
         };
-        for base in code_pages(&path) {
-            let users = &mut self
-                .pages
-                .entry(base)
-                .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
-                .1;
-            let origin = (rip, entry.born);
-            if users.last() != Some(&origin) {
-                users.push(origin);
+        if !compact_only {
+            for base in code_pages(&path) {
+                let users = &mut self
+                    .pages
+                    .entry(base)
+                    .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
+                    .1;
+                let origin = (rip, entry.born);
+                if users.last() != Some(&origin) {
+                    users.push(origin);
+                }
             }
-        }
-        for i in &path {
-            if let Some(value) = SimdValue::decode(i) {
-                self.values.insert(i.ip(), value);
+            for i in &path {
+                if let Some(value) = SimdValue::decode(i) {
+                    self.values.insert(i.ip(), value);
+                }
             }
         }
         let previous = match std::mem::replace(&mut entry.promotion, Promotion::None) {
             Promotion::Stitched(runs) => runs,
             _ => Box::default(),
         };
-        entry.promotion = Promotion::Pending(ticket, previous);
+        entry.promotion = if compact_only {
+            Promotion::Compacting(ticket, previous)
+        } else {
+            Promotion::Pending(ticket, previous)
+        };
+        for &target in &sweep_targets[..sweep_len] {
+            self.submit_compact_target(memory, target);
+        }
     }
 
     fn stitch(
@@ -1079,7 +1412,9 @@ impl Store {
             return;
         };
         if let Some(entry) = self.entries.get(&first.ip()) {
-            if let Promotion::Stitched(runs) | Promotion::Pending(_, runs) = &entry.promotion
+            if let Promotion::Stitched(runs)
+            | Promotion::Pending(_, runs)
+            | Promotion::Compacting(_, runs) = &entry.promotion
                 && !runs.is_empty()
             {
                 let count = entry.count.min(fuel) as usize;
@@ -1198,6 +1533,7 @@ impl Store {
             &mut self.redirects,
             &mut unit,
             true,
+            ArenaKind::Cold,
         ) {
             Ok(placed) => placed,
             Err(bytes) => {
@@ -1309,6 +1645,7 @@ impl Store {
                 can_discover,
                 checked,
                 sampled: false,
+                compacted: false,
                 fast_flag_entry: false,
                 ahead: 0,
             },
@@ -1440,16 +1777,24 @@ impl Store {
         let key = (memory.id(), memory.code_generation());
         if self.identity.0 != key.0 {
             self.clear();
-            self.mapping_generation = memory.mapping_generation();
+            self.mapping_unlock_generation = memory.mapping_unlock_generation();
         } else {
             if self.identity.1 != key.1 {
                 self.invalidate(memory);
             }
-            let map_gen = memory.mapping_generation();
-            if map_gen != self.mapping_generation {
-                self.mapping_generation = map_gen;
-                if let Some(cache) = self.cache.as_mut() {
-                    self.redirects.restore_on_mapping_change(cache, memory);
+            let unlock_gen = memory.mapping_unlock_generation();
+            if unlock_gen != self.mapping_unlock_generation {
+                let prev = self.mapping_unlock_generation;
+                self.mapping_unlock_generation = unlock_gen;
+                if !self.redirects.by_granule.is_empty()
+                    && let Some(cache) = self.cache.as_mut()
+                {
+                    let mut ranges = [(0u64, 0u64); SparseMemory::UNLOCK_RING_LEN];
+                    let unlocked = memory
+                        .unlocked_ranges_since(prev, &mut ranges)
+                        .map(|n| &ranges[..n]);
+                    self.redirects
+                        .restore_on_mapping_change(cache, memory, unlocked);
                 }
             }
         }
@@ -1475,15 +1820,23 @@ impl Store {
         self.sync(memory);
         self.drain();
         let rip = state.rip;
-        let fuel = limit
-            .unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE) - self.sample_offset);
         let Some(entry) = self.entries.get_mut(&rip) else {
             // Tier 0 already watches the bytes of known host boundaries.
             if tier0.boundary(rip, memory) {
                 return Run::Interpret;
             }
+            let fuel =
+                limit.unwrap_or(u64::from(crate::policy::amd64::SERIAL_SLICE) - self.sample_offset);
             return self.serial(memory, state, fuel, limit.is_none());
         };
+        let optimized_loop =
+            entry.region.is_some() && !matches!(entry.promotion, Promotion::Stitched(_));
+        let default_slice = if optimized_loop {
+            crate::policy::worker::COMPUTATION_SLICE
+        } else {
+            crate::policy::amd64::SERIAL_SLICE
+        };
+        let fuel = limit.unwrap_or(u64::from(default_slice) - self.sample_offset);
         if entry.ahead != 0 {
             self.warm.release(std::mem::take(&mut entry.ahead));
         }
@@ -1658,7 +2011,7 @@ impl Store {
         } else {
             (entry.root, false)
         };
-        if !matches!(entry.promotion, Promotion::MonoSha256) {
+        if !matches!(entry.promotion, Promotion::MonoSha256) && self.ibt.lookup(rip) != entry.body {
             self.ibt.insert(rip, entry.body);
         }
         let ordinary = entry.region.is_none()
@@ -1695,18 +2048,12 @@ impl Store {
             entries: &self.entries,
         };
         let pointer = std::ptr::from_mut(&mut chain).cast();
-        let active = fault::Active {
-            base,
-            runtime: pointer as usize,
-            sites: fault::Sites::Linked(&|index| {
-                self.chunks
-                    .get(index)
-                    .map(|c| (c.sites.as_slice(), c.extra_sites.as_slice()))
-            }),
-            soft: [const { std::cell::Cell::new(None) }; 64],
-            #[cfg(test)]
-            faults: Default::default(),
+        let chunk_sites = |index: usize| {
+            self.chunks
+                .get(index)
+                .map(|c| (c.sites.as_slice(), c.extra_sites.as_slice()))
         };
+        let active = fault::Active::new(base, fault::Sites::Linked(&chunk_sites), pointer as usize);
         // SAFETY: a synchronized root with the entry ABI emitted by abi::enter.
         // Store, lease, shadow slots and fault sites are pinned until return.
         let result = active.run(|| unsafe {
@@ -1728,7 +2075,7 @@ impl Store {
         });
         let runtime = chain.runtime;
         // Patch all recorded sites once the owner has the cache back.
-        if active.soft[0].get().is_some() || !self.redirects.ready.is_empty() {
+        if active.has_soft_faults() || !self.redirects.ready.is_empty() {
             let cache = self.cache.as_mut().unwrap();
             let mut patched = false;
             for (pc, rip, word) in self.redirects.ready.drain(..) {
@@ -1738,7 +2085,7 @@ impl Store {
                 cache.patch(pc, word);
                 patched = true;
             }
-            for (site, guest_addr, hits) in active.soft.iter().map_while(|slot| slot.get()) {
+            for (site, guest_addr, hits) in active.soft_faults() {
                 // Skip redirecting if the faulting address is already directly
                 // accessible again (e.g. transient fault or cleared guard page).
                 if memory.directly_accessible(guest_addr, site.width as usize, site.write) {
@@ -1797,6 +2144,18 @@ impl Store {
             };
         }
         if result == abi::GUARD {
+            // A serial chain running with `SERIAL_SLICE` can branch directly into
+            // a joined Tier-2 loop whose `address::prove` fuel guard bounds it to
+            // `COMPUTATION_SLICE`. Let the next dispatch enter the loop head with
+            // `COMPUTATION_SLICE` instead of permanently deoptimizing it.
+            if remaining < fuel
+                && remaining > u64::from(crate::policy::worker::COMPUTATION_SLICE)
+                && self.entries.get(&state.rip).is_some_and(|e| {
+                    e.region.is_some() && !matches!(e.promotion, Promotion::Stitched(_))
+                })
+            {
+                return Run::Complete;
+            }
             let retry = remaining == fuel
                 || self.entries[&state.rip].fast_flag_entry
                     && remaining >= self.entries[&state.rip].count;

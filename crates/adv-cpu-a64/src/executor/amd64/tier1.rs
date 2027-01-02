@@ -93,6 +93,9 @@ pub(super) fn stack_delta(i: &Instruction, delta: i64) -> Option<i64> {
 /// checks and the sparse path. No speculative guard raises a guest fault.
 pub(super) struct Proof {
     pub elide: Vec<bool>,
+    /// Aperture-elision for the explicit memory operand of `Call`, `Jmp`,
+    /// `Push` and `Pop` (distinct from `elide`, which covers their `RSP` slot).
+    pub operand_elide: Vec<bool>,
     pub stack: Vec<Option<i64>>,
     range: Option<(i64, i64)>,
     /// One past the highest byte offset relative to entry RSP across every
@@ -106,6 +109,7 @@ impl Proof {
     fn new(insns: &[Instruction], enabled: bool, reached: Option<&[bool]>) -> Self {
         let mut proof = Self {
             elide: vec![false; insns.len()],
+            operand_elide: vec![false; insns.len()],
             stack: vec![None; insns.len()],
             range: None,
             cover_end: i64::MIN,
@@ -330,7 +334,7 @@ struct ColdExit {
     offset: usize,
     label: Label,
     owed: Vec<flags::Owed>,
-    fresh: Option<(usize, bool)>,
+    fresh: Option<(usize, bool, bool)>,
     target: u64,
 }
 
@@ -339,7 +343,7 @@ fn fast_edge(
     cold_exits: &mut Vec<ColdExit>,
     target: u64,
     owed: Vec<flags::Owed>,
-    fresh: Option<(usize, bool)>,
+    fresh: Option<(usize, bool, bool)>,
 ) {
     const { assert!(crate::policy::amd64::TRACE.is_power_of_two()) };
     let cold_settle = a.label();
@@ -534,7 +538,7 @@ fn emit_site(
         let accesses = l.accesses.len();
         let dynamic = matches!(i.mnemonic(), M::Call | M::Jmp) && i.op0_kind() != K::NearBranch64;
         if dynamic {
-            l.elide = false;
+            l.elide = proof.operand_elide[n];
             l.stack_offset = None;
             l.source(i, 0, NEXT);
             if i.mnemonic() == M::Call {
@@ -599,7 +603,12 @@ fn emit_site(
                     l.a.b_cond(condition, dest);
                 }
                 if demand.settle != 0 {
-                    l.compute(&insns[n - 1], demand.settle, None, !demand.zero_branch);
+                    l.compute_branch(
+                        &insns[n - 1],
+                        demand.settle,
+                        !demand.zero_branch,
+                        demand.condition == Some(Cond::Ne),
+                    );
                 }
             }
             _ if let Some(cond) = demand.condition => {
@@ -654,7 +663,7 @@ fn emit_site(
                     abi::publish_flags(&mut l.a, r(0));
                     l.a.emit(a::orr_imm(X, r(0), r(0), 2));
                 } else {
-                    l.elide = false;
+                    l.elide = proof.operand_elide[n];
                     l.stack_offset = None;
                     l.source(i, 0, r(0));
                     l.elide = proof.elide[n];
@@ -730,7 +739,7 @@ fn emit_site(
                     ]);
                     abi::accept_flags(&mut l.a, r(0));
                 } else if i.op0_kind() == K::Memory {
-                    l.elide = false;
+                    l.elide = proof.operand_elide[n];
                     l.stack_offset = None;
                     let mut post = *i;
                     if matches!(i.memory_base(), R::RSP | R::ESP) {
@@ -912,7 +921,12 @@ fn emit_site(
             if plan.ops[n].taken != 0 {
                 let demand = &plan.ops[n];
                 l.spare = demand.spare;
-                l.compute(&insns[n - 1], demand.taken, None, !demand.zero_branch);
+                l.compute_branch(
+                    &insns[n - 1],
+                    demand.taken,
+                    !demand.zero_branch,
+                    demand.condition == Some(Cond::Eq),
+                );
             }
             if !optimize {
                 refund_tail(&mut l.a, to as u32, n + 1);
@@ -921,10 +935,11 @@ fn emit_site(
         } else {
             let demand = &plan.ops[n];
             let fused = demand.condition.is_some();
+            let known_zero = demand.condition == Some(Cond::Eq);
             l.settle(
                 insns,
                 &demand.after,
-                fused.then(|| (n - 1, !demand.zero_branch)),
+                fused.then(|| (n - 1, !demand.zero_branch, known_zero)),
             );
             if optimize {
                 count_iterations(&mut l.a, count, counter);
@@ -938,7 +953,8 @@ fn emit_site(
                     &mut cold_exits,
                     target,
                     demand.cold_after.clone(),
-                    (fused && demand.cold_after_fresh).then(|| (n - 1, !demand.zero_branch)),
+                    (fused && demand.cold_after_fresh)
+                        .then(|| (n - 1, !demand.zero_branch, known_zero)),
                 );
             } else {
                 edge(&mut l.a, &mut edges, target, false)

@@ -133,7 +133,7 @@ impl Amd64Cpu {
             let rip = GuestVa(state.rip);
             if let Some(budget) = self.budget
                 && (budget.is_zero()
-                    || (slices & 7 == 0
+                    || (slices & 1 == 0
                         && start.is_some_and(|t0| {
                             host_ticks().wrapping_sub(t0) >= self.budget_ticks.unwrap_or(0)
                         })))
@@ -254,7 +254,7 @@ impl Backend64 for Amd64Cpu {
             let rip = GuestVa(self.executor.state.rip);
             if let Some(budget) = self.budget
                 && (budget.is_zero()
-                    || (slices & 7 == 0
+                    || (slices & 1 == 0
                         && start.is_some_and(|t0| {
                             host_ticks().wrapping_sub(t0) >= self.budget_ticks.unwrap_or(0)
                         })))

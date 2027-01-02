@@ -859,3 +859,46 @@ fn mid_unit_loaded_pointers_hoist_guards_and_fallback_soundly() {
         );
     }
 }
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn indirect_call_and_cmp_share_one_aperture_guard() {
+    // Entry-register base: `cmp r12, [rsi+0x128]; je +6; call [rsi+0x128]`
+    // Both accesses share ONE hoisted entry guard on `rsi` -> 0 inline aperture guards.
+    let cmp_rsi = mem(&[], &[0x3b], true, 12, (6, None, 0x128));
+    let call_rsi = [0xff, 0x96, 0x28, 0x01, 0x00, 0x00]; // call qword ptr [rsi+0x128]
+    let entry_pat = [&cmp_rsi[..], &[0x74, 0x06], &call_rsi[..]].concat();
+    assert_eq!(entry_guards(&entry_pat), 1);
+    let (_, found) = costs(&entry_pat, false);
+    // Only the terminal call's RSP push (unproved) may emit an inline guard;
+    // `[rsi+0x128]` emits ZERO inline aperture guards in both `cmp` and `call`.
+    assert!(found.aperture <= 1, "entry_pat found={found:?}");
+
+    // Mid-unit loaded base: `mov rsi, [rax]; cmp r12, [rsi+0x128]; je +6; call [rsi+0x128]`
+    // `prove_mid` sees `cmp` clobbers x6 and hoists a single `tst rsi, #above`
+    // guard before `cmp`, eliding BOTH `cmp [rsi+0x128]` and `call [rsi+0x128]`.
+    let load_rsi = mem(&[], &[0x8b], true, 6, (0, None, 0));
+    let mid_pat = [&load_rsi[..], &cmp_rsi[..], &[0x74, 0x06], &call_rsi[..]].concat();
+    let (_, found_mid) = costs(&mid_pat, false);
+    // `[rax]` = 1 aperture guard, terminal `call` RSP push = 1; `[rsi+0x128]` = 0!
+    assert!(found_mid.aperture <= 2, "mid_pat found={found_mid:?}");
+
+    // Differential check across valid and FAR pointers for mid_pat.
+    let mut full = mid_pat.clone();
+    full.push(0xcc); // return target after call
+    let callee_off = full.len();
+    full.extend([0x48, 0xff, 0xc1, 0xc3]); // callee: inc rcx; ret
+    let callee = G + callee_off as u64;
+    for (rsi_ptr, eq_val) in [(DATA, 0), (DATA, callee), (FAR, 0), (FAR, callee)] {
+        for window in WINDOWS {
+            compare(window, &full, None, "cmp+call shared guard", |e| {
+                e.memory.write(DATA, &rsi_ptr.to_le_bytes()).unwrap();
+                e.memory
+                    .write(rsi_ptr + 0x128, &callee.to_le_bytes())
+                    .unwrap();
+                e.state.regs[0] = DATA;
+                e.state.regs[12] = eq_val;
+            });
+        }
+    }
+}

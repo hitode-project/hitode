@@ -712,6 +712,78 @@ impl Lower<'_> {
         }
     }
 
+    /// Settle the status flags of a `cmp`/`sub`/`test`/`and`/`or`/`xor`/`dec`/`inc`
+    /// producer on a branch arm where `ZF == 1` is guaranteed: every defined
+    /// flag is an exact constant, avoiding `mrs nzcv` and operand reads.
+    pub fn settle_zero(&mut self, op: M, bits: u32) {
+        const { assert!(ADJUST == abi::PARITY + 8) };
+        let want = nibble(bits);
+        if want != 0 {
+            let free = want | nibble(self.spare);
+            if want == 1 << ZERO {
+                self.a.emit(a::orr_imm(X, FLAGS, FLAGS, 1 << ZERO));
+            } else if want & (1 << ZERO) == 0 {
+                let mut at = 0;
+                while want >> at != 0 {
+                    at += (want >> at).trailing_zeros();
+                    let w = (free >> at)
+                        .trailing_ones()
+                        .min(u32::BITS - want.leading_zeros() - at);
+                    self.a.emit(a::bfi(X, FLAGS, Reg::ZR, at, w));
+                    at += w;
+                }
+            } else {
+                let mut lo = ZERO;
+                while lo > 0 && free & (1 << (lo - 1)) != 0 {
+                    lo -= 1;
+                }
+                let mut hi = ZERO + 1;
+                while hi < 4 && free & (1 << hi) != 0 {
+                    hi += 1;
+                }
+                let cover = ((1u32 << hi) - 1) & !((1u32 << lo) - 1);
+                let covered = want & cover;
+                let c_lo = covered.trailing_zeros();
+                let c_hi = u32::BITS - covered.leading_zeros();
+                if c_lo == ZERO && c_hi == ZERO + 1 {
+                    self.a.emit(a::orr_imm(X, FLAGS, FLAGS, 1 << ZERO));
+                } else {
+                    self.a.emit_all(&[
+                        a::movz(W, r(3), 1u16 << (ZERO - c_lo), 0),
+                        a::bfi(X, FLAGS, r(3), c_lo, c_hi - c_lo),
+                    ]);
+                }
+                let mut rem = want & !cover;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros();
+                    self.a.emit(a::bfi(X, FLAGS, Reg::ZR, bit, 1));
+                    rem &= rem - 1;
+                }
+            }
+        }
+        let pf = bits & F::PF != 0;
+        let af = bits & F::AF != 0;
+        if pf && af {
+            if op == M::Inc {
+                self.a.emit_all(&[
+                    a::movz(W, r(3), 0x1000, 0),
+                    a::bfi(X, FLAGS, r(3), abi::PARITY, 16),
+                ]);
+            } else {
+                self.a.emit(a::bfi(X, FLAGS, Reg::ZR, abi::PARITY, 16));
+            }
+        } else if pf {
+            self.a.emit(a::bfi(X, FLAGS, Reg::ZR, abi::PARITY, 8));
+        } else if af {
+            if op == M::Inc {
+                self.a
+                    .emit_all(&[a::movz(W, r(3), 0x10, 0), a::bfi(X, FLAGS, r(3), ADJUST, 8)]);
+            } else {
+                self.a.emit(a::bfi(X, FLAGS, Reg::ZR, ADJUST, 8));
+            }
+        }
+    }
+
     pub fn logic_flags(&mut self, op: M, bits: u32, z: Reg, compared: bool) {
         // A comparison against zero also clears AF. Logical operations preserve it.
         if op == M::Cmp && self.want & F::AF != 0 {

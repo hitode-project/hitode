@@ -74,8 +74,24 @@ fn first_root_reserves_shared_stubs_in_its_chunk() {
     // Only the unit would fit in the tail of a chunk of promoted code.
     cache.select(CHUNK - bytes, 2 * CHUNK);
     let mut redirects = Redirects::default();
-    let first = append(&mut cache, &mut chunks, &mut redirects, &mut unit1, true).unwrap();
-    let second = append(&mut cache, &mut chunks, &mut redirects, &mut unit2, true).unwrap();
+    let first = append(
+        &mut cache,
+        &mut chunks,
+        &mut redirects,
+        &mut unit1,
+        true,
+        ArenaKind::Cold,
+    )
+    .unwrap();
+    let second = append(
+        &mut cache,
+        &mut chunks,
+        &mut redirects,
+        &mut unit2,
+        true,
+        ArenaKind::Cold,
+    )
+    .unwrap();
     assert_eq!(second.root, first.root + hot_bytes);
     let first_cold = first.cold.expect("split cold placement");
     let second_cold = second.cold.expect("split cold placement");
@@ -386,9 +402,9 @@ fn two_way_ibt_keeps_colliding_targets_and_populates_on_place() {
     // Indirect jump dispatcher at G: jmp rax
     let mut e = executor(&[0xff, 0xe0]);
     let t1 = G + 0x1000;
-    // Collides with t1 in 15-bit folded set index: delta 0x8008 has bit 15 and bit 3,
-    // wait: (0x8008 ^ (0x8008 >> 12)) & 0x7fff == (0x8008 ^ 0x8) & 0x7fff == 0!
-    let t2 = t1 + 0x8008;
+    // Collides with t1 in 17-bit folded set index: delta 0x40020 flips bit 18
+    // (above the 17-bit slice) and bit 5, which cancels (0x40020 >> 13) == 0x20.
+    let t2 = t1 + 0x40020;
     assert_eq!(
         super::super::shadow::slot(t1),
         super::super::shadow::slot(t2)
@@ -777,4 +793,140 @@ fn mapping_change_on_unrelated_page_keeps_pending_fault_counts() {
         !e.code.native.redirects.originals.is_empty(),
         "unrelated mapping changes must not clear pending fault counts"
     );
+}
+
+// spec: A64-AMD64-1, A64-AMD64-4, A64-CTL-1
+#[test]
+fn hot_compaction_packs_sampled_units_and_callees_into_hot_arena() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    // Three linked blocks across pages:
+    //   caller (G):        add eax, 1; jmp mid    (fast_flags jump: mid starts with add eax, 2)
+    //   mid    (G+0x1000): add eax, 2; call leaf; int3
+    //   leaf   (G+0x2000): add eax, 4; ret 0      (ret imm16 prevents extend() from inlining leaf)
+    let mid = G + 0x1000;
+    let leaf = G + 0x2000;
+    let mut caller_code = vec![0x83, 0xc0, 1, 0xe9]; // add eax, 1; jmp rel32
+    caller_code.extend((mid.wrapping_sub(G + 8) as i32).to_le_bytes());
+    let mut e = executor(&caller_code);
+    let mut mid_code = vec![0x83, 0xc0, 2, 0xe8]; // add eax, 2; call rel32
+    mid_code.extend((leaf.wrapping_sub(mid + 8) as i32).to_le_bytes());
+    mid_code.push(0xcc);
+    e.memory.write(mid, &mid_code).unwrap();
+    e.memory
+        .write(leaf, &[0x83, 0xc0, 4, 0xc2, 0, 0]) // add eax, 4; ret 0
+        .unwrap();
+
+    // Place all three units in the Cold sub-arena first.
+    let saved_sp = e.state.regs[4];
+    e.state.rip = leaf;
+    assert_eq!(e.dispatch(1), None);
+    e.state.rip = mid;
+    e.state.regs[0] = 0;
+    e.state.regs[4] = saved_sp;
+    assert_eq!(e.dispatch(4), None);
+    assert_eq!((e.state.rip, e.state.regs[0]), (mid + 8, 6));
+    e.state.rip = G;
+    e.state.regs[0] = 0;
+    e.state.regs[4] = saved_sp;
+    assert_eq!(e.dispatch(6), None);
+    assert_eq!((e.state.rip, e.state.regs[0]), (mid + 8, 7));
+
+    let cold_mid_root = e.code.native.entries[&mid].root;
+    let cold_leaf_root = e.code.native.entries[&leaf].root;
+    assert!(!e.code.native.entries[&mid].compacted);
+    assert!(!e.code.native.entries[&leaf].compacted);
+
+    // Simulate post-boot cold code exceeding 2 * HOT_COLD_ARENA so compaction
+    // activates, keeping chunk 0's stubs/veneers intact.
+    {
+        let cache = e.code.native.cache.as_mut().unwrap();
+        let pad_words = vec![a::NOP; HOT_COLD_ARENA / 2];
+        assert!(cache.append(&pad_words).is_some());
+        assert!(cache.used() > 2 * HOT_COLD_ARENA);
+    }
+
+    // Trigger grow() on `mid` (whose trace does NOT grow because `leaf` ends
+    // with `ret 0`): `mid` AND its direct callee `leaf` must both compact into
+    // `ArenaKind::Hot`.
+    e.state.rip = mid;
+    e.code.native.grow(&mut e.memory, &e.state);
+    e.code.native.finish_compilation();
+
+    assert!(e.code.native.entries[&mid].compacted);
+    assert!(e.code.native.entries[&leaf].compacted);
+    assert!(!e.code.native.optimized(mid));
+    assert!(!e.code.native.optimized(leaf));
+    assert!(e.code.native.compacted_bytes > 0);
+
+    let hot_range = e
+        .code
+        .native
+        .cache
+        .as_ref()
+        .unwrap()
+        .split_arena_range(ArenaKind::Hot)
+        .expect("dedicated hot sub-arena opened");
+    let hot_mid_root = e.code.native.entries[&mid].root;
+    let hot_leaf_root = e.code.native.entries[&leaf].root;
+    assert_ne!(hot_mid_root, cold_mid_root);
+    assert_ne!(hot_leaf_root, cold_leaf_root);
+    assert!(hot_range.contains(&hot_mid_root));
+    assert!(hot_range.contains(&hot_leaf_root));
+    assert!(
+        hot_mid_root.abs_diff(hot_leaf_root) < 4096,
+        "compacted hot units should pack densely together"
+    );
+
+    // Caller's linked branch (including fast_flags!) must point directly to
+    // `mid`'s compacted body, and IBT must reflect the new body.
+    let mid_body = e.code.native.entries[&mid].body;
+    assert_eq!(e.code.native.ibt.lookup(mid), mid_body);
+    let patch = e
+        .code
+        .native
+        .edges
+        .linked
+        .of(mid)
+        .into_iter()
+        .find(|p| p.source.0 == G)
+        .expect("caller still linked to mid");
+    let cache = e.code.native.cache.as_ref().unwrap();
+    assert_eq!(
+        cache.word(patch.at),
+        a::b((mid_body as isize - patch.at as isize) as i32)
+    );
+
+    // Full chain executes natively through compacted bodies with exact state.
+    e.state.rip = G;
+    e.state.regs[0] = 10;
+    e.state.regs[4] = saved_sp;
+    assert_eq!(e.dispatch(6), None);
+    assert_eq!((e.state.rip, e.state.regs[0]), (mid + 8, 17));
+
+    // Checked rebuild on a compacted entry preserves `born` and updates `checked`.
+    let mid_born = e.code.native.entries[&mid].born;
+    e.state.rip = mid;
+    assert!(
+        e.code
+            .native
+            .place(&mut e.memory, &e.state, true, u64::MAX)
+            .is_some()
+    );
+    assert_eq!(e.code.native.entries[&mid].born, mid_born);
+    assert!(e.code.native.entries[&mid].checked);
+
+    // Guest code invalidation cleanly retires the compacted `leaf` entry and
+    // re-executes the modified code.
+    e.memory.write(leaf + 2, &[9]).unwrap(); // add eax, 9
+    e.code.native.sync(&e.memory);
+    assert!(!e.code.native.ready(&e.memory, leaf));
+    assert_eq!(e.code.native.ibt.lookup(leaf), 0);
+    e.state.rip = G;
+    e.state.regs[0] = 10;
+    e.state.regs[4] = saved_sp;
+    while e.state.rip != mid + 8 {
+        assert_eq!(e.dispatch(6), None);
+    }
+    assert_eq!((e.state.rip, e.state.regs[0]), (mid + 8, 22));
 }

@@ -11,7 +11,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::cache::{CodeCache, HOT_COLD_ARENA_TBZ, links::Links, relocate_split_code};
+use crate::cache::{
+    CodeCache, HOT_COLD_ARENA, HOT_COLD_ARENA_TBZ, links::Links, relocate_split_code,
+};
 use crate::encode::{NOP, Reg, Size, add_imm, b, bl, br};
 use crate::facts::Key;
 use adv_cpu_core::{CpuState, Memory};
@@ -724,15 +726,25 @@ impl<R> CodeStore<R> {
         }
         // One initial fallback, next, miss, cold, proved and domain
         // fallback, plus each link and its possible transition.
-        if !self.chunks[self.current].reserve(
-            &mut self.cache,
-            (layout.words.len() + layout.row_failures.len() * 32 + 512) * 4,
-            6 + layout.links.len() * 2,
-        ) {
-            return false;
-        }
+        let reserve_bytes = (layout.words.len() + layout.row_failures.len() * 32 + 512) * 4;
+        let tail_slots = 6 + layout.links.len() * 2;
+        let (base, use_hot) = if reserve_bytes <= HOT_COLD_ARENA {
+            let Some(base) = self.cache.prepare_hot_with_tail(
+                reserve_bytes,
+                tail_slots * VENEER,
+                HOT_COLD_ARENA,
+            ) else {
+                return false;
+            };
+            self.chunks[self.current].reserved += tail_slots;
+            (base, true)
+        } else {
+            if !self.chunks[self.current].reserve(&mut self.cache, reserve_bytes, tail_slots) {
+                return false;
+            }
+            (self.cache.next(), false)
+        };
         let fallback = self.chunks[self.current].local(&mut self.cache, fallback);
-        let base = self.cache.next();
         let mut entry = ingress::emit(
             (eip, index),
             &site.sample,
@@ -857,7 +869,9 @@ impl<R> CodeStore<R> {
                 (entry.form + word * 4, active)
             })
             .collect();
-        if self.cache.append(&entry.words).is_none() {
+        if use_hot {
+            self.cache.commit_hot(base, &entry.words);
+        } else if self.cache.append(&entry.words).is_none() {
             return false;
         }
         self.chunks[self.current].owners.insert(eip);

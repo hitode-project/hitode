@@ -20,6 +20,7 @@ mod mono;
 mod witness;
 
 pub const PAGE_SIZE: usize = 4096;
+const UNLOCK_RING_LEN: usize = 16;
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const LOW_END: u64 = (1 << 47) - 1;
 const HIGH_START: u64 = !LOW_END;
@@ -576,6 +577,8 @@ pub struct GuestAddressSpace {
     external_mapped: usize,
     write_only_pages: usize,
     mapping_generation: u64,
+    mapping_unlock_generation: u64,
+    unlock_ring: [(u64, u64); UNLOCK_RING_LEN],
     code_generation: u64,
     version: u64,
     dirty_code_pages: FxHashSet<u64>,
@@ -610,6 +613,9 @@ fn slot(address: u64) -> usize {
 }
 
 impl GuestAddressSpace {
+    /// Fixed ring buffer size for tracking recent mapping/protection unlock ranges.
+    pub const UNLOCK_RING_LEN: usize = UNLOCK_RING_LEN;
+
     pub fn new(max_pages: usize) -> Self {
         Self {
             id: NEXT_SPACE_ID.fetch_add(1, Ordering::Relaxed),
@@ -621,6 +627,8 @@ impl GuestAddressSpace {
             external_mapped: 0,
             write_only_pages: 0,
             mapping_generation: 0,
+            mapping_unlock_generation: 0,
+            unlock_ring: [(0, 0); UNLOCK_RING_LEN],
             code_generation: 0,
             version: 0,
             dirty_code_pages: FxHashSet::default(),
@@ -905,6 +913,53 @@ impl GuestAddressSpace {
         self.mapping_generation
     }
 
+    pub fn mapping_unlock_generation(&self) -> u64 {
+        self.mapping_unlock_generation
+    }
+
+    /// Collect granule-aligned inclusive byte ranges `(start, last)` whose
+    /// direct accessibility may have increased since `since_gen`.
+    /// Returns `Some(count)` filling `out[..count]` when all updates fit in
+    /// the ring buffer (`0` if none), or `None` when more than
+    /// `UNLOCK_RING_LEN` unlocks occurred and a full scan is required.
+    pub fn unlocked_ranges_since(
+        &self,
+        since_gen: u64,
+        out: &mut [(u64, u64); UNLOCK_RING_LEN],
+    ) -> Option<usize> {
+        let delta = self.mapping_unlock_generation.wrapping_sub(since_gen);
+        if delta == 0 {
+            return Some(0);
+        }
+        if delta > UNLOCK_RING_LEN as u64 {
+            return None;
+        }
+        let count = delta as usize;
+        for (i, dst) in out[..count].iter_mut().enumerate() {
+            let g = since_gen.wrapping_add(i as u64);
+            *dst = self.unlock_ring[(g as usize) & (UNLOCK_RING_LEN - 1)];
+        }
+        Some(count)
+    }
+
+    #[cfg(unix)]
+    fn record_unlock(&mut self, address: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let granule = self
+            .aperture
+            .as_ref()
+            .map_or(PAGE_SIZE, |window| window.host_page)
+            .max(16 * 1024) as u64;
+        let mask = granule - 1;
+        let start = address & !mask;
+        let last = address.saturating_add(len - 1) | mask;
+        let slot = (self.mapping_unlock_generation as usize) & (UNLOCK_RING_LEN - 1);
+        self.unlock_ring[slot] = (start, last);
+        self.mapping_unlock_generation = self.mapping_unlock_generation.wrapping_add(1);
+    }
+
     pub fn code_generation(&self) -> u64 {
         self.code_generation
     }
@@ -1030,6 +1085,8 @@ impl GuestAddressSpace {
     pub fn clear_code_watches(&mut self) {
         // A decoded entry must not outlive the watch that tracked its writes.
         self.version += 1;
+        #[cfg(unix)]
+        let mut unlocked = false;
         for (&start, leaf) in &mut self.leaves {
             for (i, slot) in leaf.iter_mut().enumerate() {
                 if let Some(page) = slot
@@ -1048,12 +1105,22 @@ impl GuestAddressSpace {
                                 false,
                             )
                             .expect("restore unwatched permissions");
+                        if page.permissions.native_writable(false) {
+                            unlocked = true;
+                        }
                     }
                     self.tlb.invalidate((start >> 12) + i as u64);
                     page.code_lines = 0;
                     page.version = self.version;
                 }
             }
+        }
+        #[cfg(unix)]
+        if unlocked {
+            // Force a full restorable-site scan on the next sync.
+            self.mapping_unlock_generation = self
+                .mapping_unlock_generation
+                .wrapping_add(UNLOCK_RING_LEN as u64 + 1);
         }
         self.shared_code.clear();
         self.dirty_code_pages.clear();
@@ -1367,6 +1434,8 @@ impl GuestAddressSpace {
     ) -> Result<(), MemoryError> {
         let count = self.check_vacant(address, len)?;
         self.version += 1;
+        #[cfg(unix)]
+        let mut unlocked = false;
         let mut done = 0;
         while done < count {
             let base = address + done as u64 * PAGE_SIZE as u64;
@@ -1378,7 +1447,12 @@ impl GuestAddressSpace {
                 let available = (CHUNK - offset % CHUNK).min(window.width - offset);
                 let run = (count - done).min(available / PAGE_SIZE);
                 match window.commit(offset, run * PAGE_SIZE, permissions) {
-                    Ok(ptr) => (Some(ptr), run),
+                    Ok(ptr) => {
+                        if permissions.native_readable() {
+                            unlocked = true;
+                        }
+                        (Some(ptr), run)
+                    }
                     Err(error) => {
                         if base != address {
                             self.unmap(address, base - address)?;
@@ -1435,6 +1509,10 @@ impl GuestAddressSpace {
             }
             done += run;
         }
+        #[cfg(unix)]
+        if unlocked {
+            self.record_unlock(address, len);
+        }
         self.mapping_generation += 1;
         Ok(())
     }
@@ -1470,6 +1548,8 @@ impl GuestAddressSpace {
                 access: Access::Write,
             });
         }
+        #[cfg(unix)]
+        let mut unlocked = false;
         for base in pages {
             self.tlb.invalidate(base >> 12);
             let old = self.page(base).unwrap().permissions;
@@ -1479,6 +1559,11 @@ impl GuestAddressSpace {
                 && let Some(window) = &mut self.aperture
             {
                 window.protect(base, old, watched, permissions, watched)?;
+                if (!old.native_readable() && permissions.native_readable())
+                    || (!old.native_writable(watched) && permissions.native_writable(watched))
+                {
+                    unlocked = true;
+                }
             }
             let bound = self.call_sites.len();
             if permissions.write {
@@ -1495,6 +1580,10 @@ impl GuestAddressSpace {
                 self.write_only_pages += 1;
             }
             self.page_mut(base).permissions = permissions;
+        }
+        #[cfg(unix)]
+        if unlocked {
+            self.record_unlock(address, len);
         }
         self.mapping_generation += 1;
         Ok(())
@@ -3566,5 +3655,47 @@ mod tests {
         assert_eq!(m.tlb.write[dev_n], [INVALID; 2]);
         drop(m);
         drop(backing);
+    }
+
+    // spec: A64-AMD64-2
+    #[cfg(unix)]
+    #[test]
+    fn unlock_ring_tracks_only_granule_upgrades_and_reports_overflow() {
+        let mut m = GuestAddressSpace::with_aperture(64, GuestVa(0), CHUNK).unwrap();
+        let mut buf = [(0u64, 0u64); UNLOCK_RING_LEN];
+        let g0 = m.mapping_unlock_generation();
+        assert_eq!(m.unlocked_ranges_since(g0, &mut buf), Some(0));
+
+        // Mapping NONE does not unlock any granule.
+        m.map_zeroed(0x1000, PAGE, Permissions::default()).unwrap();
+        assert_eq!(m.mapping_unlock_generation(), g0);
+
+        // Upgrading NONE -> RW unlocks the enclosing 16 KiB (or host) granule.
+        m.protect(0x1000, PAGE, RW).unwrap();
+        let g1 = m.mapping_unlock_generation();
+        assert_eq!(g1, g0 + 1);
+        assert_eq!(m.unlocked_ranges_since(g0, &mut buf), Some(1));
+        assert_eq!(buf[0].0, 0);
+        assert!(buf[0].1 >= 0x3fff);
+
+        // Downgrading RW -> RO -> NONE and unmapping never advance unlock generation.
+        m.protect(0x1000, PAGE, RO).unwrap();
+        m.protect(0x1000, PAGE, Permissions::default()).unwrap();
+        m.unmap(0x1000, PAGE).unwrap();
+        assert_eq!(m.mapping_unlock_generation(), g1);
+
+        // Mapping RW directly unlocks and aligns to at least 16 KiB.
+        m.map_zeroed(0x5000, PAGE, RW).unwrap();
+        let g2 = m.mapping_unlock_generation();
+        assert_eq!(g2, g1 + 1);
+        assert_eq!(m.unlocked_ranges_since(g1, &mut buf), Some(1));
+        assert!(buf[0].0 <= 0x4000 && buf[0].1 >= 0x7fff);
+
+        // Overflowing the 16-entry ring returns None so callers perform a full scan.
+        for _ in 0..(UNLOCK_RING_LEN + 1) {
+            m.protect(0x5000, PAGE, Permissions::default()).unwrap();
+            m.protect(0x5000, PAGE, RW).unwrap();
+        }
+        assert_eq!(m.unlocked_ranges_since(g2, &mut buf), None);
     }
 }

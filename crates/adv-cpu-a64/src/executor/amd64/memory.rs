@@ -23,6 +23,8 @@ use std::mem::offset_of;
 
 pub(super) const FAULT_THRESHOLD: u8 = 3;
 pub(super) const MAX_CHECKED_RESTORES: u8 = 4;
+pub(super) const MAX_MAPPING_RESTORES: u8 = 4;
+pub(super) const RESTORE_GRANULE_SHIFT: u32 = 14;
 
 pub(super) const STUB_READ: u8 = 0;
 pub(super) const STUB_WRITE_PTR: u8 = 1;
@@ -56,10 +58,104 @@ pub(super) struct Redirects {
     /// oscillating protection pattern cannot thrash.
     pub mapping_restores: FxHashMap<u64, u8>,
     pub originals: FxHashMap<usize, Original>,
+    /// Secondary index of restorable (`mapping_restores < MAX_MAPPING_RESTORES`)
+    /// redirected PCs grouped by 16 KiB granule (`addr >> RESTORE_GRANULE_SHIFT`).
+    pub by_granule: FxHashMap<u64, Vec<usize>>,
     pub ready: Vec<(usize, u64, u32)>,
 }
 
 impl Redirects {
+    fn granules(addr: u64, width: u32) -> (u64, u64) {
+        let first = addr >> RESTORE_GRANULE_SHIFT;
+        let last = addr.saturating_add(u64::from(width.saturating_sub(1))) >> RESTORE_GRANULE_SHIFT;
+        (first, last)
+    }
+
+    fn index_pc(&mut self, pc: usize, orig: Original) {
+        if self.mapping_restores.get(&orig.rip).copied().unwrap_or(0) >= MAX_MAPPING_RESTORES {
+            return;
+        }
+        let (first, last) = Self::granules(orig.addr, orig.width);
+        for g in first..=last {
+            let bucket = self.by_granule.entry(g).or_default();
+            if !bucket.contains(&pc) {
+                bucket.push(pc);
+            }
+        }
+    }
+
+    fn unindex_pc(&mut self, pc: usize, orig: Original) {
+        let (first, last) = Self::granules(orig.addr, orig.width);
+        for g in first..=last {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = self.by_granule.entry(g)
+            {
+                let bucket = entry.get_mut();
+                if let Some(pos) = bucket.iter().position(|&p| p == pc) {
+                    bucket.swap_remove(pos);
+                }
+                if bucket.is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    pub fn insert_original(&mut self, pc: usize, orig: impl FnOnce() -> Original) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.originals.entry(pc) {
+            let orig = orig();
+            entry.insert(orig);
+            self.index_pc(pc, orig);
+        }
+    }
+
+    pub fn remove_original(&mut self, pc: usize) -> Option<Original> {
+        let orig = self.originals.remove(&pc)?;
+        self.unindex_pc(pc, orig);
+        Some(orig)
+    }
+
+    pub fn clear_originals(&mut self) {
+        self.originals.clear();
+        self.by_granule.clear();
+    }
+
+    pub fn retain_originals(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let mut removed = Vec::new();
+        self.originals.retain(|&pc, &mut orig| {
+            if keep(pc) {
+                true
+            } else {
+                removed.push((pc, orig));
+                false
+            }
+        });
+        for (pc, orig) in removed {
+            self.unindex_pc(pc, orig);
+        }
+    }
+
+    pub fn reset_state(&mut self) {
+        let had_saturated = self
+            .mapping_restores
+            .values()
+            .any(|&count| count >= MAX_MAPPING_RESTORES);
+        self.known.clear();
+        self.fault_counts.clear();
+        self.checked_restores.clear();
+        self.mapping_restores.clear();
+        if had_saturated && !self.originals.is_empty() {
+            self.by_granule.clear();
+            let items: Vec<(usize, Original)> = self
+                .originals
+                .iter()
+                .map(|(&pc, &orig)| (pc, orig))
+                .collect();
+            for (pc, orig) in items {
+                self.index_pc(pc, orig);
+            }
+        }
+    }
+
     pub fn checked(&mut self, pc: usize, direct: impl FnOnce() -> bool) {
         if let std::collections::hash_map::Entry::Occupied(entry) = self.originals.entry(pc)
             && self
@@ -71,6 +167,7 @@ impl Redirects {
             && direct()
         {
             let orig = entry.remove();
+            self.unindex_pc(pc, orig);
             self.ready.push((pc, orig.rip, orig.word));
         }
     }

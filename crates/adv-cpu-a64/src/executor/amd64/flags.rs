@@ -285,8 +285,51 @@ pub(super) fn may_stop(i: &Instruction) -> bool {
         || adv_cpu_core::amd64::LegacyValue::supports(i)
 }
 
+fn simd_reg_safe(i: &Instruction) -> bool {
+    matches!(
+        i.mnemonic(),
+        M::Xorps
+            | M::Xorpd
+            | M::Pxor
+            | M::Andps
+            | M::Andpd
+            | M::Pand
+            | M::Andnps
+            | M::Andnpd
+            | M::Pandn
+            | M::Orps
+            | M::Orpd
+            | M::Por
+            | M::Movaps
+            | M::Movapd
+            | M::Movups
+            | M::Movupd
+            | M::Movdqa
+            | M::Movdqu
+            | M::Movss
+            | M::Movsd
+            | M::Movd
+            | M::Movq
+            | M::Movhlps
+            | M::Movlhps
+            | M::Movddup
+            | M::Movsldup
+            | M::Movshdup
+    ) && (0..i.op_count()).all(|n| {
+        i.op_kind(n) == K::Register
+            && (i.op_register(n).is_xmm()
+                || (matches!(i.mnemonic(), M::Movd | M::Movq) && i.op_register(n).is_gpr()))
+    })
+}
+
 fn straight_line_safe(i: &Instruction) -> bool {
-    if i.flow_control() != FlowControl::Next || may_stop(i) || i.has_lock_prefix() {
+    if i.flow_control() != FlowControl::Next || i.has_lock_prefix() {
+        return false;
+    }
+    if simd_reg_safe(i) {
+        return true;
+    }
+    if may_stop(i) {
         return false;
     }
     matches!(
@@ -417,18 +460,19 @@ fn lines_watched(memory: &SparseMemory, at: u64, len: usize) -> bool {
     true
 }
 
-/// Peek up to 8 straight-line, non-faulting guest instructions starting at
+/// Peek up to 16 straight-line, non-faulting guest instructions starting at
 /// `target` within `watched_pages` (sorted 4 KiB page bases already watched
 /// by this unit) and return the mask of status flags in `ALL` that may be
 /// observed before being unconditionally overwritten.
 pub(super) fn exit_live(memory: &mut SparseMemory, watched_pages: &[u64], target: u64) -> u32 {
+    const PEEK: usize = 16;
     if watched_pages.binary_search(&(target & !4095)).is_err() {
         return ALL;
     }
-    let decoded = decode_path(memory, target, 8, u64::MAX);
+    let decoded = decode_path(memory, target, PEEK, u64::MAX);
     let mut live = 0u32;
     let mut killed = 0u32;
-    let mut peeked = [(0u64, 0usize); 8];
+    let mut peeked = [(0u64, 0usize); PEEK];
     let mut peeked_len = 0usize;
 
     for ins in &decoded {
@@ -474,10 +518,9 @@ pub(super) fn exit_live(memory: &mut SparseMemory, watched_pages: &[u64], target
 /// Compute `(target_rip, live_in_mask)` entries for external exit targets of
 /// `insns` whose live-in status flags are strictly smaller than `ALL`.
 pub(super) fn exit_liveness(memory: &mut SparseMemory, insns: &[Instruction]) -> Vec<(u64, u32)> {
-    let Some(first) = insns.first() else {
+    if insns.is_empty() {
         return Vec::new();
-    };
-    let head = first.ip();
+    }
     let mut watched: Vec<u64> = paths(insns)
         .flat_map(|part| {
             let last = part.last().unwrap().next_ip().wrapping_sub(1);
@@ -488,13 +531,11 @@ pub(super) fn exit_liveness(memory: &mut SparseMemory, insns: &[Instruction]) ->
     watched.dedup();
 
     let mut targets: Vec<u64> = Vec::new();
-    for i in insns {
+    for (n, i) in insns.iter().enumerate() {
         if i.is_jcc_short_or_near() || i.mnemonic() == M::Jmp && i.op0_kind() == K::NearBranch64 {
             let target = i.near_branch_target();
-            if target != head
-                && !insns.iter().any(|j| j.ip() == target)
-                && !targets.contains(&target)
-            {
+            let internal_forward = insns[n + 1..].iter().any(|j| j.ip() == target);
+            if !internal_forward && !targets.contains(&target) {
                 targets.push(target);
             }
         }
@@ -505,7 +546,7 @@ pub(super) fn exit_liveness(memory: &mut SparseMemory, insns: &[Instruction]) ->
         M::Jmp | M::Call | M::Ret | M::Ldmxcsr | M::Popf | M::Popfq
     ) {
         let target = last.next_ip();
-        if target != head && !targets.contains(&target) {
+        if !targets.contains(&target) {
             targets.push(target);
         }
     }
@@ -598,7 +639,7 @@ pub(super) fn analyze(
                 Some(0) if optimize && n + 1 == len => Edge::Head,
                 _ => {
                     let target = i.near_branch_target();
-                    if !optimize && target != insns[0].ip() {
+                    if !optimize {
                         out_live[n] = lookup_live(exit_live, target);
                     }
                     Edge::Out
@@ -612,9 +653,7 @@ pub(super) fn analyze(
         && !matches!(
             last.mnemonic(),
             M::Jmp | M::Call | M::Ret | M::Ldmxcsr | M::Popf | M::Popfq
-        )
-        && last.next_ip() != insns[0].ip()
-    {
+        ) {
         lookup_live(exit_live, last.next_ip())
     } else {
         ALL
@@ -1147,15 +1186,21 @@ impl Lower<'_> {
     }
 
     /// Compute what a cold observer needs. Nothing but FLAGS and scratch
-    /// registers change. `fresh` is a fused producer directly before it, and
-    /// whether it has set NZCV.
-    pub fn settle(&mut self, insns: &[Instruction], owed: &[Owed], fresh: Option<(usize, bool)>) {
+    /// registers change. `fresh` is a fused producer directly before it,
+    /// whether it has set NZCV, and whether the arm guarantees `ZF == 1`.
+    pub fn settle(
+        &mut self,
+        insns: &[Instruction],
+        owed: &[Owed],
+        fresh: Option<(usize, bool, bool)>,
+    ) {
         let set = fresh.is_some_and(|f| f.1);
+        let known_zero = fresh.is_some_and(|f| f.2);
         let fresh = |o: &Owed| fresh.is_some_and(|f| f.0 == o.at) && !o.carried;
         // The bits beside those of each definition belong to another one.
         self.spare = 0;
         for o in owed.iter().filter(|o| fresh(o)) {
-            self.compute(&insns[o.at], o.bits, None, set);
+            self.compute_branch(&insns[o.at], o.bits, set, known_zero);
         }
         for o in owed.iter().filter(|o| !o.carried && !fresh(o)) {
             self.compute(&insns[o.at], o.bits, o.slot, false);
@@ -1176,6 +1221,22 @@ impl Lower<'_> {
             self.compute(&insns[o.at], o.bits, o.slot, false);
         }
         self.a.bind(first);
+    }
+
+    /// Settle the flags of a fused branch producer, using constant flag
+    /// emission when the arm guarantees `ZF == 1` and all defined flags are
+    /// determined by `ZF == 1`.
+    pub fn compute_branch(&mut self, i: &Instruction, bits: u32, fresh: bool, known_zero: bool) {
+        if known_zero
+            && matches!(
+                i.mnemonic(),
+                M::Cmp | M::Sub | M::Test | M::And | M::Or | M::Xor | M::Dec | M::Inc
+            )
+        {
+            self.settle_zero(i.mnemonic(), bits);
+        } else {
+            self.compute(i, bits, None, fresh);
+        }
     }
 
     /// `fresh` says that NZCV and the operands of a fused producer are still

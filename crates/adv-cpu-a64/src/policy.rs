@@ -89,6 +89,10 @@ pub(crate) mod amd64 {
     /// Bounded PAUSE spin burst before returning cleanly to the owner so ready
     /// peer threads and interrupts are serviced promptly.
     pub const PAUSE_BURST: u32 = 128;
+    /// Default serial execution slice for unoptimized / stitched chains.
+    /// Optimized loop regions keep `worker::COMPUTATION_SLICE` so `address::prove`
+    /// turn bounds remain invariant.
+    pub const SERIAL_SLICE: u32 = 1 << 18;
 
     // Saving the registers and leasing the pages costs as much as a few dozen
     // compiled iterations. Shorter kernel runs stay in the compiled loop.

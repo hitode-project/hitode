@@ -1876,7 +1876,7 @@ fn indirect_targets_at_equal_page_offsets_stay_linked() {
         assert_eq!(e.state.rip, target + 3);
     }
     // A different RIP with the same folded index must leave at the target.
-    let alias = G + 0x11010;
+    let alias = G + 0x41020;
     assert_eq!(super::shadow::slot(alias), super::shadow::slot(targets[0]));
     e.state.rip = G;
     e.state.regs[0] = alias;

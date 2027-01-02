@@ -480,22 +480,28 @@ fn dead_flag_lookahead_elides_hot_settlement_and_matches_reference() {
     //    flag-killing target (`sub rsp, 0x28` or `xor eax, eax`), while a
     //    faulting target (`mov rax, [rcx]`) preserves ALL flags in hot.
     const MRS_X3_NZCV: u32 = 0xd53b_4203;
-    let build_jcc = |target_bytes: &[u8]| {
+    let build_jcc = |jcc_op: u8, target_bytes: &[u8]| {
         let mut code = vec![
             0x39, 0xd8, // cmp eax, ebx
-            0x74, 0x04, // je +4 (to CODE + 8)
+            jcc_op, 0x04, // jcc +4 (to CODE + 8)
             0x90, 0x90, 0x90, 0xcc, // fallthrough: nop; nop; nop; int3
         ];
         code.extend_from_slice(target_bytes);
         code.push(0xcc);
         code
     };
+    // Use `jl` (0x7c) so the taken arm doesn't have constant-zero flags.
     for (name, target, expect_cold_after) in [
         ("sub rsp, 0x28", &[0x48u8, 0x83, 0xec, 0x28][..], true),
         ("xor eax, eax", &[0x31u8, 0xc0][..], true),
+        (
+            "xorps xmm0,xmm0 + sub rsp,0x28",
+            &[0x0fu8, 0x57, 0xc0, 0x48, 0x83, 0xec, 0x28][..],
+            true,
+        ),
         ("mov rax, [rcx]", &[0x48u8, 0x8b, 0x01][..], false),
     ] {
-        let code = build_jcc(target);
+        let code = build_jcc(0x7c, target);
         let mut e = cpu(&code);
         let insns = trace(&mut e.memory, CODE);
         let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
@@ -518,6 +524,40 @@ fn dead_flag_lookahead_elides_hot_settlement_and_matches_reference() {
         let taken_start = *unit.offsets.last().unwrap();
         let has_hot_taken_mrs = unit.words[taken_start..unit.hot_end].contains(&MRS_X3_NZCV);
         assert_eq!(has_hot_taken_mrs, !expect_cold_after, "{name}");
+    }
+    // Known-zero arm (`cmp eax, ebx; je <faulting>`) settles constant flags
+    // without `mrs x3, NZCV` even when ALL flags are live at the target.
+    {
+        let code = build_jcc(0x74, &[0x48, 0x8b, 0x01]);
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let unit = super::tier1::compile(
+            &insns,
+            e.memory.aperture().map(Into::into),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &[],
+        );
+        let taken_start = *unit.offsets.last().unwrap();
+        assert!(!unit.words[taken_start..unit.hot_end].contains(&MRS_X3_NZCV));
+    }
+    // Self-backedge (`add eax, edx; cmp eax, ebx; jl head`) peeks `head` and
+    // elides dead flags via `fast_edge`.
+    {
+        let code = [
+            0x01, 0xd0, // head: add eax, edx (kills ALL flags)
+            0x39, 0xd8, // cmp eax, ebx
+            0x7c, 0xfa, // jl head (-6)
+            0xcc,
+        ];
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let (writes, _) = register_facts(&insns);
+        let plan = super::flags::analyze(&insns, &writes, false, &exit_live);
+        assert!(!plan.ops[2].cold_after.is_empty());
     }
 
     // 3. Verify fallthrough dead-flag elision: `add eax, edx` ending a trace

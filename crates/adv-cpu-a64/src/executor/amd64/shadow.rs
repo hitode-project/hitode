@@ -27,8 +27,8 @@ const CAPACITY: usize = 128;
 
 pub(super) struct Fiber {
     pub bounds: Range<u64>,
-    /// Exclusive upper bound for the start of an eight-byte return slot.
-    slot_end: u64,
+    /// Length in bytes of the valid return-slot range starting at `bounds.start`.
+    slot_len: u64,
     entries: Box<[ShadowReturn; CAPACITY + SENTINELS]>,
     top: usize,
 }
@@ -36,7 +36,7 @@ pub(super) struct Fiber {
 impl Fiber {
     pub fn new(bounds: Range<u64>) -> Self {
         Self {
-            slot_end: bounds.end.saturating_sub(7),
+            slot_len: bounds.end.saturating_sub(7).saturating_sub(bounds.start),
             bounds,
             entries: Box::new([EMPTY; CAPACITY + SENTINELS]),
             top: 0,
@@ -63,7 +63,7 @@ impl Fiber {
             limit: base.wrapping_add(CAPACITY),
             base,
             low: self.bounds.start,
-            slot_end: self.slot_end,
+            slot_len: self.slot_len,
             counters,
             ibt,
             ..Runtime::slice(state, tlb, features)
@@ -91,7 +91,7 @@ pub(super) struct Runtime {
     limit: *const ShadowReturn,
     base: *const ShadowReturn,
     low: u64,
-    slot_end: u64,
+    slot_len: u64,
     pub counters: *mut u64,
     pub tlb: *const adv_cpu_core::amd64::NativeTlb,
     pub memory: *mut adv_cpu_core::amd64::SparseMemory,
@@ -122,7 +122,7 @@ impl Runtime {
             limit: std::ptr::null(),
             base: std::ptr::null(),
             low: 0,
-            slot_end: 0,
+            slot_len: 0,
             counters: std::ptr::null_mut(),
             tlb,
             memory: std::ptr::null_mut(),
@@ -160,9 +160,9 @@ pub(super) fn push(a: &mut Asm, continuation: Label, rip: u64) {
     a.emit_all(&[
         a::ldp(X, a::Index::Offset, r(1), r(4), RUN, TOP as i32),
         a::ldp(X, a::Index::Offset, r(2), r(3), RUN, LOW as i32),
+        a::sub(X, r(2), RSP, r(2), Lsl, 0),
         a::cmp(X, r(1), r(4), Lsl, 0),
-        a::ccmp(X, RSP, r(2), 0, Cond::Lo),
-        a::ccmp(X, RSP, r(3), 2, Cond::Hs),
+        a::ccmp(X, r(2), r(3), 2, Cond::Lo),
     ]);
     a.b_cond(Cond::Hs, skip);
     a.adr(r(2), continuation);
@@ -244,8 +244,8 @@ pub(super) fn pop_miss(
     let unwind_done = a.label();
     a.emit_all(&[
         a::ldp(X, a::Index::Offset, r(0), r(1), RUN, LOW as i32),
-        a::cmp(X, RSP, r(0), Lsl, 0),
-        a::ccmp(X, RSP, r(1), 2, Cond::Hs),
+        a::sub(X, r(0), RSP, r(0), Lsl, 0),
+        a::cmp(X, r(0), r(1), Lsl, 0),
     ]);
     a.b_cond(Cond::Hs, unwind_done);
     a.emit(a::ldr(X, r(1), RUN, BASE));
@@ -296,8 +296,8 @@ pub(super) fn ret_miss_stub(a: &mut Asm, exit: Label) -> usize {
     let unwind_done = a.label();
     a.emit_all(&[
         a::ldp(X, a::Index::Offset, r(0), r(1), RUN, LOW as i32),
-        a::cmp(X, RSP, r(0), Lsl, 0),
-        a::ccmp(X, RSP, r(1), 2, Cond::Hs),
+        a::sub(X, r(0), RSP, r(0), Lsl, 0),
+        a::cmp(X, r(0), r(1), Lsl, 0),
     ]);
     a.b_cond(Cond::Hs, unwind_done);
     a.emit(a::ldr(X, r(1), RUN, BASE));
@@ -340,24 +340,54 @@ pub(super) fn check_target(a: &mut Asm, fault: Label) {
     a.b_cond(Cond::Ne, fault);
 }
 
-/// 2-way set-associative indirect branch target table (32,768 sets × 2 ways,
-/// 65,536 total slots = 1 MiB).
-const SET_BITS: u32 = 15;
+/// 2-way set-associative indirect branch target table (131,072 sets × 2 ways,
+/// 262,144 total slots = 4 MiB).
+const SET_BITS: u32 = 17;
 pub(super) const SETS: usize = 1 << SET_BITS;
 pub(super) const WAYS: usize = 2;
 pub(super) const SLOTS: usize = SETS * WAYS;
-const PAGE_SHIFT: u32 = 12;
+const HASH_SHIFT: u32 = 13;
 
-/// Keep page-aligned destinations apart. Returns the 15-bit set index.
-pub(super) fn slot(rip: u64) -> usize {
-    ((rip ^ (rip >> PAGE_SHIFT)) as usize) & (SETS - 1)
+/// Fold high address bits and drop bit 0 so 16-byte aligned functions spread
+/// evenly across the 17-bit set index.
+pub(super) const fn slot(rip: u64) -> usize {
+    (((rip ^ (rip >> HASH_SHIFT)) >> 1) as usize) & (SETS - 1)
 }
 
+/// Non-canonical sentinel RIPs whose `slot()` differs from the set they sit in,
+/// so no 64-bit `NEXT` (canonical or non-canonical) can ever match an empty
+/// slot in `shadow::indirect`.
+const EMPTY_RIP_NZ: u64 = 1 << 47;
+const EMPTY_RIP_ZERO: u64 = (1 << 47) | 2;
+const _: () = {
+    assert!(slot(EMPTY_RIP_NZ) == 0);
+    assert!(slot(EMPTY_RIP_ZERO) != 0);
+};
+
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Target {
     pub rip: u64,
     pub body: usize,
+}
+
+impl Target {
+    const EMPTY_NZ: Self = Self {
+        rip: EMPTY_RIP_NZ,
+        body: 0,
+    };
+    const EMPTY_ZERO: Self = Self {
+        rip: EMPTY_RIP_ZERO,
+        body: 0,
+    };
+
+    const fn empty(set: usize) -> Self {
+        if set == 0 {
+            Self::EMPTY_ZERO
+        } else {
+            Self::EMPTY_NZ
+        }
+    }
 }
 
 #[derive(Default)]
@@ -368,12 +398,18 @@ pub(super) struct Ibt {
 impl Ibt {
     pub fn ensure(&mut self) {
         if self.entries.len() != SLOTS {
-            self.entries.resize(SLOTS, Target::default());
+            self.entries.resize(SLOTS, Target::EMPTY_NZ);
+            self.entries[0] = Target::EMPTY_ZERO;
+            self.entries[1] = Target::EMPTY_ZERO;
         }
     }
 
     pub fn clear(&mut self) {
-        self.entries.fill(Target::default());
+        self.entries.fill(Target::EMPTY_NZ);
+        if self.entries.len() >= WAYS {
+            self.entries[0] = Target::EMPTY_ZERO;
+            self.entries[1] = Target::EMPTY_ZERO;
+        }
     }
 
     pub fn as_ptr(&self) -> *const Target {
@@ -439,29 +475,29 @@ impl Ibt {
         if self.entries.is_empty() {
             return;
         }
-        let base = slot(rip) * WAYS;
+        let set = slot(rip);
+        let base = set * WAYS;
         for way in 0..WAYS {
             if self.entries[base + way].rip == rip {
-                self.entries[base + way] = Target::default();
+                self.entries[base + way] = Target::empty(set);
             }
         }
     }
 }
 
-/// 2-way set-associative IBT probe. A zero body is an empty slot, including at
-/// guest RIP zero.
+/// 2-way set-associative IBT probe. Empty slots hold a sentinel RIP that
+/// hashes to a different set, so a RIP match guarantees a live target body.
 pub(super) fn indirect(a: &mut Asm, miss: Label) {
     let way1 = a.label();
     a.emit_all(&[
         a::ldr(X, r(1), RUN, offset_of!(Runtime, ibt) as u32),
-        a::eor(X, r(2), NEXT, NEXT, a::Shift::Lsr, PAGE_SHIFT),
-        a::ubfx(X, r(2), r(2), 0, SET_BITS),
+        a::eor(X, r(2), NEXT, NEXT, a::Shift::Lsr, HASH_SHIFT),
+        a::ubfx(X, r(2), r(2), 1, SET_BITS),
         a::add(X, r(1), r(1), r(2), Lsl, 5),
         a::ldp(X, a::Index::Offset, r(2), r(3), r(1), 0),
         a::cmp(X, r(2), NEXT, Lsl, 0),
     ]);
     a.b_cond(Cond::Ne, way1);
-    a.cbz(X, false, r(3), way1);
     a.emit(a::br(r(3)));
     a.bind(way1);
     a.emit_all(&[
@@ -469,6 +505,5 @@ pub(super) fn indirect(a: &mut Asm, miss: Label) {
         a::cmp(X, r(2), NEXT, Lsl, 0),
     ]);
     a.b_cond(Cond::Ne, miss);
-    a.cbz(X, false, r(3), miss);
     a.emit(a::br(r(3)));
 }
