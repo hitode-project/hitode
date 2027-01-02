@@ -263,7 +263,7 @@ fn enter_body(a: &mut Asm, guest: u64) {
 }
 
 /// The BL in the owner entry returns directly to the linked entry.
-pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize, [usize; 2], usize) {
+pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize, [usize; 4], usize) {
     let mut a = Asm::new();
     enter_body(&mut a, guest);
     a.emit(a::ret(Reg::LR));

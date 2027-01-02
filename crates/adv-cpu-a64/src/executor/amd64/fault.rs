@@ -13,11 +13,13 @@ pub(super) enum Sites<'a> {
     Private(&'a [Site]),
 }
 
+pub(super) type SoftFault<'a> = (&'a Site, u64, u8);
+
 pub(super) struct Active<'a> {
     pub base: usize,
     pub sites: Sites<'a>,
     pub runtime: usize,
-    pub soft: [Cell<Option<(&'a Site, u64)>>; 16],
+    pub soft: [Cell<Option<SoftFault<'a>>>; 16],
     #[cfg(test)]
     pub faults: Cell<usize>,
 }
@@ -87,9 +89,11 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
                 // Signal context: bounded, allocation-free, one slot per PC.
                 for slot in &active.soft {
                     match slot.get() {
-                        Some((previous, _)) if previous.offset != offset => continue,
-                        None => slot.set(Some((site, guest_addr))),
-                        _ => {}
+                        Some((previous, _, hits)) if previous.offset == offset => {
+                            slot.set(Some((site, guest_addr, hits.saturating_add(1))));
+                        }
+                        Some(_) => continue,
+                        None => slot.set(Some((site, guest_addr, 1))),
                     }
                     break;
                 }

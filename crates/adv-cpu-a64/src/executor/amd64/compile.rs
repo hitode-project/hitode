@@ -24,6 +24,7 @@ pub(super) struct Job {
     pub features: HostFeatures,
     pub counter: usize,
     pub checked: bool,
+    pub exit_live: Vec<(u64, u32)>,
     /// RBP less RSP at the entry, where RBP may address the same frame.
     pub pointer: u64,
 }
@@ -98,6 +99,7 @@ impl Compiler64 {
                             !job.path,
                             job.counter,
                             job.checked,
+                            &job.exit_live,
                         );
                         let ssa = if job.path {
                             None

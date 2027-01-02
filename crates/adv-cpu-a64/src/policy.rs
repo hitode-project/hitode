@@ -88,7 +88,7 @@ pub(crate) mod amd64 {
     pub const MAX_JOBS: usize = 16;
     /// Bounded PAUSE spin burst before returning cleanly to the owner so ready
     /// peer threads and interrupts are serviced promptly.
-    pub const PAUSE_BURST: u32 = 16;
+    pub const PAUSE_BURST: u32 = 128;
 
     // Saving the registers and leasing the pages costs as much as a few dozen
     // compiled iterations. Shorter kernel runs stay in the compiled loop.

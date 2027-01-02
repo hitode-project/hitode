@@ -16,9 +16,18 @@ use crate::{
     },
     translate::front::amd64::{Instruction, R, addr32, gpr},
 };
+pub(super) use adv_cpu_core::amd64::TLB_EXTERNAL_TAG;
 use adv_cpu_core::amd64::{NativeTlb, TLB_BITS};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::mem::offset_of;
+
+pub(super) const FAULT_THRESHOLD: u8 = 8;
+pub(super) const MAX_CHECKED_RESTORES: u8 = 4;
+
+pub(super) const STUB_READ: u8 = 0;
+pub(super) const STUB_WRITE_PTR: u8 = 1;
+pub(super) const STUB_WRITE_LOCKED_PTR: u8 = 2;
+pub(super) const STUB_WRITE_CHECKED: u8 = 3;
 
 #[derive(Clone, Copy)]
 pub(super) struct Original {
@@ -29,18 +38,20 @@ pub(super) struct Original {
     pub write: bool,
 }
 
-/// A fault changes only the instruction that faulted. A later checked
-/// access to ordinary memory, or a mapping change that re-opens the faulting
-/// page (such as clearing a 16 KiB host-granule PAGE_GUARD), can restore that
-/// instruction between chains.
+/// A fault changes only the instruction that faulted after `FAULT_THRESHOLD`
+/// soft faults. A later checked access to ordinary memory, or a mapping change
+/// that re-opens the faulting page (such as clearing a 16 KiB host-granule
+/// PAGE_GUARD), can restore that instruction between chains.
 #[derive(Default)]
 pub(super) struct Redirects {
     /// Redirected guest RIPs and their last faulting `(addr, width, write)`.
     pub known: FxHashMap<u64, (u64, u32, bool)>,
-    /// A second fault after a mixed-address restoration identifies a mixed
-    /// access. Keep it on the sparse path until invalidation to avoid
-    /// alternating patches.
-    pub restored: FxHashSet<u64>,
+    /// Accumulated soft-fault counts per RIP before patching the hot site.
+    pub fault_counts: FxHashMap<u64, u8>,
+    /// Bounded count of checked-access restorations per RIP so a hot
+    /// multi-thread site can recover from transient faults while a truly
+    /// alternating mixed site settles on the sparse path.
+    pub checked_restores: FxHashMap<u64, u8>,
     /// Bounded count of mapping-change restorations per RIP so a truly
     /// oscillating protection pattern cannot thrash.
     pub mapping_restores: FxHashMap<u64, u8>,
@@ -51,7 +62,12 @@ pub(super) struct Redirects {
 impl Redirects {
     pub fn checked(&mut self, pc: usize, direct: impl FnOnce() -> bool) {
         if let std::collections::hash_map::Entry::Occupied(entry) = self.originals.entry(pc)
-            && !self.restored.contains(&entry.get().rip)
+            && self
+                .checked_restores
+                .get(&entry.get().rip)
+                .copied()
+                .unwrap_or(0)
+                < MAX_CHECKED_RESTORES
             && direct()
         {
             let orig = entry.remove();
@@ -722,7 +738,7 @@ impl Lower<'_> {
     }
 
     pub fn sparse_pointer(&mut self, write: bool, miss: Label) {
-        sparse_pointer(&mut self.a, write, miss);
+        sparse_pointer(&mut self.a, write, false, miss);
     }
 
     /// Return to the main path with what later accesses expect in the scratch
@@ -768,13 +784,13 @@ impl Lower<'_> {
         insns: &[Instruction],
         exit: Label,
         shared: bool,
-    ) -> Option<usize> {
+    ) -> Vec<(usize, u8)> {
         if self.accesses.is_empty() {
-            return None;
+            return Vec::new();
         }
         let ops = std::mem::take(&mut self.accesses);
         if shared {
-            let calls = [self.a.label(), self.a.label()];
+            let mut memory_calls = Vec::new();
             for (idx, op) in ops.iter().enumerate() {
                 let done = op.done;
                 let tested = op.keep.guard.map_or(0, |guard| ops[guard.from].mask);
@@ -822,7 +838,8 @@ impl Lower<'_> {
                     if stack_live {
                         a.emit(a::stp(X, Index::Pre, STACK, Reg::ZR, Reg::ZR, -16));
                     }
-                    a.bl(calls[0]);
+                    memory_calls.push((a.offset(), STUB_READ));
+                    a.emit(a::bl(0));
                     if stack_live {
                         a.emit(a::ldp(X, Index::Post, STACK, Reg::ZR, Reg::ZR, 16));
                     }
@@ -831,14 +848,7 @@ impl Lower<'_> {
                     self.resume(op, tested, done);
                 } else {
                     let a = &mut self.a;
-                    a.emit(a::add_imm(
-                        X,
-                        PTR,
-                        RUN,
-                        offset_of!(Runtime, bytes) as u32,
-                        false,
-                    ));
-                    a.emit(op.word);
+                    let miss = a.label();
                     a.adr(PTR, done);
                     let desc = u64::from(op.bytes)
                         | 32
@@ -848,7 +858,42 @@ impl Lower<'_> {
                     if stack_live {
                         a.emit(a::stp(X, Index::Pre, STACK, Reg::ZR, Reg::ZR, -16));
                     }
-                    a.bl(calls[1]);
+                    memory_calls.push((
+                        a.offset(),
+                        if op.locked {
+                            STUB_WRITE_LOCKED_PTR
+                        } else {
+                            STUB_WRITE_PTR
+                        },
+                    ));
+                    a.emit(a::bl(0));
+                    a.cbz(X, false, PTR, miss);
+                    a.emit(op.word);
+                    if stack_live {
+                        a.emit(a::ldp(X, Index::Post, STACK, Reg::ZR, Reg::ZR, 16));
+                    }
+                    let needs_resume = op.keep.guard.is_some()
+                        || op.keep.address.is_some()
+                        || op.keep.pointer.is_some();
+                    let resume_label = needs_resume.then(|| a.label());
+                    if let Some(resume) = resume_label {
+                        self.a.bind(resume);
+                        self.resume(op, tested, done);
+                    } else {
+                        self.a.b(done);
+                    }
+                    let a = &mut self.a;
+                    a.bind(miss);
+                    a.emit(a::add_imm(
+                        X,
+                        PTR,
+                        RUN,
+                        offset_of!(Runtime, bytes) as u32,
+                        false,
+                    ));
+                    a.emit(op.word);
+                    memory_calls.push((a.offset(), STUB_WRITE_CHECKED));
+                    a.emit(a::bl(0));
                     if stack_live {
                         a.emit(a::ldp(X, Index::Post, STACK, Reg::ZR, Reg::ZR, 16));
                     }
@@ -861,13 +906,10 @@ impl Lower<'_> {
                     } else {
                         a.cbz(X, false, r(6), op.slow);
                     }
-                    let needs_resume = op.keep.guard.is_some()
-                        || op.keep.address.is_some()
-                        || op.keep.pointer.is_some();
+                    let back = resume_label.unwrap_or(done);
                     if let Some(next) = op.next {
-                        let ok = if needs_resume { a.label() } else { done };
                         a.emit(a::tst_imm(X, r(6), 2));
-                        a.b_cond(Cond::Eq, ok);
+                        a.b_cond(Cond::Eq, back);
                         if let Some(words) = op.commit {
                             a.emit_all(&words);
                         }
@@ -875,21 +917,12 @@ impl Lower<'_> {
                         super::tier1::refund_tail(&mut self.a, insns.len() as u32, op.completed);
                         imm(&mut self.a, super::abi::NEXT, next);
                         self.a.b(exit);
-                        if needs_resume {
-                            self.a.bind(ok);
-                            self.resume(op, tested, done);
-                        }
                     } else {
-                        self.resume(op, tested, done);
+                        a.b(back);
                     }
                 }
             }
-            let start = self.a.offset();
-            for label in calls {
-                self.a.bind(label);
-                self.a.emit(a::b(0));
-            }
-            return Some(start);
+            return memory_calls;
         }
 
         let checked_label = self.a.label();
@@ -948,12 +981,10 @@ impl Lower<'_> {
             if op.pair.is_none() {
                 self.crossing(EA, op.bytes, op.checked);
             }
-            // Keep sparse locked stores on the owner's word-atomic path.
-            if !op.locked {
-                self.sparse_pointer(op.write, op.checked);
-                self.a.emit(word);
-                self.resume(op, tested, done);
-            }
+            // Private/Alias locked stores hit directly; Shared/Device miss to checked.
+            sparse_pointer(&mut self.a, op.write, op.locked, op.checked);
+            self.a.emit(word);
+            self.resume(op, tested, done);
             let a = &mut self.a;
             a.bind(op.checked);
             a.emit(a::add_imm(
@@ -1017,21 +1048,22 @@ impl Lower<'_> {
         }
         self.a.bind(checked_label);
         checked_call(&mut self.a, false);
-        None
+        Vec::new()
     }
 }
 
-/// Chunk-shared Tier-1 cold memory routines: `[read_stub, write_stub]`.
-/// Both handle page crossing, 2-way sparse TLB lookup, and checked-owner
+/// Chunk-shared Tier-1 cold memory routines:
+/// `[read, write_ptr, write_locked_ptr, write_checked]`.
+/// All handle page crossing, 2-way sparse TLB lookup, and checked-owner
 /// fallback without touching x0..x5 or any guest/SIMD registers.
-pub(super) fn stubs(a: &mut Asm) -> [usize; 2] {
+pub(super) fn stubs(a: &mut Asm) -> [usize; 4] {
     const {
         assert!(offset_of!(Runtime, access_op) == offset_of!(Runtime, access_end) + 8);
     }
     let checked_entry = a.label();
+    let miss_zero = a.label();
     let access_end = offset_of!(Runtime, access_end) as i32;
     let access_op = offset_of!(Runtime, access_op) as u32;
-    let bytes_off = offset_of!(Runtime, bytes) as u32;
 
     let read = a.offset();
     // Inputs: EA = guest addr, PTR = access_end, x6 = width (1..=16).
@@ -1043,104 +1075,71 @@ pub(super) fn stubs(a: &mut Asm) -> [usize; 2] {
         a::cmp_imm(X, PTR, 1, true),
     ]);
     a.b_cond(Cond::Hi, checked_entry);
-    sparse_pointer(a, false, checked_entry);
+    sparse_pointer(a, false, false, checked_entry);
     a.emit(a::ret(Reg::LR));
 
-    let write = a.offset();
-    // Inputs: EA = guest addr, RUN.bytes = staged value, PTR = access_end, x6 = desc.
-    // Output: x6 = 0 (fault), 1 (ok), 2 (ok + code modified).
+    let write_ptr = a.offset();
+    // Inputs: EA = guest addr, PTR = access_end, x6 = desc.
+    // Output: PTR = writable host ptr on TLB hit, or 0 on miss/crossing.
     a.emit_all(&[
         a::stp(X, Index::Offset, PTR, r(6), RUN, access_end),
-        a::tst_imm(X, r(6), 128),
-    ]);
-    a.b_cond(Cond::Ne, checked_entry);
-    a.emit_all(&[
         a::and_imm(X, PTR, r(6), 31),
         a::and_imm(X, r(6), EA, 4095),
         a::add(X, PTR, PTR, r(6), Lsl, 0),
         a::cmp_imm(X, PTR, 1, true),
     ]);
-    a.b_cond(Cond::Hi, checked_entry);
-    sparse_pointer(a, true, checked_entry);
-    let b8 = a.label();
-    let b4 = a.label();
-    let b16 = a.label();
-    let b2 = a.label();
-    a.emit_all(&[
-        a::ldr(X, r(6), RUN, access_op),
-        a::and_imm(X, r(6), r(6), 31),
-        a::cmp_imm(X, r(6), 8, false),
-    ]);
-    a.b_cond(Cond::Eq, b8);
-    a.emit(a::cmp_imm(X, r(6), 4, false));
-    a.b_cond(Cond::Eq, b4);
-    a.emit(a::cmp_imm(X, r(6), 16, false));
-    a.b_cond(Cond::Eq, b16);
-    a.emit(a::cmp_imm(X, r(6), 2, false));
-    a.b_cond(Cond::Eq, b2);
-    a.emit_all(&[
-        a::ldrb(r(6), RUN, bytes_off),
-        a::strb(r(6), PTR, 0),
-        a::movz(X, r(6), 1, 0),
-        a::ret(Reg::LR),
-    ]);
-    a.bind(b2);
-    a.emit_all(&[
-        a::ldrh(r(6), RUN, bytes_off),
-        a::strh(r(6), PTR, 0),
-        a::movz(X, r(6), 1, 0),
-        a::ret(Reg::LR),
-    ]);
-    a.bind(b4);
-    a.emit_all(&[
-        a::ldr(W, r(6), RUN, bytes_off),
-        a::str(W, r(6), PTR, 0),
-        a::movz(X, r(6), 1, 0),
-        a::ret(Reg::LR),
-    ]);
-    a.bind(b8);
-    a.emit_all(&[
-        a::ldr(X, r(6), RUN, bytes_off),
-        a::str(X, r(6), PTR, 0),
-        a::movz(X, r(6), 1, 0),
-        a::ret(Reg::LR),
-    ]);
-    a.bind(b16);
-    a.emit_all(&[
-        a::ldr(X, r(6), RUN, bytes_off),
-        a::str(X, r(6), PTR, 0),
-        a::ldr(X, r(6), RUN, bytes_off + 8),
-        a::str(X, r(6), PTR, 8),
-        a::movz(X, r(6), 1, 0),
-        a::ret(Reg::LR),
-    ]);
+    a.b_cond(Cond::Hi, miss_zero);
+    sparse_pointer(a, true, false, miss_zero);
+    a.emit(a::ret(Reg::LR));
 
+    let write_locked_ptr = a.offset();
+    // Inputs: EA = guest addr, PTR = access_end, x6 = desc.
+    // Output: PTR = writable host ptr on Private/Alias TLB hit, or 0 on miss/external/crossing.
+    a.emit_all(&[
+        a::stp(X, Index::Offset, PTR, r(6), RUN, access_end),
+        a::and_imm(X, PTR, r(6), 31),
+        a::and_imm(X, r(6), EA, 4095),
+        a::add(X, PTR, PTR, r(6), Lsl, 0),
+        a::cmp_imm(X, PTR, 1, true),
+    ]);
+    a.b_cond(Cond::Hi, miss_zero);
+    sparse_pointer(a, true, true, miss_zero);
+    a.emit(a::ret(Reg::LR));
+
+    a.bind(miss_zero);
+    a.emit_all(&[a::movz(X, PTR, 0, 0), a::ret(Reg::LR)]);
+
+    let write_checked = a.offset();
     a.bind(checked_entry);
     a.emit(a::ldr(X, r(6), RUN, access_op));
     checked_call(a, true);
-    [read, write]
+    [read, write_ptr, write_locked_ptr, write_checked]
 }
 
-fn sparse_pointer(a: &mut Asm, write: bool, miss: Label) {
+fn sparse_pointer(a: &mut Asm, write: bool, locked: bool, miss: Label) {
     a.emit(a::ldr(X, PTR, RUN, offset_of!(Runtime, tlb) as u32));
     if write {
         const WRITE: usize = offset_of!(NativeTlb, write);
         const { assert!(WRITE.is_multiple_of(4096)) };
         a.emit(a::add_imm(X, PTR, PTR, (WRITE >> 12) as u32, true));
     }
+    let mask_external = write && !locked;
     let hit = a.label();
     a.emit_all(&[
         a::ubfx(X, r(6), EA, 12, TLB_BITS),
         a::add(X, PTR, PTR, r(6), Lsl, 5),
         a::ldr(X, r(6), PTR, 0),
-        a::cmp(X, r(6), EA, Lsr, 12),
     ]);
+    if mask_external {
+        a.emit(a::and_imm(X, r(6), r(6), !TLB_EXTERNAL_TAG));
+    }
+    a.emit(a::cmp(X, r(6), EA, Lsr, 12));
     a.b_cond(Cond::Eq, hit);
-    a.emit_all(&[
-        a::add_imm(X, PTR, PTR, 16, false),
-        a::ldr(X, r(6), PTR, 0),
-        a::cmp(X, r(6), EA, Lsr, 12),
-    ]);
+    a.emit_all(&[a::add_imm(X, PTR, PTR, 16, false), a::ldr(X, r(6), PTR, 0)]);
+    if mask_external {
+        a.emit(a::and_imm(X, r(6), r(6), !TLB_EXTERNAL_TAG));
+    }
+    a.emit(a::cmp(X, r(6), EA, Lsr, 12));
     a.b_cond(Cond::Ne, miss);
     a.bind(hit);
     a.emit_all(&[a::ldr(X, PTR, PTR, 8), a::add(X, PTR, PTR, EA, Lsl, 0)]);

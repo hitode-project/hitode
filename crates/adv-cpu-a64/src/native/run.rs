@@ -1055,7 +1055,7 @@ impl Native {
         if work.retired() == 0 {
             self.diagnostics.empty_units[usize::from(unit.trace.failure & 3)] += 1;
         }
-        let entry = self.place_tier1(memory, eip, &work, &unit, key, true);
+        let entry = self.place_tier1(memory, eip, &mut work, &unit, key, true);
         if let Some(entry) = entry {
             if !loops {
                 self.remember_unit(memory, eip, &unit, entry, &work);
@@ -1097,18 +1097,18 @@ impl Native {
         &mut self,
         memory: &mut Memory,
         eip: u32,
-        work: &compile::Workspace,
+        work: &mut compile::Workspace,
         unit: &Unit,
         key: Key,
         head: bool,
     ) -> Option<Tier1Unit> {
         let cost =
             head && (self.plans.counter_at(eip).is_some() || !work.internal_links().is_empty());
-        let entry = self
-            .code
-            .place_tier1(eip, &work.placement(), unit, key, cost, |target| {
-                self.plans.counter(target)
-            })?;
+        let entry =
+            self.code
+                .place_tier1(eip, &mut work.placement(), unit, key, cost, |target| {
+                    self.plans.counter(target)
+                })?;
         let mut targets: Vec<_> = unit
             .tables
             .iter()
@@ -1172,7 +1172,7 @@ impl Native {
             key,
             arrivals,
         );
-        let entry = self.place_tier1(memory, eip, &work, unit, key, false);
+        let entry = self.place_tier1(memory, eip, &mut work, unit, key, false);
         self.compiler.tier1 = work;
         let Some(entry) = entry else {
             self.code.tier1_chains.insert(eip, chain);

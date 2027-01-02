@@ -517,6 +517,10 @@ fn lines(mut mask: u64) -> impl Iterator<Item = Range<usize>> {
 /// The full 52-bit VPN leaves an impossible tag for an empty slot.
 /// The second word is the backing pointer minus its guest address.
 pub const TLB_BITS: u32 = 10;
+/// High tag bit set on `NativeTlb::write` entries backed by externally shared
+/// storage (`Bytes::Shared` or `Bytes::Device`). Valid 52-bit VPNs have bits
+/// 52..=63 zero; `INVALID` has all bits set.
+pub const TLB_EXTERNAL_TAG: u64 = 1 << 62;
 const TLB_LEN: usize = 1 << TLB_BITS;
 const INVALID: [u64; 2] = [u64::MAX, 0];
 
@@ -530,19 +534,22 @@ impl NativeTlb {
     // Most recently filled way first. Native hits never write the table,
     // so parallel leases can share the same frozen sets.
     fn fill(set: &mut [[u64; 2]; 2], slot: [u64; 2]) {
-        if set[0][0] != slot[0] {
+        if (set[0][0] & !TLB_EXTERNAL_TAG) == (slot[0] & !TLB_EXTERNAL_TAG) {
+            set[0] = slot;
+        } else {
             set[1] = set[0];
             set[0] = slot;
         }
     }
 
     fn invalidate(&mut self, vpn: u64) {
-        let n = vpn as usize & (TLB_LEN - 1);
+        let key = vpn & !TLB_EXTERNAL_TAG;
+        let n = key as usize & (TLB_LEN - 1);
         for set in [&mut self.read[n], &mut self.write[n]] {
-            if set[0][0] == vpn {
+            if (set[0][0] & !TLB_EXTERNAL_TAG) == key {
                 set[0] = set[1];
                 set[1] = INVALID;
-            } else if set[1][0] == vpn {
+            } else if (set[1][0] & !TLB_EXTERNAL_TAG) == key {
                 set[1] = INVALID;
             }
         }
@@ -566,6 +573,8 @@ pub struct GuestAddressSpace {
     aperture: Option<NativeAperture>,
     max_pages: usize,
     mapped: usize,
+    external_mapped: usize,
+    write_only_pages: usize,
     mapping_generation: u64,
     code_generation: u64,
     version: u64,
@@ -609,6 +618,8 @@ impl GuestAddressSpace {
             aperture: None,
             max_pages,
             mapped: 0,
+            external_mapped: 0,
+            write_only_pages: 0,
             mapping_generation: 0,
             code_generation: 0,
             version: 0,
@@ -677,16 +688,22 @@ impl GuestAddressSpace {
             #[cfg(unix)]
             Bytes::Alias(ptr) => ptr.as_ptr(),
         };
-        let slot = [vpn, (ptr as u64).wrapping_sub(address & !PAGE_MASK)];
+        let base = (ptr as u64).wrapping_sub(address & !PAGE_MASK);
         let read = page.permissions.read;
         let write = page.permissions.write
             && page.code_lines == 0
             && !matches!(page.bytes, Bytes::Copy(..));
+        let external = page.bytes.external();
         if read {
-            NativeTlb::fill(&mut self.tlb.read[n], slot);
+            NativeTlb::fill(&mut self.tlb.read[n], [vpn, base]);
         }
         if write {
-            NativeTlb::fill(&mut self.tlb.write[n], slot);
+            let tag = if external {
+                vpn | TLB_EXTERNAL_TAG
+            } else {
+                vpn
+            };
+            NativeTlb::fill(&mut self.tlb.write[n], [tag, base]);
         }
     }
 
@@ -1282,7 +1299,12 @@ impl GuestAddressSpace {
         self.lose_state();
         for base in self.mapped_range(address, len)? {
             self.tlb.invalidate(base >> 12);
-            self.page_mut(base).bytes.detach();
+            let bytes = &mut self.page_mut(base).bytes;
+            let was_external = bytes.external();
+            bytes.detach();
+            if was_external && !bytes.external() {
+                self.external_mapped -= 1;
+            }
         }
         Ok(())
     }
@@ -1388,6 +1410,7 @@ impl GuestAddressSpace {
                         alias.unwrap_or_else(|| Bytes::Private(Box::new([0; PAGE_SIZE])))
                     }
                 };
+                let external = bytes.external();
                 let leaf = self
                     .leaves
                     .entry(base & !CHUNK_MASK)
@@ -1399,6 +1422,12 @@ impl GuestAddressSpace {
                     code_lines: 0,
                 });
                 self.mapped += 1;
+                if external {
+                    self.external_mapped += 1;
+                }
+                if !permissions.read && permissions.write {
+                    self.write_only_pages += 1;
+                }
                 // Direct pages only need a slot after an actual soft fault.
                 if sparse {
                     self.fill_tlb(base);
@@ -1459,6 +1488,12 @@ impl GuestAddressSpace {
             if watched && (!permissions.execute || self.call_sites.len() != bound) {
                 self.changed(base);
             }
+            if !old.read && old.write {
+                self.write_only_pages -= 1;
+            }
+            if !permissions.read && permissions.write {
+                self.write_only_pages += 1;
+            }
             self.page_mut(base).permissions = permissions;
         }
         self.mapping_generation += 1;
@@ -1513,7 +1548,14 @@ impl GuestAddressSpace {
             let pages = &mut leaf[first..first + count];
             let mut watched = Vec::new();
             for (i, page) in pages.iter_mut().enumerate() {
-                if page.take().unwrap().code_lines != 0 {
+                let page = page.take().unwrap();
+                if page.bytes.external() {
+                    self.external_mapped -= 1;
+                }
+                if !page.permissions.read && page.permissions.write {
+                    self.write_only_pages -= 1;
+                }
+                if page.code_lines != 0 {
                     watched.push(base + (i * PAGE_SIZE) as u64);
                 }
             }
@@ -1604,6 +1646,50 @@ impl GuestAddressSpace {
         }
         let offset = (address & PAGE_MASK) as usize;
         if out.len() <= PAGE_SIZE - offset {
+            if self.witness.is_none() {
+                let vpn = address >> 12;
+                let n = (vpn as usize) & (TLB_LEN - 1);
+                let fast_base = if self.write_only_pages == 0 {
+                    let set = &self.tlb.write[n];
+                    if set[0][0] == vpn {
+                        Some(set[0][1])
+                    } else if set[1][0] == vpn {
+                        Some(set[1][1])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    if self.external_mapped == 0 {
+                        let set = &self.tlb.read[n];
+                        if set[0][0] == vpn {
+                            Some(set[0][1])
+                        } else if set[1][0] == vpn {
+                            Some(set[1][1])
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(base) = fast_base {
+                    // SAFETY: an untagged `tlb.write` entry when `write_only_pages == 0`,
+                    // or a `tlb.read` entry when `external_mapped == 0`, guarantees a
+                    // canonical, mapped, readable, non-external (`Private` or `Alias`)
+                    // page owned by `&self` and disjoint from `out`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            base.wrapping_add(address) as *const u8,
+                            out.as_mut_ptr(),
+                            out.len(),
+                        );
+                    }
+                    return Ok(());
+                }
+            }
             canonical(address)?;
             let page = self.page(address).ok_or(MemoryError::Unmapped(address))?;
             if !page.permissions.read {
@@ -1711,21 +1797,57 @@ impl GuestAddressSpace {
         if bytes.is_empty() {
             return Ok(());
         }
-        // A private, unwatched store that fits its page needs only one
-        // lookup. The general path validates the entire span before writing.
+        // A private, unwatched store that fits its page needs only a TLB probe
+        // or one lookup. The general path validates the entire span before writing.
         let offset = (address & PAGE_MASK) as usize;
-        if bytes.len() <= PAGE_SIZE - offset
-            && self.witness.is_none()
-            && let Some(page) = self
+        if bytes.len() <= PAGE_SIZE - offset && self.witness.is_none() {
+            let vpn = address >> 12;
+            let n = (vpn as usize) & (TLB_LEN - 1);
+            let set = &self.tlb.write[n];
+            let fast_base = if set[0][0] == vpn {
+                Some(set[0][1])
+            } else if set[1][0] == vpn {
+                Some(set[1][1])
+            } else {
+                None
+            };
+            if let Some(base) = fast_base {
+                // SAFETY: an untagged `tlb.write` entry guarantees a canonical,
+                // mapped, writable, unwatched, non-external (`Private` or
+                // `Alias`) page exclusively owned by `&mut self` and disjoint
+                // from `bytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        base.wrapping_add(address) as *mut u8,
+                        bytes.len(),
+                    );
+                }
+                return Ok(());
+            }
+            if let Some(page) = self
                 .leaves
                 .get_mut(&(address & !CHUNK_MASK))
                 .and_then(|leaf| leaf[slot(address)].as_mut())
-            && page.permissions.write
-            && page.code_lines == 0
-            && !page.bytes.external()
-        {
-            page.bytes.write(offset, bytes);
-            return Ok(());
+                && page.permissions.write
+                && page.code_lines == 0
+                && !page.bytes.external()
+            {
+                let ptr = match &mut page.bytes {
+                    Bytes::Private(data) => data.as_mut_ptr(),
+                    #[cfg(unix)]
+                    Bytes::Alias(ptr) => ptr.as_ptr(),
+                    Bytes::Shared(..) | Bytes::Copy(..) | Bytes::Device(..) => unreachable!(),
+                };
+                // SAFETY: exclusive `&mut self` owns this unwatched writable
+                // private/alias page, disjoint from `bytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(offset), bytes.len());
+                }
+                let base = (ptr as u64).wrapping_sub(address & !PAGE_MASK);
+                NativeTlb::fill(&mut self.tlb.write[n], [vpn, base]);
+                return Ok(());
+            }
         }
         #[cfg(unix)]
         if let Some(dst) = self.direct_operand(address, bytes.len(), crate::GuestAccess::Write) {
@@ -1790,6 +1912,7 @@ impl GuestAddressSpace {
                 }
                 if matches!(page.bytes, Bytes::Copy(..)) {
                     self.tlb.invalidate(at >> 12);
+                    self.external_mapped -= 1;
                 }
                 page.bytes.write(offset, &bytes[pos..pos + n]);
                 if page.code_lines != 0 && page.code_lines & line_mask(offset, n) != 0 {
@@ -2228,7 +2351,13 @@ mod tests {
         for at in [BASE, other, third] {
             memory.map_shared(at, PAGE, RW).unwrap();
         }
-        assert_eq!(tags(memory.tlb.write[n]), [third >> 12, other >> 12]);
+        assert_eq!(
+            tags(memory.tlb.write[n]),
+            [
+                (third >> 12) | TLB_EXTERNAL_TAG,
+                (other >> 12) | TLB_EXTERNAL_TAG
+            ]
+        );
         for access in [Access::Read, Access::Write] {
             // SAFETY: the closure does not access any memory.
             assert!(
@@ -2240,12 +2369,18 @@ mod tests {
         assert_eq!(tags(memory.tlb.read[n]), [third >> 12, u64::MAX]);
         memory.fill_tlb(other);
         assert_eq!(tags(memory.tlb.read[n]), [other >> 12, third >> 12]);
-        assert_eq!(tags(memory.tlb.write[n]), [third >> 12, u64::MAX]);
+        assert_eq!(
+            tags(memory.tlb.write[n]),
+            [(third >> 12) | TLB_EXTERNAL_TAG, u64::MAX]
+        );
         memory.clear_code_watches();
         assert_eq!(tags(memory.tlb.read[n]), [third >> 12, u64::MAX]);
         memory.fill_tlb(other);
         memory.protect(third, PAGE, RO).unwrap();
-        assert_eq!(tags(memory.tlb.write[n]), [other >> 12, u64::MAX]);
+        assert_eq!(
+            tags(memory.tlb.write[n]),
+            [(other >> 12) | TLB_EXTERNAL_TAG, u64::MAX]
+        );
         memory.unmap(other, PAGE).unwrap();
         assert_eq!(memory.tlb.read[n], [INVALID; 2]);
         assert_eq!(memory.tlb.write[n], [INVALID; 2]);
@@ -3221,5 +3356,215 @@ mod tests {
         }
         m.map_zeroed(guard, PAGE, RW).unwrap();
         assert!(m.directly_accessible(0, host as usize, true));
+    }
+
+    // spec: A64-AMD64-2
+    #[test]
+    fn tlb_external_tag_deduplicates_invalidates_and_guards_read_write_fast_paths() {
+        let wo = Permissions {
+            read: false,
+            write: true,
+            execute: false,
+        };
+        let rwx = Permissions {
+            execute: true,
+            ..RW
+        };
+        let mut m = GuestAddressSpace::new(8);
+        let p0 = BASE;
+        let p1 = BASE + PAGE * TLB_LEN as u64; // congruent with p0 in the 2-way set
+        let high = !PAGE_MASK;
+        let n = (p0 >> 12) as usize & (TLB_LEN - 1);
+
+        // Private RW pages enter both TLB tables untagged and serve O(1) read/write.
+        m.map_zeroed(p0, PAGE, rwx).unwrap();
+        m.map_zeroed(p1, PAGE, RW).unwrap();
+        m.map_zeroed(high, PAGE, RW).unwrap();
+        assert_eq!(m.external_mapped, 0);
+        assert_eq!(m.write_only_pages, 0);
+        assert_eq!(m.tlb.write[n][0][0], p1 >> 12);
+        assert_eq!(m.tlb.write[n][1][0], p0 >> 12);
+
+        // Writes and reads hit both way 0 (p1) and way 1 (p0), plus high-half u64::MAX.
+        m.write(p0 + 16, &[1, 2, 3, 4]).unwrap();
+        m.write(p1 + 32, &[5, 6, 7, 8]).unwrap();
+        m.write(u64::MAX, &[0xab]).unwrap();
+        let mut buf = [0u8; 4];
+        m.read(p0 + 16, &mut buf).unwrap();
+        assert_eq!(buf, [1, 2, 3, 4]);
+        m.read(p1 + 32, &mut buf).unwrap();
+        assert_eq!(buf, [5, 6, 7, 8]);
+        let mut hi_byte = [0u8; 1];
+        m.read(u64::MAX, &mut hi_byte).unwrap();
+        assert_eq!(hi_byte, [0xab]);
+
+        // Non-canonical and unmapped addresses never false-hit the TLB fast path.
+        assert_eq!(
+            m.read(LOW_END + 1, &mut hi_byte),
+            Err(MemoryError::NonCanonical(LOW_END + 1))
+        );
+        assert_eq!(
+            m.write(LOW_END + 1, &[1]),
+            Err(MemoryError::NonCanonical(LOW_END + 1))
+        );
+        assert_eq!(
+            m.read(BASE + PAGE, &mut hi_byte),
+            Err(MemoryError::Unmapped(BASE + PAGE))
+        );
+        assert_eq!(
+            m.write(BASE + PAGE, &[1]),
+            Err(MemoryError::Unmapped(BASE + PAGE))
+        );
+
+        // Direct NativeTlb::fill deduplicates tagged vs untagged slots and invalidates cleanly.
+        NativeTlb::fill(&mut m.tlb.write[n], [(p1 >> 12) | TLB_EXTERNAL_TAG, 0x100]);
+        assert_eq!(m.tlb.write[n][0][0], (p1 >> 12) | TLB_EXTERNAL_TAG);
+        assert_eq!(m.tlb.write[n][1][0], p0 >> 12);
+        NativeTlb::fill(&mut m.tlb.write[n], [p1 >> 12, 0x200]);
+        assert_eq!(m.tlb.write[n][0][0], p1 >> 12);
+        assert_eq!(m.tlb.write[n][1][0], p0 >> 12);
+        NativeTlb::fill(&mut m.tlb.write[n], [(p1 >> 12) | TLB_EXTERNAL_TAG, 0x300]);
+        m.tlb.invalidate(p1 >> 12);
+        assert_eq!(m.tlb.write[n][0][0], p0 >> 12);
+        assert_eq!(m.tlb.write[n][1], INVALID);
+        m.fill_tlb(p1);
+
+        // Write-only page updates write_only_pages: write succeeds via TLB, read fails.
+        m.protect(p0, PAGE, wo).unwrap();
+        assert_eq!(m.write_only_pages, 1);
+        m.fill_tlb(p0);
+        assert_eq!(m.tlb.write[n][0][0], p0 >> 12);
+        assert_ne!(m.tlb.read[n][0][0], p0 >> 12);
+        m.write(p0 + 16, &[9, 10, 11, 12]).unwrap();
+        assert_eq!(
+            m.read(p0 + 16, &mut buf),
+            Err(MemoryError::PermissionDenied {
+                address: p0 + 16,
+                access: Access::Read,
+            })
+        );
+        // Restoring RO clears write_only_pages; read hits tlb.read, write fails.
+        m.protect(p0, PAGE, RO).unwrap();
+        assert_eq!(m.write_only_pages, 0);
+        m.fill_tlb(p0);
+        assert_eq!(m.tlb.read[n][0][0], p0 >> 12);
+        m.read(p0 + 16, &mut buf).unwrap();
+        assert_eq!(buf, [9, 10, 11, 12]);
+        assert_eq!(
+            m.write(p0 + 16, &[0]),
+            Err(MemoryError::PermissionDenied {
+                address: p0 + 16,
+                access: Access::Write,
+            })
+        );
+
+        // Watched code page is excluded from tlb.write so writes retire code.
+        m.protect(p0, PAGE, rwx).unwrap();
+        m.fill_tlb(p0);
+        assert_eq!(m.tlb.write[n][0][0], p0 >> 12);
+        m.watch_code(p0, 8);
+        assert_ne!(m.tlb.write[n][0][0], p0 >> 12);
+        assert_ne!(m.tlb.write[n][1][0], p0 >> 12);
+        let cg = m.code_generation();
+        m.write(p0, &[0xcc]).unwrap();
+        assert!(m.code_generation() > cg);
+        assert!(m.take_dirty_code_pages().contains(&p0));
+        m.clear_code_watches();
+
+        // Witness active bypasses TLB fast path so stores are tracked.
+        m.fill_tlb(p1);
+        m.watch_state();
+        m.write(p1 + 32, &[0x55]).unwrap();
+        assert_eq!(m.state_returned(), Some(false));
+        m.write(p1 + 32, &[5]).unwrap();
+        assert_eq!(m.state_returned(), Some(true));
+        m.forget_state();
+
+        m.protect(p1, PAGE, wo).unwrap();
+        assert_eq!(m.write_only_pages, 1);
+        m.unmap(p1, PAGE).unwrap();
+        assert_eq!(m.write_only_pages, 0);
+    }
+
+    // spec: A64-AMD64-2
+    #[cfg(unix)]
+    #[test]
+    fn external_pages_tag_write_tlb_and_alias_write_warms_fast_path() {
+        let host = crate::virtual_memory::host_page_size().unwrap() as u64;
+        let mut m = GuestAddressSpace::with_aperture(32, GuestVa(0), CHUNK).unwrap();
+        let alias = 0u64;
+        let shared = host;
+        let cow = 2 * host;
+        let dev = 3 * host;
+
+        // Direct Alias page starts outside TLB; first write populates untagged tlb.write.
+        m.map_zeroed(alias, host, RW).unwrap();
+        let alias_n = (alias >> 12) as usize & (TLB_LEN - 1);
+        assert_eq!(m.tlb.write[alias_n], [INVALID; 2]);
+        m.write(alias + 8, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(m.tlb.write[alias_n][0][0], alias >> 12);
+        let mut out = [0u8; 4];
+        m.read(alias + 8, &mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4]);
+
+        // Shared page gets TLB_EXTERNAL_TAG in tlb.write, untagged in tlb.read.
+        let shared_alloc = m.map_shared_allocation(shared, PAGE, RW).unwrap();
+        assert_eq!(m.external_mapped, 1);
+        let shared_n = (shared >> 12) as usize & (TLB_LEN - 1);
+        assert_eq!(m.tlb.read[shared_n][0][0], shared >> 12);
+        assert_eq!(
+            m.tlb.write[shared_n][0][0],
+            (shared >> 12) | TLB_EXTERNAL_TAG
+        );
+        m.write(shared + 4, &[0xaa, 0xbb]).unwrap();
+        assert_eq!(shared_alloc.load_u8(4), 0xaa);
+        assert_eq!(shared_alloc.load_u8(5), 0xbb);
+        shared_alloc.store_u8(4, 0x42);
+        let mut two = [0u8; 2];
+        m.read(shared + 4, &mut two).unwrap();
+        assert_eq!(two, [0x42, 0xbb]);
+
+        // Copy-on-write page stays out of tlb.write; write detaches and decrements external_mapped.
+        let (_, cow_storage) = file_storage("tlb-cow", true);
+        m.map_copy_on_write(cow, PAGE, RW, cow_storage).unwrap();
+        assert_eq!(m.external_mapped, 2);
+        let cow_n = (cow >> 12) as usize & (TLB_LEN - 1);
+        assert_eq!(m.tlb.read[cow_n][0][0], cow >> 12);
+        assert_eq!(m.tlb.write[cow_n], [INVALID; 2]);
+        m.write(cow, &[0x77]).unwrap();
+        assert_eq!(m.external_mapped, 1);
+        m.write(cow + 1, &[0x88]).unwrap();
+        assert_eq!(m.tlb.write[cow_n][0][0], cow >> 12);
+        m.read(cow, &mut two).unwrap();
+        assert_eq!(two, [0x77, 0x88]);
+
+        // Device page gets TLB_EXTERNAL_TAG in tlb.write and survives detach_shared.
+        let mut backing = vec![0u64; PAGE_SIZE / 8].into_boxed_slice();
+        let slice = NonNull::slice_from_raw_parts(
+            NonNull::new(backing.as_mut_ptr()).unwrap().cast::<u8>(),
+            PAGE_SIZE,
+        );
+        // SAFETY: backing outlives `m` and is not accessed concurrently.
+        unsafe { m.map_device(dev, RW, slice, Box::new(())) }.unwrap();
+        assert_eq!(m.external_mapped, 2);
+        let dev_n = (dev >> 12) as usize & (TLB_LEN - 1);
+        assert_eq!(m.tlb.read[dev_n][0][0], dev >> 12);
+        assert_eq!(m.tlb.write[dev_n][0][0], (dev >> 12) | TLB_EXTERNAL_TAG);
+        m.write(dev, &[0x11, 0x22]).unwrap();
+        m.read(dev, &mut two).unwrap();
+        assert_eq!(two, [0x11, 0x22]);
+
+        // detach_shared decrements external_mapped for Shared, not for Device.
+        m.detach_shared(shared, PAGE).unwrap();
+        assert_eq!(m.external_mapped, 1);
+        m.detach_shared(dev, PAGE).unwrap();
+        assert_eq!(m.external_mapped, 1);
+
+        // Unmapping device clears tagged TLB slot and drops external_mapped to 0.
+        m.unmap(dev, PAGE).unwrap();
+        assert_eq!(m.external_mapped, 0);
+        assert_eq!(m.tlb.write[dev_n], [INVALID; 2]);
+        drop(m);
+        drop(backing);
     }
 }

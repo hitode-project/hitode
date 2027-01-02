@@ -1067,6 +1067,7 @@ impl Native {
                     start: base,
                     end: Cell::new(cache.next()),
                     sites: Vec::new(),
+                    extra_sites: Vec::new(),
                     stub: base + stubs.fault,
                     capture: FaultCapture::default(),
                     guard: shadow.guard(),

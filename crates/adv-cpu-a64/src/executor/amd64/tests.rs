@@ -516,6 +516,7 @@ fn long_loop_store_branches_reach_their_recovery_sites() {
         true,
         0,
         false,
+        &[],
     );
     assert_eq!(unit.sites.len(), 256);
 }
@@ -683,6 +684,7 @@ fn hot_stack_loop_pairs_and_hoisted_controls() {
             true,
             0,
             false,
+            &[],
         );
         use super::abi::{PTR, r};
         use crate::encode::{self as a, Index, Size::X};
@@ -1343,7 +1345,7 @@ fn guest_store_and_full_fences_emit_inner_shareable_barriers() {
     // sfence; mfence; nop; int3
     let mut e = executor(&[0x0f, 0xae, 0xf8, 0x0f, 0xae, 0xf0, 0x90, 0xcc]);
     let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
-    let unit = super::tier1::compile(&trace, None, H::EMPTY, false, 0, false);
+    let unit = super::tier1::compile(&trace, None, H::EMPTY, false, 0, false, &[]);
     assert_eq!(
         &unit.words[unit.offsets[0]..unit.offsets[2]],
         &[0xd503_3abf, 0xd503_3bbf]
@@ -1353,6 +1355,7 @@ fn guest_store_and_full_fences_emit_inner_shareable_barriers() {
 // spec: A64-AMD64-2
 #[test]
 fn one_slice_redirects_all_distinct_shared_sites() {
+    use super::memory::FAULT_THRESHOLD;
     // mov [rdi],rax; mov rdx,[rdi]; mov [rdi+8],rdx; jmp head
     let mut e = executor(&[
         0x48, 0x89, 7, 0x48, 0x8b, 0x17, 0x48, 0x89, 0x57, 8, 0xeb, 0xf4,
@@ -1360,12 +1363,18 @@ fn one_slice_redirects_all_distinct_shared_sites() {
     let shared = SP + 0x4000;
     let view = e.memory.map_shared(shared, 4096, Prot::RW.into()).unwrap();
     e.state.regs[7] = shared;
-    for value in [17, 42] {
-        e.state.regs[0] = value;
+    // Reaching FAULT_THRESHOLD faults redirects all 3 distinct shared sites.
+    e.state.regs[0] = 17;
+    for _ in 0..FAULT_THRESHOLD {
         assert_eq!(e.dispatch(4), None);
-        assert_eq!(e.code.native.faults, 3);
-        assert_eq!(view.load_u8(8), value as u8);
     }
+    assert_eq!(e.code.native.faults, 3 * usize::from(FAULT_THRESHOLD));
+    assert_eq!(view.load_u8(8), 17);
+    // Subsequent slice runs with zero additional faults.
+    e.state.regs[0] = 42;
+    assert_eq!(e.dispatch(4), None);
+    assert_eq!(e.code.native.faults, 3 * usize::from(FAULT_THRESHOLD));
+    assert_eq!(view.load_u8(8), 42);
 }
 
 // spec: A64-AMD64-1, A64-AMD64-2
@@ -1534,7 +1543,10 @@ fn shared_tlb_through_both_ways_matches_tier0_until_revoked() {
         // SAFETY: the owner is stopped and the table stays live.
         let tlb = unsafe { &*e.memory.native_tlb() };
         assert_eq!(tlb.read[n][1][0], at >> 12);
-        assert_eq!(tlb.write[n][1][0], at >> 12);
+        assert_eq!(
+            tlb.write[n][1][0] & !super::memory::TLB_EXTERNAL_TAG,
+            at >> 12
+        );
         let saved = view.load_u8(4096 + 24);
         e.state.regs[7] = at;
         e.state.regs[0] = 0;
@@ -1571,14 +1583,22 @@ fn mixed_stack_pairs_redirect_to_full_tlb_hits() {
         .protect(SP - 8192, 4096, Default::default())
         .unwrap();
     e.memory.fill_tlb(SP - 16);
-    for value in [23, 42] {
+    let threshold = usize::from(super::memory::FAULT_THRESHOLD);
+    for round in 0..threshold {
+        let value = 23 + round as u64;
         e.state.regs[0] = value;
         e.state.regs[2] = value + 1;
         assert_eq!(e.dispatch(5), None);
         assert_eq!(e.state.rip, G);
         assert_eq!(&e.state.regs[8..10], &[value, value + 1]);
-        assert_eq!(e.code.native.faults, 2);
+        assert_eq!(e.code.native.faults, 2 * (round + 1));
     }
+    e.state.regs[0] = 42;
+    e.state.regs[2] = 43;
+    assert_eq!(e.dispatch(5), None);
+    assert_eq!(e.state.rip, G);
+    assert_eq!(&e.state.regs[8..10], &[42, 43]);
+    assert_eq!(e.code.native.faults, 2 * threshold);
     // A cold pair must resume at the second MOV after checking only the first.
     e.memory.protect(SP - 4096, 4096, Prot::RW.into()).unwrap();
     e.state.regs[0] = 99;
@@ -2168,6 +2188,7 @@ fn emitted_hot_path_costs() {
                 optimized,
                 0,
                 false,
+                &[],
             );
             let body = |n: usize| &unit.words[unit.offsets[n]..unit.offsets[n + 1]];
             assert_eq!(body(0), [a::add_imm(W, pinned(0), pinned(0), 1, false)]);
@@ -2313,6 +2334,7 @@ fn vector_dot_shuffle_compare_and_conversion() {
         false,
         0,
         false,
+        &[],
     );
     assert_eq!(
         &unit.words[unit.offsets[0]..unit.offsets[1]],
@@ -3032,7 +3054,7 @@ fn direct_zero_branches_keep_exit_and_fuel_flags() {
             let mut e = executor(&code);
             e.code.native.features = Some(profile);
             let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
-            let unit = super::tier1::compile(&trace, None, profile, true, 0, false);
+            let unit = super::tier1::compile(&trace, None, profile, true, 0, false, &[]);
             assert_eq!(
                 &unit.words[unit.offsets[1]..unit.offsets[2]],
                 &[a::sub_imm(X, pinned(1), pinned(1), 1, false)]
@@ -3062,7 +3084,7 @@ fn direct_zero_branches_keep_exit_and_fuel_flags() {
             code.extend([0x74, 3, 0x83, 0xc0, 1, 0x83, 0xc2, 1, 0xcc]);
             let mut e = executor(&code);
             let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
-            let unit = super::tier1::compile(&trace, None, profile, false, 0, false);
+            let unit = super::tier1::compile(&trace, None, profile, false, 0, false, &[]);
             assert_eq!(unit.offsets[0], unit.offsets[1]);
             assert_eq!(
                 unit.words[unit.offsets[1]] & 0xff00_001f,
@@ -3099,7 +3121,7 @@ fn dword_definitions_elide_only_proven_extensions() {
     for profile in profiles() {
         let mut e = executor(&code);
         let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
-        let unit = super::tier1::compile(&trace, None, profile, false, 0, false);
+        let unit = super::tier1::compile(&trace, None, profile, false, 0, false, &[]);
         let words = |n: usize| unit.offsets[n + 1] - unit.offsets[n];
         assert_eq!((words(0), words(1), words(5), words(7)), (1, 0, 1, 1));
     }
@@ -3153,6 +3175,7 @@ fn neon_rep_blocks_match_scalar_tails_overlap_direction_and_faults() {
                     false,
                     0,
                     false,
+                    &[],
                 );
                 let v = |n| VReg::new(if copy { n } else { 0 });
                 for n in [0, 2] {
@@ -3204,7 +3227,7 @@ fn packed_exponent_checks() {
             let mut e = executor(&bytes[usize::from(!double)..]);
             e.code.native.features = Some(profile);
             let insns = crate::translate::front::amd64::trace(&mut e.memory, G);
-            let unit = super::tier1::compile(&insns, None, profile, false, 0, false);
+            let unit = super::tier1::compile(&insns, None, profile, false, 0, false, &[]);
             let words = unit.offsets[1] - unit.offsets[0];
             if profile == H::EMPTY {
                 assert!(words <= 18, "packed {double} {op:x}: {words}");
@@ -3316,6 +3339,7 @@ fn check_xadd_code(e: &mut Amd64Executor, profile: H) {
             optimized,
             0,
             false,
+            &[],
         );
         for word in unit.words {
             // Load/store exclusive group (including CAS) and LSE atomic memory operations.

@@ -384,7 +384,7 @@ fn fused_memory_alu_and_input_overwriting_cmov_match_reference() {
     ];
     let insns = crate::translate::front::amd64::trace(&mut cpu(&code).memory, CODE);
     let (writes, _) = crate::translate::front::amd64::register_facts(&insns);
-    let plan = super::flags::analyze(&insns, &writes, false);
+    let plan = super::flags::analyze(&insns, &writes, false, &[]);
     // Verify all three fusions are actually active!
     assert!(
         plan.ops[1].condition.is_some(),
@@ -422,5 +422,181 @@ fn fused_memory_alu_and_input_overwriting_cmov_match_reference() {
         }
         assert_eq!(native.state, reference.state);
         assert_eq!(native.interpreter_fallbacks(), 0);
+    }
+}
+
+// spec: A64-FLAG-2, A64-FLAG-3, A64-AMD64-1
+#[test]
+fn dead_flag_lookahead_elides_hot_settlement_and_matches_reference() {
+    use crate::translate::front::amd64::{RflagsBits as F, register_facts, trace};
+
+    // 1. Unit-level `exit_live` checks across flag-killing, partial-kill,
+    //    flag-reading, control-flow, faulting, and cross-page targets.
+    let mut mem = SparseMemory::with_aperture(8, GuestVa(CODE), 1 << 20).unwrap();
+    mem.map_zeroed(CODE, 0x2000, Prot::RWX.into()).unwrap();
+    let cases: &[(u64, &[u8], u32)] = &[
+        (CODE, &[0x31, 0xc0, 0xc3], F::AF), // xor eax,eax; ret -> AF live
+        (CODE + 0x10, &[0x48, 0x83, 0xec, 0x28, 0xc3], 0), // sub rsp,0x28; ret -> all dead
+        (CODE + 0x20, &[0x39, 0xd8, 0xc3], 0), // cmp eax,ebx; ret -> all dead
+        (CODE + 0x30, &[0x85, 0xc0, 0xc3], F::AF), // test eax,eax; ret -> AF live
+        (CODE + 0x40, &[0x11, 0xd0, 0xc3], F::CF), // adc eax,edx; ret -> CF live
+        (
+            CODE + 0x50,
+            &[0x0f, 0x44, 0xc2, 0x48, 0x83, 0xec, 0x28, 0xc3],
+            F::ZF,
+        ), // cmove eax,edx; sub rsp,0x28; ret -> ZF live
+        (
+            CODE + 0x60,
+            &[0x74, 0x02, 0x31, 0xc0, 0xc3],
+            super::flags::ALL,
+        ), // jz +2 -> ALL
+        (
+            CODE + 0x70,
+            &[0x48, 0x8b, 0x01, 0x48, 0x83, 0xec, 0x28],
+            super::flags::ALL,
+        ), // mov rax,[rcx]; sub rsp,0x28 -> ALL
+    ];
+    for &(at, bytes, _) in cases {
+        mem.write(at, bytes).unwrap();
+    }
+    mem.watch_code(CODE, 0x80);
+    let watched = [CODE];
+    for &(at, _, expected) in cases {
+        assert_eq!(
+            super::flags::exit_live(&mut mem, &watched, at),
+            expected,
+            "target {at:#x}"
+        );
+    }
+    // Target on an unwatched page must conservatively preserve ALL flags.
+    mem.write(CODE + 0x1000, &[0x48, 0x83, 0xec, 0x28, 0xc3])
+        .unwrap();
+    assert_eq!(
+        super::flags::exit_live(&mut mem, &watched, CODE + 0x1000),
+        super::flags::ALL
+    );
+
+    // 2. Verify hot `taken_edges` emits NO `mrs x3, NZCV` when jumping to a
+    //    flag-killing target (`sub rsp, 0x28` or `xor eax, eax`), while a
+    //    faulting target (`mov rax, [rcx]`) preserves ALL flags in hot.
+    const MRS_X3_NZCV: u32 = 0xd53b_4203;
+    let build_jcc = |target_bytes: &[u8]| {
+        let mut code = vec![
+            0x39, 0xd8, // cmp eax, ebx
+            0x74, 0x04, // je +4 (to CODE + 8)
+            0x90, 0x90, 0x90, 0xcc, // fallthrough: nop; nop; nop; int3
+        ];
+        code.extend_from_slice(target_bytes);
+        code.push(0xcc);
+        code
+    };
+    for (name, target, expect_cold_after) in [
+        ("sub rsp, 0x28", &[0x48u8, 0x83, 0xec, 0x28][..], true),
+        ("xor eax, eax", &[0x31u8, 0xc0][..], true),
+        ("mov rax, [rcx]", &[0x48u8, 0x8b, 0x01][..], false),
+    ] {
+        let code = build_jcc(target);
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let (writes, _) = register_facts(&insns);
+        let plan = super::flags::analyze(&insns, &writes, false, &exit_live);
+        assert_eq!(
+            !plan.ops[1].cold_after.is_empty(),
+            expect_cold_after,
+            "{name}"
+        );
+        let unit = super::tier1::compile(
+            &insns,
+            e.memory.aperture().map(Into::into),
+            HostFeatures::get(),
+            false,
+            0,
+            false,
+            &exit_live,
+        );
+        let taken_start = *unit.offsets.last().unwrap();
+        let has_hot_taken_mrs = unit.words[taken_start..unit.hot_end].contains(&MRS_X3_NZCV);
+        assert_eq!(has_hot_taken_mrs, !expect_cold_after, "{name}");
+    }
+
+    // 3. Verify fallthrough dead-flag elision: `add eax, edx` ending a trace
+    //    at a backward branch (or jmp) to `sub rsp, 0x28`.
+    {
+        // Unit 0 at CODE: add eax, edx; jmp target
+        // target at CODE+7: sub rsp, 0x28; int3
+        let code = [
+            0x01, 0xd0, // add eax, edx
+            0xeb, 0x03, // jmp +3 (CODE + 7)
+            0x90, 0x90, 0xcc, // padding
+            0x48, 0x83, 0xec, 0x28, 0xcc, // target: sub rsp, 0x28; int3
+        ];
+        let mut e = cpu(&code);
+        let insns = trace(&mut e.memory, CODE);
+        let exit_live = super::flags::exit_liveness(&mut e.memory, &insns);
+        let (writes, _) = register_facts(&insns);
+        let plan = super::flags::analyze(&insns, &writes, false, &exit_live);
+        assert_eq!(plan.ops[0].write, 0);
+        assert!(!plan.ops[1].cold_after.is_empty());
+    }
+
+    // 4. Differential execution against Tier 0 across taken jcc, fallthrough,
+    //    partial kills (xor/adc/cmov), faulting target, and small/large fuels.
+    let diff_targets: &[&[u8]] = &[
+        &[0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc4, 0x28], // sub rsp,0x28; add rsp,0x28
+        &[0x31, 0xc0, 0x9c, 0x58], // xor eax,eax; pushfq; pop rax (observes AF!)
+        &[0x11, 0xd0, 0x9c, 0x58], // adc eax,edx; pushfq; pop rax (observes CF!)
+        &[
+            0x0f, 0x44, 0xc2, 0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc4, 0x28,
+        ], // cmove + sub/add rsp
+        &[0x48, 0x8b, 0x01],       // mov rax,[rcx] (faulting/memory target)
+    ];
+    for &target_bytes in diff_targets {
+        // Loop: add eax, ebx; cmp eax, edx; je target; dec ecx; jnz head; int3
+        // target: <target_bytes>; dec ecx; jnz head; int3
+        let mut code = vec![
+            0x01, 0xd8, // add eax, ebx
+            0x39, 0xd0, // cmp eax, edx
+            0x74, 0x05, // je target (+5 -> offset 11)
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf6, // jnz head (-10)
+            0xcc, // int3
+        ];
+        code.extend_from_slice(target_bytes);
+        code.extend([0xff, 0xc9, 0x75]); // dec ecx; jnz head
+        let back = -(code.len() as i8 + 1);
+        code.push(back as u8);
+        code.push(0xcc);
+
+        for fuel in [1u64, 2, 3, 5, 32, 200] {
+            let (mut native, mut reference) = (cpu(&code), cpu(&code));
+            for c in [&mut native, &mut reference] {
+                c.state.rip = CODE;
+                c.state.regs[0] = 0x10;
+                c.state.regs[1] = 20; // ecx (loop count) & pointer for mov rax,[rcx]
+                c.state.regs[2] = 0x15; // edx
+                c.state.regs[3] = 5; // ebx
+                c.state.regs[4] = STACK;
+                c.state.rflags = 0x217; // AF=1, PF=1, CF=1
+            }
+            if target_bytes == [0x48, 0x8b, 0x01] {
+                // Point rcx to valid DATA so it succeeds on non-faulting test too.
+                native.state.regs[1] = DATA;
+                reference.state.regs[1] = DATA;
+            }
+            for _ in 0..8 {
+                let stop = native.dispatch(fuel).is_some();
+                let mut steps = 0;
+                let mut fault = false;
+                while reference.state != native.state && !fault && steps <= fuel {
+                    fault = reference.state.step(&mut reference.memory).is_err();
+                    steps += 1;
+                }
+                assert_eq!(native.state, reference.state, "fuel {fuel}");
+                if stop {
+                    break;
+                }
+            }
+        }
     }
 }

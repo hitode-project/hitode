@@ -166,10 +166,11 @@ pub struct Code {
     pub(crate) sites: Vec<(usize, Site)>,
     /// Out-of-line paths with the guest instruction they serve.
     cold: Vec<(usize, Cold)>,
-    far: Vec<(usize, usize)>,
+    pub(crate) far: Vec<(usize, usize)>,
     pub(crate) links: Vec<Link>,
     pub(crate) internal_links: Vec<InternalLink>,
     pub(crate) marks: Vec<Mark>,
+    pub(crate) hot_end: usize,
     pub(crate) retired: u32,
     pub(crate) uses_permissions: bool,
     pub(crate) far_overflow: bool,
@@ -445,6 +446,7 @@ struct Translator<'a> {
     sites: &'a mut Vec<(usize, Site)>,
     cold: &'a mut Vec<(usize, Cold)>,
     marks: &'a mut Vec<Mark>,
+    hot_end: &'a mut usize,
     /// Branches to stubs: word index and target address.
     far: &'a mut Vec<(usize, usize)>,
     links: &'a mut Vec<Link>,
@@ -609,6 +611,7 @@ impl Jit<'_> {
             links,
             internal_links,
             marks,
+            hot_end,
             retired,
             uses_permissions,
             far_overflow,
@@ -623,6 +626,7 @@ impl Jit<'_> {
         table_positions.resize(tables.len(), (0, 0));
         *uses_permissions = false;
         *far_overflow = false;
+        *hot_end = 0;
         labels.clear();
         labels.extend((0..trace.len()).map(|_| asm.label()));
         sites.clear();
@@ -662,6 +666,7 @@ impl Jit<'_> {
             sites,
             cold,
             marks,
+            hot_end,
             far,
             links,
             internal_links,
@@ -2395,6 +2400,7 @@ impl Translator<'_> {
     }
 
     fn finish(mut self, at: usize) -> bool {
+        *self.hot_end = self.asm.words().len();
         // Short cold paths follow the body in emission order. Long x87
         // paths and exits that publish a run follow, then the tables.
         let rank = |cold: &Cold| match cold {

@@ -394,6 +394,7 @@ fn cross_domain_bl_preserves_the_return_pc() {
         cold: root + 8,
         veneer: 0,
         call: true,
+        fast_flags: false,
         source: (0, 0),
         latch: None,
     };

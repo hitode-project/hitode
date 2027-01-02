@@ -8,8 +8,10 @@ mod pool;
 #[cfg(native)]
 pub(super) use pool::{Compiler, Job, JobForm, Request, ResidentForm, ResidentRecovery, Task};
 
+#[cfg(test)]
 use crate::jit_map::Mark;
 use crate::translate::jit::{self, Code};
+#[cfg(test)]
 use crate::translate::lower::Site;
 #[cfg(native)]
 pub(super) use crate::translate::{lower::resident::ResidentCold, opt::front::Reject};
@@ -57,11 +59,13 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    #[cfg(test)]
     pub fn words(&self) -> &[u32] {
         self.code.asm.words()
     }
 
     /// Byte offset of each site in `words`.
+    #[cfg(test)]
     pub fn sites(&self) -> &[(usize, Site)] {
         &self.code.sites
     }
@@ -91,6 +95,7 @@ impl Workspace {
     }
 
     /// Where each stretch of the unit starts, for samplers.
+    #[cfg(test)]
     pub fn marks(&self) -> &[Mark] {
         &self.code.marks
     }
@@ -142,18 +147,21 @@ pub(crate) fn translate<'r>(
 
 impl Workspace {
     #[cfg(native)]
-    pub(super) fn placement(&self) -> crate::translate::lower::Tier1Placement<'_> {
+    pub(super) fn placement(&mut self) -> crate::translate::lower::Tier1Placement<'_> {
+        let code = &mut self.code;
         crate::translate::lower::Tier1Placement {
-            words: self.words(),
-            sites: self.sites(),
-            marks: self.marks(),
-            retired: self.retired(),
-            version: self.code.version,
-            table_positions: &self.code.table_positions,
-            links: self.links(),
-            internal_links: self.internal_links(),
-            uses_permissions: self.code.uses_permissions,
-            far_overflow: self.code.far_overflow,
+            words: code.asm.words_mut(),
+            hot_end: code.hot_end,
+            far: &code.far,
+            sites: &code.sites,
+            marks: &code.marks,
+            retired: code.retired,
+            version: code.version,
+            table_positions: &code.table_positions,
+            links: &code.links,
+            internal_links: &code.internal_links,
+            uses_permissions: code.uses_permissions,
+            far_overflow: code.far_overflow,
         }
     }
 

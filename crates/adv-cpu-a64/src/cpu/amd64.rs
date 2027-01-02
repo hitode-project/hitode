@@ -2,8 +2,8 @@
 use crate::executor::amd64::Amd64Executor;
 use adv_cpu_core::{
     amd64::{
-        ArchitecturalState64, Backend64, Exit64, Guest64, GuestVa, MemFault64, MemoryError, Prot,
-        Reg64, SparseMemory, StateError64, TrapAction64, TrapHandler64,
+        Amd64State, ArchitecturalState64, Backend64, Exit64, Guest64, GuestVa, MemFault64,
+        MemoryError, Prot, Reg64, SparseMemory, StateError64, TrapAction64, TrapHandler64,
     },
     backend::{host_tick_hz, host_ticks},
 };
@@ -88,6 +88,74 @@ impl Amd64Cpu {
         width: usize,
     ) -> Result<Self, MemoryError> {
         SparseMemory::with_aperture(max_pages, base, width).map(Self::new)
+    }
+
+    /// Execute directly on the caller's `state` and `memory` without swapping
+    /// them into `self.executor`.
+    pub fn run_with(
+        &mut self,
+        state: &mut Amd64State,
+        memory: &mut SparseMemory,
+        steps: Option<u64>,
+    ) -> Exit64 {
+        if let Some(step_budget) = steps {
+            let mut start: Option<u64> = None;
+            for step in 0..step_budget {
+                let rip = GuestVa(state.rip);
+                if let Some(budget) = self.budget
+                    && (budget.is_zero()
+                        || (step & 7 == 0
+                            && start.is_some_and(|t0| {
+                                host_ticks().wrapping_sub(t0) >= self.budget_ticks.unwrap_or(0)
+                            })))
+                {
+                    return Exit64::BudgetExceeded { rip, budget };
+                }
+                if self.host_interrupt_pending() {
+                    return Exit64::Interrupted { rip };
+                }
+                if let Some(stop) = self.executor.step_with(state, memory) {
+                    return stop;
+                }
+                if self.budget.is_some() && start.is_none() {
+                    start = Some(host_ticks());
+                }
+            }
+            return Exit64::BudgetExceeded {
+                rip: GuestVa(state.rip),
+                budget: self.budget.unwrap_or(Duration::ZERO),
+            };
+        }
+        self.executor.reset_pause_budget();
+        let mut start: Option<u64> = None;
+        let mut slices = 0u32;
+        loop {
+            let rip = GuestVa(state.rip);
+            if let Some(budget) = self.budget
+                && (budget.is_zero()
+                    || (slices & 7 == 0
+                        && start.is_some_and(|t0| {
+                            host_ticks().wrapping_sub(t0) >= self.budget_ticks.unwrap_or(0)
+                        })))
+            {
+                return Exit64::BudgetExceeded { rip, budget };
+            }
+            if self.host_interrupt_pending() {
+                return Exit64::Interrupted { rip };
+            }
+            // Each REP element consumes one unit of the native slice.
+            let Some(exit) = self.executor.run_slice_with(state, memory) else {
+                if self.budget.is_some() && self.executor.take_paused() {
+                    return Exit64::Reschedule;
+                }
+                slices = slices.wrapping_add(1);
+                if self.budget.is_some() && start.is_none() {
+                    start = Some(host_ticks());
+                }
+                continue;
+            };
+            return exit;
+        }
     }
 }
 

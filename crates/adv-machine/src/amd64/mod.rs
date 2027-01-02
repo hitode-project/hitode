@@ -38,53 +38,7 @@ impl Cpu64 for Amd64Cpu {
         memory: &mut SparseMemory,
         steps: Option<u64>,
     ) -> Exit64 {
-        std::mem::swap(&mut self.executor.state, state);
-        std::mem::swap(&mut self.executor.memory, memory);
-        let exit = match steps {
-            None => self.run(None),
-            Some(budget) => {
-                let deadline = self.execution_budget();
-                let limit = deadline.map(|d| {
-                    let hz = adv_cpu::backend::host_tick_hz();
-                    let ticks = d.as_nanos().saturating_mul(u128::from(hz)) / 1_000_000_000;
-                    (
-                        d,
-                        adv_cpu::backend::host_ticks(),
-                        u64::try_from(ticks).unwrap_or(u64::MAX),
-                    )
-                });
-                let mut exit = None;
-                for _ in 0..budget {
-                    if let Some((budget, start, ticks)) = limit
-                        && (budget.is_zero()
-                            || adv_cpu::backend::host_ticks().wrapping_sub(start) >= ticks)
-                    {
-                        exit = Some(Exit64::BudgetExceeded {
-                            rip: GuestVa(self.executor.state.rip),
-                            budget,
-                        });
-                        break;
-                    }
-                    if self.host_interrupt_pending() {
-                        exit = Some(Exit64::Interrupted {
-                            rip: GuestVa(self.executor.state.rip),
-                        });
-                        break;
-                    }
-                    if let Some(stop) = self.executor.step() {
-                        exit = Some(stop);
-                        break;
-                    }
-                }
-                exit.unwrap_or_else(|| Exit64::BudgetExceeded {
-                    rip: GuestVa(self.executor.state.rip),
-                    budget: deadline.unwrap_or(Duration::ZERO),
-                })
-            }
-        };
-        std::mem::swap(&mut self.executor.memory, memory);
-        std::mem::swap(&mut self.executor.state, state);
-        exit
+        self.run_with(state, memory, steps)
     }
 }
 

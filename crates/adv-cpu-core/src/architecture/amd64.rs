@@ -16,6 +16,7 @@ mod tier0;
 pub use backend::*;
 pub use memory::{
     Access, GuestAddressSpace, MemoryError, NativeTlb, PAGE_SIZE, Permissions, TLB_BITS,
+    TLB_EXTERNAL_TAG,
 };
 #[cfg(unix)]
 pub use memory::{DirectLease, NativeAperture};

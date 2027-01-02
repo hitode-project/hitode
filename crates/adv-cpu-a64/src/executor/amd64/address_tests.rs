@@ -447,6 +447,7 @@ fn entry_guards(code: &[u8]) -> usize {
         false,
         0,
         false,
+        &[],
     );
     guards(&unit.words[unit.entry / 4..unit.offsets[0]], WIDE.width).aperture
 }
@@ -536,7 +537,15 @@ pub(super) fn guards(words: &[u32], width: usize) -> Guards {
 /// The words of every instruction on its usual path, and their guards.
 fn costs(code: &[u8], optimize: bool) -> (Vec<usize>, Guards) {
     let trace = decoded(code);
-    let unit = tier1::compile(&trace, Some(WIDE), HostFeatures::get(), optimize, 0, false);
+    let unit = tier1::compile(
+        &trace,
+        Some(WIDE),
+        HostFeatures::get(),
+        optimize,
+        0,
+        false,
+        &[],
+    );
     let sizes = unit.offsets.windows(2).map(|n| n[1] - n[0]).collect();
     let words = &unit.words[unit.offsets[0]..*unit.offsets.last().unwrap()];
     (sizes, guards(words, WIDE.width))

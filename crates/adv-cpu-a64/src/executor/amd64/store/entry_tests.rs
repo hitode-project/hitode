@@ -19,8 +19,9 @@ fn tier1_linked_path_word_budgets() {
     let mut head = trace(&mut memory, HEAD);
     let leaf = trace(&mut memory, HEAD + 8);
     let window = memory.aperture().map(Into::into);
-    let compile =
-        |path: &[Instruction]| tier1::compile(path, window, HostFeatures::get(), false, 0, false);
+    let compile = |path: &[Instruction]| {
+        tier1::compile(path, window, HostFeatures::get(), false, 0, false, &[])
+    };
     // Count from the linked entry, including fuel and stack guards.
     let caller = compile(&head);
     let call = caller.links.iter().find(|link| link.call).unwrap();
@@ -61,6 +62,7 @@ fn first_root_reserves_shared_stubs_in_its_chunk() {
             false,
             0,
             false,
+            &[],
         )
     };
     let mut unit1 = compile_one();
@@ -88,11 +90,13 @@ fn first_root_reserves_shared_stubs_in_its_chunk() {
         let exit = cold + (unit.stubs.as_ref().unwrap().exit - hot_bytes);
         assert_eq!(cache.word(call), a::bl(-((call - enter) as i32)));
         assert_eq!(cache.word(exit), a::b(-((exit - leave) as i32)));
-        let start = cold + (unit.stubs.as_ref().unwrap().memory.unwrap() - hot_bytes);
-        for (i, target) in memory.into_iter().enumerate() {
+        let calls = &unit.stubs.as_ref().unwrap().memory_calls;
+        assert!(!calls.is_empty());
+        for &(off, kind) in calls {
+            let target = memory[kind as usize];
             assert!(leave < target && target < placed.root);
-            let at = start + i * 4;
-            assert_eq!(cache.word(at), a::b(-((at - target) as i32)));
+            let at = cold + (off - hot_bytes);
+            assert_eq!(cache.word(at), a::bl(-((at - target) as i32)));
         }
     }
 }
@@ -206,6 +210,7 @@ fn a_call_chain_can_grow_at_slice_exhaustion_and_retire_with_its_callee() {
 // spec: A64-AMD64-2
 #[test]
 fn an_access_can_return_to_the_window_without_oscillating() {
+    use super::super::memory::{FAULT_THRESHOLD, MAX_CHECKED_RESTORES};
     use super::super::ssa_run_tests::{DATA, G, executor};
     if adv_cpu_core::virtual_memory::host_page_size().unwrap() == 4096 {
         return;
@@ -215,13 +220,8 @@ fn an_access_can_return_to_the_window_without_oscillating() {
         .protect(DATA + 4096, 4096, Default::default())
         .unwrap();
     let ordinary = DATA + 0x8000;
-    for (address, faults) in [
-        (DATA, 1),
-        (ordinary, 1),
-        (DATA, 2),
-        (ordinary + 4096, 2),
-        (DATA, 2),
-    ] {
+    let mut total_faults = 0usize;
+    let run_at = |e: &mut super::super::Amd64Executor, address: u64| {
         e.memory
             .write(address, &(address as u32).to_le_bytes())
             .unwrap();
@@ -229,8 +229,36 @@ fn an_access_can_return_to_the_window_without_oscillating() {
         e.state.rip = G;
         assert_eq!(e.dispatch(1), None);
         assert_eq!(e.state.regs[0], address as u32 as u64);
-        assert_eq!(e.code.native.faults, faults);
+    };
+    // Each restore cycle requires FAULT_THRESHOLD faults to redirect, then a
+    // checked access to ordinary memory restores the site up to MAX_CHECKED_RESTORES times.
+    for round in 0..usize::from(MAX_CHECKED_RESTORES) {
+        for k in 0..usize::from(FAULT_THRESHOLD) {
+            run_at(&mut e, DATA);
+            total_faults += 1;
+            assert_eq!(e.code.native.faults, total_faults);
+            assert_eq!(
+                !e.code.native.redirects.originals.is_empty(),
+                k + 1 == usize::from(FAULT_THRESHOLD)
+            );
+        }
+        // Checked access on a fresh ordinary page restores the site cleanly.
+        run_at(&mut e, ordinary + (round as u64) * 4096);
+        assert_eq!(e.code.native.faults, total_faults);
+        assert!(e.code.native.redirects.originals.is_empty());
     }
+    // After MAX_CHECKED_RESTORES restores, another FAULT_THRESHOLD faults keeps
+    // the site permanently on the sparse path without oscillating.
+    for _ in 0..usize::from(FAULT_THRESHOLD) {
+        run_at(&mut e, DATA);
+        total_faults += 1;
+        assert_eq!(e.code.native.faults, total_faults);
+    }
+    assert!(!e.code.native.redirects.originals.is_empty());
+    run_at(&mut e, ordinary + u64::from(MAX_CHECKED_RESTORES) * 4096);
+    assert!(!e.code.native.redirects.originals.is_empty());
+    run_at(&mut e, DATA);
+    assert_eq!(e.code.native.faults, total_faults);
 }
 
 // spec: A64-AMD64-1, A64-AMD64-2
@@ -259,7 +287,7 @@ fn tier1_cold_memory_is_compact_and_hot_end_avoids_cross_tbz() {
     memory.write(HEAD, &code).unwrap();
     let path = trace(&mut memory, HEAD);
     let window = memory.aperture().map(Into::into);
-    let unit = tier1::compile(&path, window, HostFeatures::get(), false, 0, false);
+    let unit = tier1::compile(&path, window, HostFeatures::get(), false, 0, false, &[]);
     assert!(unit.hot_end > unit.entry / 4);
     assert!(unit.hot_end < unit.words.len());
     // Cold section stays compact (chunk-shared read/write/ret_miss stubs, zero eager NOP veneers).
@@ -388,23 +416,30 @@ fn two_way_ibt_keeps_colliding_targets_and_populates_on_place() {
 // spec: A64-AMD64-2
 #[test]
 fn mapping_generation_change_restores_sticky_16k_redirect() {
+    use super::super::memory::FAULT_THRESHOLD;
     use super::super::ssa_run_tests::{DATA, G, executor};
     if adv_cpu_core::virtual_memory::host_page_size().unwrap() == 4096 {
         return;
     }
     // mov eax,[rsi]; int3
     let mut e = executor(&[0x8b, 0x06, 0xcc]);
-    // Restrict neighbor 4 KiB page in the same 16 KiB granule so DATA faults once.
+    // Restrict neighbor 4 KiB page in the same 16 KiB granule so DATA faults.
     e.memory
         .protect(DATA + 4096, 4096, Default::default())
         .unwrap();
     e.memory.write(DATA, &0x1234_5678u32.to_le_bytes()).unwrap();
-    e.state.regs[6] = DATA;
-    e.state.rip = G;
-    assert_eq!(e.dispatch(1), None);
-    assert_eq!(e.state.regs[0], 0x1234_5678);
-    assert_eq!(e.code.native.faults, 1);
-    assert!(!e.code.native.redirects.originals.is_empty());
+    for k in 0..usize::from(FAULT_THRESHOLD) {
+        e.state.regs[6] = DATA;
+        e.state.regs[0] = 0;
+        e.state.rip = G;
+        assert_eq!(e.dispatch(1), None);
+        assert_eq!(e.state.regs[0], 0x1234_5678);
+        assert_eq!(e.code.native.faults, k + 1);
+        assert_eq!(
+            !e.code.native.redirects.originals.is_empty(),
+            k + 1 == usize::from(FAULT_THRESHOLD)
+        );
+    }
 
     // Simulate clearing PAGE_GUARD / VirtualProtect upgrading the granule back to RW.
     e.memory
@@ -416,7 +451,7 @@ fn mapping_generation_change_restores_sticky_16k_redirect() {
     e.state.regs[0] = 0;
     assert_eq!(e.dispatch(1), None);
     assert_eq!(e.state.regs[0], 0x1234_5678);
-    assert_eq!(e.code.native.faults, 1);
+    assert_eq!(e.code.native.faults, usize::from(FAULT_THRESHOLD));
     assert!(e.code.native.redirects.originals.is_empty());
 }
 
@@ -440,6 +475,7 @@ fn pause_spin_loop_yields_after_burst_with_exact_charge_and_flags() {
     assert!(e.code.native.optimized(G));
     // Reset to clean state and run a large fuel slice (65536): PAUSE burst must
     // exit early cleanly after PAUSE_BURST iterations with exact charge & flags!
+    e.reset_pause_budget();
     e.state.rip = G;
     e.state.regs[1] = 1000;
     oracle.state = e.state.clone();
@@ -584,4 +620,79 @@ fn short_loop_head_below_trace_limit_enters_discover_on_external_backedge() {
         e.code.native.entries[&G].promotion,
         Promotion::Discover
     ));
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2
+#[test]
+fn run_with_executes_directly_without_swapping_executor_state() {
+    use crate::cpu::amd64::Amd64Cpu;
+    use adv_cpu_core::amd64::{Amd64State, Exit64};
+
+    const G: u64 = 0x4000;
+    // add eax, 3; add eax, 4; int3
+    let code = [0x83, 0xc0, 3, 0x83, 0xc0, 4, 0xcc];
+    let mut mem = SparseMemory::with_aperture(4, GuestVa(0), 1 << 20).unwrap();
+    mem.map_zeroed(G, 4096, Prot::RWX.into()).unwrap();
+    mem.write(G, &code).unwrap();
+
+    let mut cpu = Amd64Cpu::new(SparseMemory::new(1));
+    cpu.executor.state.rip = 0xdead;
+    cpu.executor.state.regs[0] = 0xbeef;
+
+    let mut state = Amd64State::new(G);
+    // Single-step 1 instruction via steps: Some(1).
+    let exit = cpu.run_with(&mut state, &mut mem, Some(1));
+    assert!(matches!(exit, Exit64::BudgetExceeded { rip, .. } if rip == GuestVa(G + 3)));
+    assert_eq!((state.rip, state.regs[0]), (G + 3, 3));
+    assert_eq!(
+        (cpu.executor.state.rip, cpu.executor.state.regs[0]),
+        (0xdead, 0xbeef)
+    );
+
+    // Run to completion via steps: None.
+    let exit = cpu.run_with(&mut state, &mut mem, None);
+    assert!(
+        matches!(exit, Exit64::Fault(_)),
+        "unexpected exit: {exit:?}"
+    );
+    assert_eq!((state.rip, state.regs[0]), (G + 6, 7));
+    assert_eq!(
+        (cpu.executor.state.rip, cpu.executor.state.regs[0]),
+        (0xdead, 0xbeef)
+    );
+}
+
+// spec: A64-AMD64-2
+#[test]
+fn sparse_locked_store_hits_private_tlb_and_matches_reference() {
+    use super::super::ssa_run_tests::{G, executor};
+
+    // lock add dword ptr [rsi], 5; xchg [rsi+4], eax; int3
+    let code = [0xf0, 0x83, 0x06, 0x05, 0x87, 0x46, 0x04, 0xcc];
+    let mut native = executor(&code);
+    let mut reference = executor(&code);
+    // Map a private page OUTSIDE the 1 MiB aperture so both locked writes go through
+    // the sparse write_locked_ptr stub (and hit NativeTlb::write on the second run).
+    const FAR: u64 = 0x2_0000_0000;
+    for cpu in [&mut native, &mut reference] {
+        cpu.memory.map_zeroed(FAR, 4096, Prot::RW.into()).unwrap();
+        cpu.memory.write(FAR, &10u32.to_le_bytes()).unwrap();
+        cpu.memory.write(FAR + 4, &20u32.to_le_bytes()).unwrap();
+        cpu.state.regs[0] = 99;
+        cpu.state.regs[6] = FAR;
+    }
+    for _ in 0..4 {
+        native.state.rip = G;
+        reference.state.rip = G;
+        assert_eq!(native.dispatch(2), None);
+        for _ in 0..2 {
+            reference.state.step(&mut reference.memory).unwrap();
+        }
+        assert_eq!(native.state, reference.state);
+        let (mut l, mut r) = ([0u8; 8], [0u8; 8]);
+        native.memory.read(FAR, &mut l).unwrap();
+        reference.memory.read(FAR, &mut r).unwrap();
+        assert_eq!(l, r);
+    }
+    assert_eq!(native.interpreter_fallbacks(), 0);
 }

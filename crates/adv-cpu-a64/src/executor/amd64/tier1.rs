@@ -23,16 +23,20 @@ use std::mem::offset_of;
 
 pub(super) struct Link {
     pub offset: usize,
-    /// The exit to the owner that serves until the edge is linked.
+    /// The exit to the owner (or cold flag-settling stub) until linked.
     pub cold: usize,
     pub target: u64,
     pub call: bool,
+    /// True when this hot branch elides dead flags killed by the target's
+    /// straight-line prefix and requires `target.count <= TRACE` without a
+    /// promoted region so the caller's `FUEL >= TRACE` check guarantees entry.
+    pub fast_flags: bool,
 }
 
 pub(super) struct Stubs {
     pub guest: u64,
     pub exit: usize,
-    pub memory: Option<usize>,
+    pub memory_calls: Vec<(usize, u8)>,
     pub ret_miss: Option<usize>,
 }
 
@@ -289,6 +293,37 @@ fn edge(a: &mut Asm, edges: &mut Vec<Edge>, target: u64, call: bool) {
     if call { a.bl(label) } else { a.b(label) }
 }
 
+struct ColdExit {
+    offset: usize,
+    label: Label,
+    owed: Vec<flags::Owed>,
+    fresh: Option<(usize, bool)>,
+    target: u64,
+}
+
+fn fast_edge(
+    a: &mut Asm,
+    cold_exits: &mut Vec<ColdExit>,
+    target: u64,
+    owed: Vec<flags::Owed>,
+    fresh: Option<(usize, bool)>,
+) {
+    const { assert!(crate::policy::amd64::TRACE == 32) };
+    let cold_settle = a.label();
+    // Preserve NZCV, r0, r1 and r6 while checking FUEL >= TRACE (32).
+    a.emit(a::lsr_imm(X, r(4), FUEL, 5));
+    a.cbz(X, false, r(4), cold_settle);
+    let offset = a.offset();
+    a.b(cold_settle);
+    cold_exits.push(ColdExit {
+        offset,
+        label: cold_settle,
+        owed,
+        fresh,
+        target,
+    });
+}
+
 pub(super) fn compile(
     insns: &[Instruction],
     window: Option<Window>,
@@ -296,6 +331,7 @@ pub(super) fn compile(
     optimize: bool,
     counter: usize,
     checked: bool,
+    exit_live: &[(u64, u32)],
 ) -> Unit {
     let mut layout = Asm::new();
     loop {
@@ -306,6 +342,7 @@ pub(super) fn compile(
             (layout, optimize),
             counter,
             checked,
+            exit_live,
         ) {
             Ok(unit) => return unit,
             Err(mut a) => {
@@ -323,6 +360,7 @@ fn emit_site(
     (mut a, optimize): (Asm, bool),
     counter: usize,
     checked: bool,
+    exit_live: &[(u64, u32)],
 ) -> Result<Unit, Asm> {
     let provable = window.is_some() && !checked && tier2::balanced_joins(insns);
     let reached = (provable && !optimize).then(|| address::certain(insns));
@@ -361,7 +399,7 @@ fn emit_site(
     };
     let mut recoveries = Vec::new();
     let (writes, zero_upper) = register_facts(insns);
-    let plan = flags::analyze(insns, &writes, optimize);
+    let plan = flags::analyze(insns, &writes, optimize, exit_live);
     if optimize {
         l.a.emit(a::str(X, FUEL, RUN, REMAINING));
     }
@@ -398,6 +436,7 @@ fn emit_site(
         l.a.b_cond(Cond::Lo, refund);
     }
     let mut edges = Vec::new();
+    let mut cold_exits = Vec::new();
     let mut literals = Vec::new();
     let mut resumes = Vec::new();
     let mut return_misses = Vec::new();
@@ -474,15 +513,15 @@ fn emit_site(
                     .iter()
                     .position(|j| j.ip() == i.near_branch_target())
                     .filter(|&ix| ix > n || optimize && ix == 0);
-                let (dest, is_cold) = if let Some(to) = to
+                let dest = if let Some(to) = to
                     && demand.taken == 0
                     && (optimize || to == n + 1)
                 {
-                    (if to == 0 { head } else { labels[to] }, false)
+                    if to == 0 { head } else { labels[to] }
                 } else {
-                    let cold = l.a.label();
-                    taken_edges.push((cold, n, to));
-                    (cold, true)
+                    let taken = l.a.label();
+                    taken_edges.push((taken, n, to));
+                    taken
                 };
                 if demand.zero_branch {
                     let reg = gpr(insns[n - 1].op0_register());
@@ -495,20 +534,9 @@ fn emit_site(
                 } else if let Some(condition) = demand.condition {
                     l.a.b_cond(condition, dest);
                 } else if parity_bit && matches!(i.condition_code(), C::p | C::np) {
-                    let set = i.condition_code() == C::np;
-                    if is_cold {
-                        l.a.emit(a::tst_imm(X, abi::FLAGS, 1 << abi::PARITY));
-                        l.a.b_cond(if set { Cond::Ne } else { Cond::Eq }, dest);
-                    } else {
-                        l.a.tbz(set, abi::FLAGS, abi::PARITY, dest);
-                    }
+                    l.a.tbz(i.condition_code() == C::np, abi::FLAGS, abi::PARITY, dest);
                 } else if let Some((bit, set)) = Lower::flag_bit(i.condition_code()) {
-                    if is_cold {
-                        l.a.emit(a::tst_imm(X, abi::FLAGS, 1 << bit));
-                        l.a.b_cond(if set { Cond::Ne } else { Cond::Eq }, dest);
-                    } else {
-                        l.a.tbz(set, abi::FLAGS, bit, dest);
-                    }
+                    l.a.tbz(set, abi::FLAGS, bit, dest);
                 } else {
                     let condition = l.condition(i.condition_code());
                     l.a.b_cond(condition, dest);
@@ -667,6 +695,14 @@ fn emit_site(
                     if dest != n + 1 {
                         l.a.b(labels[dest])
                     }
+                } else if !demand.cold_after.is_empty() {
+                    fast_edge(
+                        &mut l.a,
+                        &mut cold_exits,
+                        target,
+                        demand.cold_after.clone(),
+                        None,
+                    );
                 } else {
                     edge(&mut l.a, &mut edges, target, false)
                 }
@@ -791,7 +827,58 @@ fn emit_site(
         if optimize {
             count_iterations(&mut l.a, count, counter);
         }
-        edge(&mut l.a, &mut edges, last.next_ip(), false);
+        if !plan.cold_end.is_empty() {
+            fast_edge(
+                &mut l.a,
+                &mut cold_exits,
+                last.next_ip(),
+                plan.cold_end.clone(),
+                None,
+            );
+        } else {
+            edge(&mut l.a, &mut edges, last.next_ip(), false);
+        }
+    }
+    // Keep taken conditional branch exits hot right beside the unit body so
+    // taken hot->hot transitions never cross into the cold sub-arena.
+    for (taken, n, to) in taken_edges {
+        l.a.bind(taken);
+        if let Some(to) = to {
+            if plan.ops[n].taken != 0 {
+                let demand = &plan.ops[n];
+                l.spare = demand.spare;
+                l.compute(&insns[n - 1], demand.taken, None, !demand.zero_branch);
+            }
+            if !optimize {
+                refund_tail(&mut l.a, to as u32, n + 1);
+            }
+            l.a.b(if to == 0 { head } else { labels[to] })
+        } else {
+            let demand = &plan.ops[n];
+            let fused = demand.condition.is_some();
+            l.settle(
+                insns,
+                &demand.after,
+                fused.then(|| (n - 1, !demand.zero_branch)),
+            );
+            if optimize {
+                count_iterations(&mut l.a, count, counter);
+            } else {
+                refund_tail(&mut l.a, count, n + 1);
+            }
+            let target = insns[n].near_branch_target();
+            if !demand.cold_after.is_empty() {
+                fast_edge(
+                    &mut l.a,
+                    &mut cold_exits,
+                    target,
+                    demand.cold_after.clone(),
+                    (fused && demand.cold_after_fresh).then(|| (n - 1, !demand.zero_branch)),
+                );
+            } else {
+                edge(&mut l.a, &mut edges, target, false)
+            }
+        }
     }
     let hot_end = l.a.words().len();
     let mut ret_miss_b = None;
@@ -828,33 +915,19 @@ fn emit_site(
         l.a.emit(a::add_imm(X, RSP, RSP, 8, false));
         l.a.b(exit);
     }
-    for (cold, n, to) in taken_edges {
-        l.a.bind(cold);
-        if let Some(to) = to {
-            if plan.ops[n].taken != 0 {
-                let demand = &plan.ops[n];
-                l.spare = demand.spare;
-                l.compute(&insns[n - 1], demand.taken, None, !demand.zero_branch);
-            }
-            if !optimize {
-                refund_tail(&mut l.a, to as u32, n + 1);
-            }
-            l.a.b(if to == 0 { head } else { labels[to] })
-        } else {
-            let demand = &plan.ops[n];
-            let fused = demand.condition.is_some();
-            l.settle(
-                insns,
-                &demand.after,
-                fused.then(|| (n - 1, !demand.zero_branch)),
-            );
-            if optimize {
-                count_iterations(&mut l.a, count, counter);
-            } else {
-                refund_tail(&mut l.a, count, n + 1);
-            }
-            edge(&mut l.a, &mut edges, insns[n].near_branch_target(), false)
-        }
+    let mut links = vec![];
+    for ce in cold_exits {
+        l.a.bind(ce.label);
+        let cold = l.a.offset();
+        l.settle(insns, &ce.owed, ce.fresh);
+        edge(&mut l.a, &mut edges, ce.target, false);
+        links.push(Link {
+            offset: ce.offset,
+            cold,
+            target: ce.target,
+            call: false,
+            fast_flags: true,
+        });
     }
     // A failed reservation has not started a trace or iteration. REP
     // exhaustion after committed elements skips this refund.
@@ -866,7 +939,6 @@ fn emit_site(
     l.a.bind(exhausted);
     imm(&mut l.a, NEXT, insns[0].ip());
     l.a.b(exit);
-    let mut links = vec![];
     for e in edges {
         l.a.bind(e.label);
         let offset = e.offset;
@@ -882,6 +954,7 @@ fn emit_site(
             cold,
             target: e.target,
             call: e.call,
+            fast_flags: false,
         });
     }
     let literals_start = l.a.offset();
@@ -911,7 +984,7 @@ fn emit_site(
         l.a.emit(a::msr_fpsr(r(5)));
         l.a.b(exact);
     }
-    let memory = l.cold_memory(insns, exit, !optimize);
+    let memory_calls = l.cold_memory(insns, exit, !optimize);
     for (site, label) in l.sites.iter_mut().zip(recoveries) {
         site.resume = l.a.position(site.checked.unwrap_or(label))
     }
@@ -929,7 +1002,7 @@ fn emit_site(
         Some(Stubs {
             guest,
             exit,
-            memory,
+            memory_calls,
             ret_miss: ret_miss_b,
         })
     };

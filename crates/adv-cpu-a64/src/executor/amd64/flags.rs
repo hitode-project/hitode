@@ -11,7 +11,7 @@ use super::{
     lower::Lower,
     shadow::Runtime,
 };
-use crate::translate::front::amd64::RflagsBits as F;
+use crate::translate::front::amd64::{FlowControl, RflagsBits as F, decode_path, paths};
 use crate::{
     encode::{
         self as a, Cond, Reg,
@@ -20,6 +20,7 @@ use crate::{
     },
     translate::front::amd64::{ConditionCode as C, Instruction, K, M, R, gpr, width},
 };
+use adv_cpu_core::amd64::SparseMemory;
 use std::mem::offset_of;
 
 pub(super) const ALL: u32 = F::ZF | F::SF | F::OF | F::CF | F::PF | F::AF;
@@ -87,6 +88,10 @@ pub(super) struct Demand {
     /// Owed at a stop behind a store, or on a taken edge out of the unit.
     /// On a backedge they are owed if no fuel is left for the iteration.
     pub after: Vec<Owed>,
+    /// Dead flags owed only on a slow/unlinked/low-fuel exit out of the unit.
+    pub cold_after: Vec<Owed>,
+    /// Whether `cold_after` may still read fresh NZCV/scratch inputs from `n - 1`.
+    pub cold_after_fresh: bool,
 }
 
 pub(super) struct Plan {
@@ -95,6 +100,8 @@ pub(super) struct Plan {
     pub ops: Vec<Demand>,
     /// Owed on the edge behind the last instruction.
     pub end: Vec<Owed>,
+    /// Dead flags owed only on a slow/unlinked/low-fuel fallthrough exit.
+    pub cold_end: Vec<Owed>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -278,9 +285,265 @@ pub(super) fn may_stop(i: &Instruction) -> bool {
         || adv_cpu_core::amd64::LegacyValue::supports(i)
 }
 
+fn straight_line_safe(i: &Instruction) -> bool {
+    if i.flow_control() != FlowControl::Next || may_stop(i) || i.has_lock_prefix() {
+        return false;
+    }
+    matches!(
+        i.mnemonic(),
+        M::Nop
+            | M::Endbr64
+            | M::Endbr32
+            | M::Mov
+            | M::Movsx
+            | M::Movzx
+            | M::Movsxd
+            | M::Lea
+            | M::Not
+            | M::Bswap
+            | M::Cbw
+            | M::Cwde
+            | M::Cdqe
+            | M::Cwd
+            | M::Cdq
+            | M::Cqo
+            | M::Add
+            | M::Adc
+            | M::Sub
+            | M::Sbb
+            | M::Cmp
+            | M::Neg
+            | M::And
+            | M::Or
+            | M::Xor
+            | M::Test
+            | M::Inc
+            | M::Dec
+            | M::Mul
+            | M::Imul
+            | M::Shl
+            | M::Shr
+            | M::Sar
+            | M::Rol
+            | M::Ror
+            | M::Rcl
+            | M::Rcr
+            | M::Bt
+            | M::Bts
+            | M::Btr
+            | M::Btc
+            | M::Bsf
+            | M::Bsr
+            | M::Tzcnt
+            | M::Lzcnt
+            | M::Popcnt
+            | M::Xchg
+            | M::Xadd
+            | M::Cmpxchg
+            | M::Cmove
+            | M::Cmovne
+            | M::Cmovb
+            | M::Cmovae
+            | M::Cmovbe
+            | M::Cmova
+            | M::Cmovl
+            | M::Cmovge
+            | M::Cmovle
+            | M::Cmovg
+            | M::Cmovs
+            | M::Cmovns
+            | M::Cmovo
+            | M::Cmovno
+            | M::Cmovp
+            | M::Cmovnp
+            | M::Sete
+            | M::Setne
+            | M::Setb
+            | M::Setae
+            | M::Setbe
+            | M::Seta
+            | M::Setl
+            | M::Setge
+            | M::Setle
+            | M::Setg
+            | M::Sets
+            | M::Setns
+            | M::Seto
+            | M::Setno
+            | M::Setp
+            | M::Setnp
+            | M::Clc
+            | M::Stc
+            | M::Cmc
+            | M::Cld
+            | M::Std
+            | M::Lahf
+            | M::Sahf
+    ) && (0..i.op_count()).all(|n| match i.op_kind(n) {
+        K::Register => i.op_register(n).is_gpr(),
+        K::Memory => matches!(i.mnemonic(), M::Lea | M::Nop),
+        k => matches!(
+            k,
+            K::Immediate8
+                | K::Immediate8to16
+                | K::Immediate8to32
+                | K::Immediate8to64
+                | K::Immediate16
+                | K::Immediate32
+                | K::Immediate32to64
+                | K::Immediate64
+        ),
+    })
+}
+
+fn lines_watched(memory: &SparseMemory, at: u64, len: usize) -> bool {
+    let mut cur = at;
+    let mut rem = len;
+    while rem > 0 {
+        let off = (cur & 4095) as usize;
+        let part = rem.min(4096 - off);
+        let lo = off >> 6;
+        let hi = (off + part - 1) >> 6;
+        let mask = (!0u64 >> (63 - (hi - lo))) << lo;
+        if memory
+            .code_lines(cur)
+            .is_none_or(|watched| watched & mask != mask)
+        {
+            return false;
+        }
+        cur = cur.wrapping_add(part as u64);
+        rem -= part;
+    }
+    true
+}
+
+/// Peek up to 8 straight-line, non-faulting guest instructions starting at
+/// `target` within `watched_pages` (sorted 4 KiB page bases already watched
+/// by this unit) and return the mask of status flags in `ALL` that may be
+/// observed before being unconditionally overwritten.
+pub(super) fn exit_live(memory: &mut SparseMemory, watched_pages: &[u64], target: u64) -> u32 {
+    if watched_pages.binary_search(&(target & !4095)).is_err() {
+        return ALL;
+    }
+    let decoded = decode_path(memory, target, 8, u64::MAX);
+    let mut live = 0u32;
+    let mut killed = 0u32;
+    let mut peeked = [(0u64, 0usize); 8];
+    let mut peeked_len = 0usize;
+
+    for ins in &decoded {
+        let rip = ins.ip();
+        let page = rip & !4095;
+        if watched_pages.binary_search(&page).is_err()
+            || ins.is_invalid()
+            || ins.next_ip() <= rip
+            || memory.has_instruction_probe(rip)
+        {
+            break;
+        }
+        let end_page = ins.next_ip().wrapping_sub(1) & !4095;
+        if end_page != page && watched_pages.binary_search(&end_page).is_err() {
+            break;
+        }
+        peeked[peeked_len] = (rip, ins.len());
+        peeked_len += 1;
+
+        live |= (ins.rflags_read() & ALL) & !killed;
+        if !straight_line_safe(ins) {
+            break;
+        }
+        killed |= definitions(ins).0;
+        if killed == ALL {
+            break;
+        }
+    }
+
+    let result = live | (ALL & !killed);
+    if result < ALL {
+        // Ensure every peeked cache line on the watched page is covered by
+        // `page.code_lines` so a guest write to those bytes invalidates this unit.
+        for &(at, len) in &peeked[..peeked_len] {
+            if !lines_watched(memory, at, len) {
+                memory.watch_code(at, len);
+            }
+        }
+    }
+    result
+}
+
+/// Compute `(target_rip, live_in_mask)` entries for external exit targets of
+/// `insns` whose live-in status flags are strictly smaller than `ALL`.
+pub(super) fn exit_liveness(memory: &mut SparseMemory, insns: &[Instruction]) -> Vec<(u64, u32)> {
+    let Some(first) = insns.first() else {
+        return Vec::new();
+    };
+    let head = first.ip();
+    let mut watched: Vec<u64> = paths(insns)
+        .flat_map(|part| {
+            let last = part.last().unwrap().next_ip().wrapping_sub(1);
+            (part[0].ip() >> 12..=last >> 12).map(|page| page << 12)
+        })
+        .collect();
+    watched.sort_unstable();
+    watched.dedup();
+
+    let mut targets: Vec<u64> = Vec::new();
+    for i in insns {
+        if i.is_jcc_short_or_near() || i.mnemonic() == M::Jmp && i.op0_kind() == K::NearBranch64 {
+            let target = i.near_branch_target();
+            if target != head
+                && !insns.iter().any(|j| j.ip() == target)
+                && !targets.contains(&target)
+            {
+                targets.push(target);
+            }
+        }
+    }
+    let last = insns.last().unwrap();
+    if !matches!(
+        last.mnemonic(),
+        M::Jmp | M::Call | M::Ret | M::Ldmxcsr | M::Popf | M::Popfq
+    ) {
+        let target = last.next_ip();
+        if target != head && !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+
+    let mut masks = Vec::new();
+    for target in targets {
+        let live = exit_live(memory, &watched, target);
+        if live < ALL {
+            masks.push((target, live));
+        }
+    }
+    masks
+}
+
+fn lookup_live(exit_live: &[(u64, u32)], target: u64) -> u32 {
+    exit_live
+        .iter()
+        .find_map(|&(at, live)| (at == target).then_some(live & ALL))
+        .unwrap_or(ALL)
+}
+
+fn filter_pending(pending: &[Pending], mask: u32) -> Vec<Pending> {
+    pending
+        .iter()
+        .copied()
+        .filter_map(|mut p| {
+            p.owed.bits &= mask;
+            (p.owed.bits != 0).then_some(p)
+        })
+        .collect()
+}
+
 struct Analysis<'a> {
     insns: &'a [Instruction],
+    optimize: bool,
     edges: Vec<Edge>,
+    out_live: Vec<u32>,
+    end_live: u32,
     joins: Vec<bool>,
     stops: Vec<bool>,
     writes: &'a [u16],
@@ -306,11 +569,18 @@ struct Pending {
 }
 
 /// Plan which bits each instruction leaves behind. `writes` are the general
-/// registers each instruction changes.
-pub(super) fn analyze(insns: &[Instruction], writes: &[u16], optimize: bool) -> Plan {
+/// registers each instruction changes. `exit_live` supplies optional
+/// `(target_rip, live_in_mask)` hints for external exits.
+pub(super) fn analyze(
+    insns: &[Instruction],
+    writes: &[u16],
+    optimize: bool,
+    exit_live: &[(u64, u32)],
+) -> Plan {
     let len = insns.len();
     let mut joins = vec![false; len];
-    let edges = insns
+    let mut out_live = vec![ALL; len];
+    let edges: Vec<Edge> = insns
         .iter()
         .enumerate()
         .map(|(n, i)| {
@@ -326,13 +596,35 @@ pub(super) fn analyze(insns: &[Instruction], writes: &[u16], optimize: bool) -> 
                     Edge::Join(to)
                 }
                 Some(0) if optimize && n + 1 == len => Edge::Head,
-                _ => Edge::Out,
+                _ => {
+                    let target = i.near_branch_target();
+                    if !optimize && target != insns[0].ip() {
+                        out_live[n] = lookup_live(exit_live, target);
+                    }
+                    Edge::Out
+                }
             }
         })
         .collect();
+    let last = insns.last().unwrap();
+    let end_live = if !optimize
+        && edges[len - 1] != Edge::Head
+        && !matches!(
+            last.mnemonic(),
+            M::Jmp | M::Call | M::Ret | M::Ldmxcsr | M::Popf | M::Popfq
+        )
+        && last.next_ip() != insns[0].ip()
+    {
+        lookup_live(exit_live, last.next_ip())
+    } else {
+        ALL
+    };
     let mut a = Analysis {
         insns,
+        optimize,
         edges,
+        out_live,
+        end_live,
         joins,
         stops: insns.iter().map(may_stop).collect(),
         writes,
@@ -349,7 +641,7 @@ pub(super) fn analyze(insns: &[Instruction], writes: &[u16], optimize: bool) -> 
     };
     a.liveness();
     let mut passes = 0;
-    let end = loop {
+    let (end, cold_end) = loop {
         // Every pass adds a slot or a bit to store, until none is missing.
         passes += 1;
         assert!(passes <= 16 * len + 32, "flag demand does not settle");
@@ -363,6 +655,7 @@ pub(super) fn analyze(insns: &[Instruction], writes: &[u16], optimize: bool) -> 
         joins: a.joins,
         ops: a.ops,
         end,
+        cold_end,
     }
 }
 
@@ -374,7 +667,14 @@ impl Analysis<'_> {
             (self.needed[len], self.owed[len]) = match self.edges[len - 1] {
                 Edge::Head if self.insns[len - 1].mnemonic() == M::Jmp => (0, 0),
                 _ if self.insns[len - 1].is_jcc_short_or_near() => (0, ALL),
-                _ => (ALL, 0),
+                _ if matches!(
+                    self.insns[len - 1].mnemonic(),
+                    M::Jmp | M::Call | M::Ret | M::Ldmxcsr | M::Popf | M::Popfq
+                ) =>
+                {
+                    (ALL, 0)
+                }
+                _ => (self.end_live, ALL & !self.end_live),
             };
             for n in (0..len).rev() {
                 let i = &self.insns[n];
@@ -382,10 +682,11 @@ impl Analysis<'_> {
                 let taken = match self.edges[n] {
                     Edge::Join(to) => Some((self.needed[to], 0)),
                     Edge::Head => Some((self.head, ALL)),
-                    // A jump out of the unit has no cold edge that settles
-                    // what it owes, and its target may read every bit. What
-                    // follows it in the trace belongs to another path.
-                    Edge::Out if i.mnemonic() == M::Jmp => Some((ALL, 0)),
+                    // A jump out of the unit keeps live bits in FLAGS and defers
+                    // dead bits (if any) to its cold fallback exit.
+                    Edge::Out if i.mnemonic() == M::Jmp => {
+                        Some((self.out_live[n], ALL & !self.out_live[n]))
+                    }
                     Edge::Out => Some((0, ALL)),
                     Edge::None => None,
                 };
@@ -554,7 +855,7 @@ impl Analysis<'_> {
 
     /// Follow the bits that only stops observe from their definitions.
     /// Repeat until every observer finds what it needs.
-    fn walk(&mut self) -> Vec<Owed> {
+    fn walk(&mut self) -> (Vec<Owed>, Vec<Owed>) {
         let len = self.insns.len();
         let mut pending: Vec<Pending> = self.carry.clone();
         for p in &mut pending {
@@ -590,6 +891,8 @@ impl Analysis<'_> {
             let from = n - usize::from(self.ops[n].condition.is_some());
             self.ops[n].spare = definitions(&self.insns[from]).0 | ALL & !(needed | owed);
             let mut after = vec![];
+            let mut cold_after = vec![];
+            let mut cold_after_fresh = false;
             if self.ops[n].condition.is_some() {
                 // The producer takes effect on the edges behind its consumer.
                 let from = n - 1;
@@ -599,9 +902,41 @@ impl Analysis<'_> {
                 match self.edges[n] {
                     Edge::Join(to) => taken = bits & self.needed[to],
                     Edge::Out => {
-                        after = self.observe(&pending);
-                        // Its operands are still in the scratch registers.
-                        after.push(own.owed);
+                        let live = self.out_live[n];
+                        if live == ALL {
+                            after = self.observe(&pending);
+                            // Its operands are still in the scratch registers.
+                            after.push(own.owed);
+                        } else {
+                            let hot_pending = filter_pending(&pending, live);
+                            let cold_pending = filter_pending(&pending, !live);
+                            after = self.observe(&hot_pending);
+                            let mut hot_own_bits = bits & live;
+                            let cold_own_bits = bits & !live;
+                            cold_after = self.observe(&cold_pending);
+                            if cold_own_bits != 0 {
+                                if after.is_empty() && hot_own_bits == 0 && !self.optimize {
+                                    let mut o = own.owed;
+                                    o.bits = cold_own_bits;
+                                    cold_after.push(o);
+                                    cold_after_fresh = true;
+                                } else {
+                                    let cold_own = self.pending(from, cold_own_bits);
+                                    if !cold_own.lost || self.reserve(from) {
+                                        let o = self.pending(from, cold_own_bits).owed;
+                                        cold_after.push(o);
+                                    } else {
+                                        // All kept slots are full; settle in hot where NZCV is fresh.
+                                        hot_own_bits |= cold_own_bits;
+                                    }
+                                }
+                            }
+                            if hot_own_bits != 0 {
+                                let mut o = own.owed;
+                                o.bits = hot_own_bits;
+                                after.push(o);
+                            }
+                        }
                     }
                     Edge::Head => {
                         let mut own = own;
@@ -620,8 +955,12 @@ impl Analysis<'_> {
                     Edge::None => {}
                 }
                 let (needed, owed) = (self.needed[n + 1], self.owed[n + 1]);
-                let settle =
-                    bits & (needed | self.stored[from] | if n + 1 == len { owed } else { 0 });
+                let end_settle = if n + 1 == len {
+                    owed & self.end_live
+                } else {
+                    0
+                };
+                let settle = bits & (needed | self.stored[from] | end_settle);
                 self.ops[n].settle = settle;
                 self.ops[n].taken = taken;
                 let i = &self.insns[from];
@@ -652,21 +991,43 @@ impl Analysis<'_> {
                     self.ops[n].write = if selective(i) { 0 } else { ALL };
                 }
                 match self.edges[n] {
-                    Edge::Out | Edge::Head
-                        if i.is_jcc_short_or_near() || self.edges[n] == Edge::Head =>
-                    {
-                        after = self.observe(&pending);
-                        if self.edges[n] == Edge::Head {
-                            self.repeat(&pending);
+                    Edge::Out if i.is_jcc_short_or_near() => {
+                        let live = self.out_live[n];
+                        if live == ALL {
+                            after = self.observe(&pending);
+                        } else {
+                            let hot_pending = filter_pending(&pending, live);
+                            let cold_pending = filter_pending(&pending, !live);
+                            after = self.observe(&hot_pending);
+                            cold_after = self.observe(&cold_pending);
                         }
+                    }
+                    Edge::Out if i.mnemonic() == M::Jmp => {
+                        let live = self.out_live[n];
+                        if live < ALL {
+                            let cold_pending = filter_pending(&pending, !live);
+                            cold_after = self.observe(&cold_pending);
+                        }
+                    }
+                    Edge::Head => {
+                        after = self.observe(&pending);
+                        self.repeat(&pending);
                     }
                     _ if stores(i) || i.mnemonic() == M::Pause => after = self.observe(&pending),
                     _ => {}
                 }
             }
             self.ops[n].after = after;
+            self.ops[n].cold_after = cold_after;
+            self.ops[n].cold_after_fresh = cold_after_fresh;
         }
-        self.observe(&pending)
+        if self.end_live == ALL {
+            (self.observe(&pending), vec![])
+        } else {
+            let hot_pending = filter_pending(&pending, self.end_live);
+            let cold_pending = filter_pending(&pending, !self.end_live);
+            (self.observe(&hot_pending), self.observe(&cold_pending))
+        }
     }
 
     /// Hand what the next iteration can still observe to the loop head.

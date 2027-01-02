@@ -21,6 +21,7 @@ pub(super) struct Patch {
     /// zero until needed.
     pub veneer: usize,
     pub call: bool,
+    pub fast_flags: bool,
     /// The entry that holds the branch in one of its bodies.
     pub source: Origin,
     /// The RIP of the last branch in a source that can close a loop of
@@ -35,6 +36,7 @@ impl Patch {
             cold: root + link.cold,
             veneer: 0,
             call: link.call,
+            fast_flags: link.fast_flags,
             source,
             latch: None,
         }
@@ -114,6 +116,13 @@ impl Edges {
             self.pending.push(target, patch);
             return;
         };
+        if patch.fast_flags && (entry.count > TRACE as u64 || entry.region.is_some()) {
+            self.pending.push(target, patch);
+            return;
+        }
+        if patch.fast_flags {
+            entry.fast_flag_entry = true;
+        }
         if patch.latch.is_some()
             && entry.count <= TRACE as u64
             && entry.can_discover

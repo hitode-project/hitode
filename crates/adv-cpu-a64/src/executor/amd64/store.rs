@@ -4,7 +4,7 @@
 use super::{
     abi::{self, Site},
     compile::{Compiler64, Job},
-    fault,
+    fault, flags,
     kernels::Kernel,
     memory::{Original, Redirects},
     offload::{OffloadPlan, Outcome, Pool},
@@ -50,7 +50,7 @@ const VENEER_SLAB_BYTES: usize = VENEER_SLOTS * VENEER_WORDS * 4;
 #[derive(Default)]
 pub(super) struct Chunk {
     /// Tier 1 entry, exit, memory and ret-miss routines shared only within this chunk.
-    stubs: Option<(usize, usize, [usize; 2], usize)>,
+    stubs: Option<(usize, usize, [usize; 4], usize)>,
     /// Lazy cross-domain veneer slab `(next_pc, end_pc)` reserved once per chunk.
     veneers: Option<(usize, usize)>,
     owners: Vec<Origin>,
@@ -116,6 +116,10 @@ struct Entry {
     can_discover: bool,
     checked: bool,
     sampled: bool,
+    /// True once a caller linked a dead-flag-eliding fast branch directly to
+    /// this entry; an entry guard failure must rebuild and execute this entry
+    /// so its flag-killing prefix runs before returning to the owner.
+    fast_flag_entry: bool,
     /// Until the owner asks for this entry, its bytes count against prewarming.
     ahead: u32,
 }
@@ -128,7 +132,6 @@ fn code_pages(insns: &[Instruction]) -> impl Iterator<Item = u64> {
 }
 
 const MAX_MAPPING_RESTORES: u8 = 4;
-const MAX_RESTORE_SCAN: usize = 256;
 
 impl Redirects {
     fn redirect(&mut self, cache: &mut CodeCache, site: Site, addr: u64) {
@@ -146,19 +149,17 @@ impl Redirects {
         );
     }
 
-    /// Re-check redirected sites after a mapping/protection change (e.g.
+    /// Re-check all redirected sites after a mapping/protection change (e.g.
     /// VirtualProtect or clearing PAGE_GUARD on a 16 KiB host granule) and
     /// restore sites whose faulting operand is now directly accessible.
     fn restore_on_mapping_change(&mut self, cache: &mut CodeCache, memory: &SparseMemory) {
+        self.fault_counts.clear();
         if self.originals.is_empty() {
             return;
         }
         let mut restored_pcs = Vec::new();
-        for (&pc, &orig) in self.originals.iter().take(MAX_RESTORE_SCAN) {
-            if self.restored.contains(&orig.rip)
-                || self.mapping_restores.get(&orig.rip).copied().unwrap_or(0)
-                    >= MAX_MAPPING_RESTORES
-            {
+        for (&pc, &orig) in &self.originals {
+            if self.mapping_restores.get(&orig.rip).copied().unwrap_or(0) >= MAX_MAPPING_RESTORES {
                 continue;
             }
             if memory.directly_accessible(orig.addr, orig.width as usize, orig.write) {
@@ -273,11 +274,9 @@ fn append(
                     split_pos.cold + (at - hot_bytes)
                 }
             };
-            if let Some(start) = bind.memory {
-                for (i, target) in memory.into_iter().enumerate() {
-                    let at = start + i * 4;
-                    unit.words[at / 4] = a::b((target as isize - addr_of(at) as isize) as i32);
-                }
+            for &(at, kind) in &bind.memory_calls {
+                let target = memory[kind as usize];
+                unit.words[at / 4] = a::bl((target as isize - addr_of(at) as isize) as i32);
             }
             if let Some(at) = bind.ret_miss {
                 unit.words[at / 4] = a::b((ret_miss as isize - addr_of(at) as isize) as i32);
@@ -311,11 +310,9 @@ fn append(
         if let Some(bind) = &unit.stubs {
             let (enter, leave, memory, ret_miss) = stubs.expect("chunk stubs initialized");
             let root = cache.next();
-            if let Some(start) = bind.memory {
-                for (i, target) in memory.into_iter().enumerate() {
-                    let at = start + i * 4;
-                    unit.words[at / 4] = a::b((target as isize - (root + at) as isize) as i32);
-                }
+            for &(at, kind) in &bind.memory_calls {
+                let target = memory[kind as usize];
+                unit.words[at / 4] = a::bl((target as isize - (root + at) as isize) as i32);
             }
             if let Some(at) = bind.ret_miss {
                 unit.words[at / 4] = a::b((ret_miss as isize - (root + at) as isize) as i32);
@@ -567,7 +564,8 @@ impl Store {
             });
         }
         self.redirects.known.clear();
-        self.redirects.restored.clear();
+        self.redirects.fault_counts.clear();
+        self.redirects.checked_restores.clear();
         self.redirects.mapping_restores.clear();
         self.retire(stale);
     }
@@ -614,7 +612,8 @@ impl Store {
         self.ibt.clear();
         self.prefixes.clear();
         self.redirects.known.clear();
-        self.redirects.restored.clear();
+        self.redirects.fault_counts.clear();
+        self.redirects.checked_restores.clear();
         self.redirects.mapping_restores.clear();
         self.reset_fibers();
     }
@@ -791,13 +790,18 @@ impl Store {
         let mut cursor = self.edges.linked.walk(rip);
         while let Some(mut patch) = self.edges.linked.next(&mut cursor) {
             if links::live(&self.entries, patch.source) {
-                link(cache, &mut self.chunks, &mut patch, body);
+                let to = if patch.fast_flags { patch.cold } else { body };
+                link(cache, &mut self.chunks, &mut patch, to);
             }
         }
         let entry = self.entries.get_mut(&rip).unwrap();
         for patch in std::mem::take(&mut entry.back) {
-            self.edges
-                .enter(cache, &mut self.chunks, rip, patch, entry.body);
+            let to = if patch.fast_flags {
+                patch.cold
+            } else {
+                entry.body
+            };
+            self.edges.enter(cache, &mut self.chunks, rip, patch, to);
         }
         for l in &links {
             let patch = Patch::new(l, root, origin);
@@ -1006,11 +1010,22 @@ impl Store {
         if self.compiler.is_none() {
             self.compiler = Compiler64::new().ok();
         }
-        let Some(compiler) = self.compiler.as_mut() else {
+        if self
+            .compiler
+            .as_ref()
+            .is_none_or(|c| c.outstanding == crate::policy::amd64::MAX_JOBS)
+        {
+            if self.compiler.is_some() {
+                self.entries.get_mut(&rip).unwrap().sampled = false;
+            }
             return;
-        };
+        }
+        for part in paths(&path) {
+            watch_path(memory, part);
+        }
+        let exit_live = flags::exit_liveness(memory, &path);
         let entry = self.entries.get_mut(&rip).unwrap();
-        let Some(ticket) = compiler.submit(|| Job {
+        let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
             rip,
             identity: self.identity,
             insns: path.clone(),
@@ -1020,14 +1035,12 @@ impl Store {
             features: self.features.unwrap_or_else(HostFeatures::get),
             counter: entry.counter,
             checked: entry.checked,
+            exit_live,
             pointer: state.regs[5].wrapping_sub(state.regs[4]),
         }) else {
             entry.sampled = false;
             return;
         };
-        for part in paths(&path) {
-            watch_path(memory, part);
-        }
         for base in code_pages(&path) {
             let users = &mut self
                 .pages
@@ -1153,6 +1166,11 @@ impl Store {
         let mut unit = if let Some(ready) = warm {
             ready.unit
         } else {
+            let exit_live = if prefix {
+                Vec::new()
+            } else {
+                flags::exit_liveness(memory, &insns)
+            };
             tier1::compile(
                 &insns,
                 memory.aperture().map(Into::into),
@@ -1160,6 +1178,7 @@ impl Store {
                 false,
                 counter,
                 checked || prefix,
+                &exit_live,
             )
         };
         let kernel = kernel.map(|mut kernel| {
@@ -1286,6 +1305,7 @@ impl Store {
                 can_discover,
                 checked,
                 sampled: false,
+                fast_flag_entry: false,
                 ahead: 0,
             },
         );
@@ -1385,7 +1405,13 @@ impl Store {
         let entry = self.entries.get_mut(&rip).unwrap();
         if let Promotion::Counting { heat, insns } = &mut entry.promotion
             && heat.arrive(HOT)
-            && let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
+            && self
+                .compiler
+                .as_ref()
+                .is_some_and(|c| c.outstanding < crate::policy::amd64::MAX_JOBS)
+        {
+            let exit_live = flags::exit_liveness(memory, insns);
+            if let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
                 rip,
                 identity: self.identity,
                 insns: insns.clone(),
@@ -1395,10 +1421,11 @@ impl Store {
                 features: self.features.unwrap_or_else(HostFeatures::get),
                 counter: entry.counter,
                 checked: entry.checked,
+                exit_live,
                 pointer: state.regs[5].wrapping_sub(state.regs[4]),
-            })
-        {
-            entry.promotion = Promotion::Pending(ticket, Box::default());
+            }) {
+                entry.promotion = Promotion::Pending(ticket, Box::default());
+            }
         }
     }
 
@@ -1689,19 +1716,26 @@ impl Store {
             let mut patched = false;
             for (pc, rip, word) in self.redirects.ready.drain(..) {
                 self.redirects.known.remove(&rip);
-                self.redirects.restored.insert(rip);
+                self.redirects.fault_counts.remove(&rip);
+                *self.redirects.checked_restores.entry(rip).or_default() += 1;
                 cache.patch(pc, word);
                 patched = true;
             }
-            for (site, guest_addr) in active.soft.iter().map_while(|slot| slot.get()) {
+            for (site, guest_addr, hits) in active.soft.iter().map_while(|slot| slot.get()) {
                 // Skip redirecting if the faulting address is already directly
                 // accessible again (e.g. transient fault or cleared guard page).
                 if memory.directly_accessible(guest_addr, site.width as usize, site.write) {
                     continue;
                 }
+                let rip = site.tlb_rip.unwrap();
+                let count = self.redirects.fault_counts.entry(rip).or_default();
+                *count = count.saturating_add(hits);
+                if *count < super::memory::FAULT_THRESHOLD {
+                    continue;
+                }
                 self.redirects
                     .known
-                    .insert(site.tlb_rip.unwrap(), (guest_addr, site.width, site.write));
+                    .insert(rip, (guest_addr, site.width, site.write));
                 self.redirects.redirect(cache, *site, guest_addr);
                 patched = true;
             }
@@ -1731,12 +1765,15 @@ impl Store {
             self.counters[counter] += 1;
         }
         if result == abi::GUARD {
+            let retry = remaining == fuel
+                || self.entries[&state.rip].fast_flag_entry
+                    && remaining >= self.entries[&state.rip].count;
             if !self.entries[&state.rip].checked {
                 self.place(memory, state, true, u64::MAX)
                     .expect("guarded executable entry");
             }
-            return if remaining == fuel {
-                self.serial(memory, state, fuel, sample)
+            return if retry {
+                self.serial(memory, state, remaining, sample)
             } else {
                 Run::Complete
             };
