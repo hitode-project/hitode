@@ -1159,6 +1159,14 @@ impl Display {
         }
         Ok(())
     }
+
+    /// Notify the compositor that the GPU owner is waiting for a retired
+    /// presentable surface so any coarse idle timer switches to fast rechecks.
+    pub fn note_pressure(&mut self) {
+        if let Some(c) = &mut self.compositor {
+            c.request_fast_recheck();
+        }
+    }
     fn video_pipeline(&mut self, v: &Video, software: bool, format: Format) -> adv_gpu::Result<()> {
         if v.planes.is_some() {
             return Ok(());

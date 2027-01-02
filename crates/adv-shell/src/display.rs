@@ -857,6 +857,9 @@ impl frame::Presenter for Presenter {
         }
         self.feedback();
     }
+    fn note_pressure(&mut self) {
+        self.display.note_pressure();
+    }
     fn service(&mut self, queue: &mut Queue, wake: Option<&frame::Waker>) {
         if let Some(wake) = wake {
             let mut m = self.shared.settings.lock().unwrap();

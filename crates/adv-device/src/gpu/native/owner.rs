@@ -270,6 +270,7 @@ impl State {
                         self.presenter.service(&mut self.queue, Some(&self.wake));
                         continue;
                     }
+                    self.presenter.note_pressure();
                     if blocked && !self.wake.wait() {
                         return Err(adv_gpu::Error::DeviceLost(
                             "execution closed during swap acquisition".into(),

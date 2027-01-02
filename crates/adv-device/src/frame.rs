@@ -304,6 +304,9 @@ pub trait Presenter: Send {
     /// Service notifications on the owner. `Some(wake)` also services UI work:
     /// the guest encoder is closed, so the hook may encode settings and captures.
     fn service(&mut self, queue: &mut adv_gpu::Queue, wake: Option<&Waker>);
+    /// Hint that the GPU owner is blocked waiting for a retired presentable
+    /// surface to leave scanout so the compositor should switch to fast rechecks.
+    fn note_pressure(&mut self) {}
 }
 
 pub use crate::gpu::native::stream::Waker;

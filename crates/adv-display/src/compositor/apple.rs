@@ -356,11 +356,10 @@ impl Compositor for LayerCompositor {
         }));
         let released_any = released.len() > before_released;
         // WindowServer provides no push notification when an IOSurface leaves
-        // scanout. When multiple committed surfaces are still held (pool
-        // pressure), recheck with fast adaptive backoff (1 ms -> 2 ms -> 4 ms);
-        // when only one surface is retiring in the triple-buffered pool, active
-        // frames already drain it in `Display::plan()`, so use a coarse 100 ms
-        // idle-reclaim timer to avoid redundant per-frame main-queue timers.
+        // scanout. During steady 60 fps triple buffering, `Display::present()`
+        // already drains released surfaces on the next frame, so use a coarse
+        // 100 ms idle-reclaim timer unless retired depth exceeds the warm pool
+        // or a blocked caller explicitly invokes `request_fast_recheck()`.
         let committed_in_use = self
             .retired
             .iter()
@@ -370,9 +369,16 @@ impl Compositor for LayerCompositor {
             if committed_advanced || released_any {
                 self.recheck_step = 0;
             }
-            self.schedule_recheck(committed_in_use >= 2);
+            self.schedule_recheck(committed_in_use >= usize::from(self.caps.warm_buffers));
         } else {
             self.recheck_step = 0;
+        }
+    }
+
+    fn request_fast_recheck(&mut self) {
+        let committed = self.shared.lock().unwrap().committed;
+        if self.retired.iter().any(|(_, by, _, _)| *by <= committed) {
+            self.schedule_recheck(true);
         }
     }
 }

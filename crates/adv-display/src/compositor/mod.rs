@@ -91,6 +91,9 @@ pub trait Compositor: Send {
     ) -> Result<(), Error>;
     /// Nonblocking, oldest first.
     fn drain(&mut self, presented: &mut Vec<Presented>, released: &mut Vec<Released>);
+    /// Hint that the display or GPU owner is waiting for a retired surface to
+    /// leave scanout, so any coarse idle-reclaim timer should be superseded.
+    fn request_fast_recheck(&mut self) {}
 }
 
 #[derive(Clone, Debug, PartialEq)]
