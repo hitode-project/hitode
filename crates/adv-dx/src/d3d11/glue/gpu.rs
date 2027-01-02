@@ -52,6 +52,7 @@ pub(super) struct Execution {
     timestamp_disjoint: Option<(u64, bool)>,
     zero_constants: Option<UniformWindow>,
     readback_pool: Vec<Buffer>,
+    samplers: rustc_hash::FxHashMap<adv_gpu::resource::SamplerDesc, adv_gpu::Sampler>,
     present_target: Option<adv_device::gpu::Target>,
     present_surface: Option<(u32, u32)>,
     present_gamma: Option<u64>,
@@ -92,6 +93,7 @@ impl Execution {
             timestamp_disjoint: None,
             zero_constants: None,
             readback_pool: Vec::new(),
+            samplers: rustc_hash::FxHashMap::default(),
             present_target: None,
             present_surface: None,
             present_gamma: None,
@@ -151,6 +153,18 @@ impl Execution {
                 Err(TryRecvError::Disconnected) => false,
             });
         ready
+    }
+
+    pub(super) fn sampler(
+        &mut self,
+        desc: adv_gpu::resource::SamplerDesc,
+    ) -> Result<adv_gpu::Sampler, Error> {
+        if let Some(sampler) = self.samplers.get(&desc) {
+            return Ok(sampler.clone());
+        }
+        let sampler = self.gpu.device().sampler(&desc)?;
+        self.samplers.insert(desc, sampler.clone());
+        Ok(sampler)
     }
 
     pub(super) fn trim(&mut self) {
@@ -2316,11 +2330,26 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
 pub(super) fn stage_backing_view_with(
     ext: &mut Ext,
     table: Table,
-    objects: &adv_machine::Objects,
+    objects: &mut adv_machine::Objects,
+    view_pointer: u32,
     resource: u32,
     backing: &Backing,
     view: &View,
 ) -> Result<ImageView, Error> {
+    if let Backing::Image(image) = backing {
+        let image_id = image.id();
+        if let Some(cached) = table
+            .get(objects, view_pointer)
+            .and_then(|obj| obj.cached_view(image_id))
+        {
+            return Ok(cached);
+        }
+        let (resolved, _) = backing.view_staged(&execution(ext)?.gpu, view)?;
+        if let Some(obj) = table.get_mut(objects, view_pointer) {
+            obj.set_cached_view(image_id, resolved.clone());
+        }
+        return Ok(resolved);
+    }
     let (resolved, uploads) = backing.view_staged(&execution(ext)?.gpu, view)?;
     for upload in uploads {
         let identity = table.allocation_key(objects, resource).unwrap();
@@ -2361,18 +2390,30 @@ fn image_view(
         };
         staging_access(env, resource, desc, subresource, &backing, access)?;
     }
-    let (_, view) = table
+    if let Backing::Image(image) = &backing {
+        let image_id = image.id();
+        if let Some(cached) = table
+            .get(&env.services.objects, pointer)
+            .and_then(|obj| obj.cached_view(image_id))
+        {
+            return Ok((cached, key));
+        }
+    }
+    let view = table
         .get(&env.services.objects, pointer)
         .and_then(Object::view)
-        .unwrap();
+        .unwrap()
+        .1
+        .clone();
     Ok((
         stage_backing_view_with(
             env.ext,
             table,
-            &env.services.objects,
+            &mut env.services.objects,
+            pointer,
             resource,
             &backing,
-            view,
+            &view,
         )?,
         key,
     ))

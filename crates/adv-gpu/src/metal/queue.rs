@@ -9,6 +9,7 @@ pub(crate) struct Queue {
     completions: Arc<Completions>,
     next: u64,
     bindings: Option<Box<encode::Bindings>>,
+    vertex_bindings: Option<Box<encode::Bindings>>,
     visibility_pool: VecDeque<(u64, Object<dyn MTLBuffer>)>,
     // The public queue has one submitting owner.
     _not_sync: PhantomData<Cell<()>>,
@@ -70,6 +71,7 @@ impl Device {
                 event,
                 next: 1,
                 bindings: None,
+                vertex_bindings: None,
                 visibility_pool: VecDeque::new(),
                 _not_sync: PhantomData,
             },
@@ -90,6 +92,7 @@ impl Queue {
             .expect("Metal command buffer allocation");
         command.setLabel(Some(&NSString::from_str(label)));
         let bindings = self.bindings.take().unwrap_or_else(encode::Bindings::new);
+        let vertex_bindings = self.vertex_bindings.take();
         let visibility = if self
             .visibility_pool
             .front()
@@ -100,7 +103,13 @@ impl Queue {
             None
         };
         crate::Encoder {
-            inner: Encoder::new(self.device.inner.clone(), command, bindings, visibility),
+            inner: Encoder::new(
+                self.device.inner.clone(),
+                command,
+                bindings,
+                vertex_bindings,
+                visibility,
+            ),
         }
     }
     pub(crate) fn submit(&mut self, mut encoder: crate::Encoder) -> Result<Token> {
@@ -115,6 +124,9 @@ impl Queue {
         let resolve_scratch = std::mem::take(&mut encoder.inner.resolve_scratch);
         if let Some(bindings) = encoder.inner.bindings.take() {
             self.bindings = Some(bindings);
+        }
+        if let Some(vertex_bindings) = encoder.inner.vertex_bindings.take() {
+            self.vertex_bindings = Some(vertex_bindings);
         }
         let visibility = encoder.inner.visibility.take();
         let token = Token(self.next);

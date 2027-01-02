@@ -243,29 +243,145 @@ fn settle_depth(ops: &[Op], passes: &mut [Pass], next: NextDepth, has_stencil: b
     }
 }
 
+/// Leading modern clear transfers fused into the load actions of a following
+/// compatible modern render pass.
+#[derive(Default)]
+pub(super) struct ModernClears {
+    pub colors: [Option<[f64; 4]>; adv_gpu::pipeline::MAX_COLOR_TARGETS],
+    pub depth: Option<f32>,
+    pub stencil: Option<u32>,
+}
+
+impl ModernClears {
+    pub(super) fn try_fuse(
+        &mut self,
+        draw: &super::modern::ModernDraw,
+        transfer: &super::modern::ModernTransfer,
+    ) -> bool {
+        use super::modern::ModernTransfer;
+        match transfer {
+            ModernTransfer::ClearColor { view, value, area } => {
+                let size = view.size();
+                let clear_area = area.unwrap_or(Rect {
+                    x: 0,
+                    y: 0,
+                    w: size.width,
+                    h: size.height,
+                });
+                if clear_area != draw.area {
+                    return false;
+                }
+                let mut matched = false;
+                for (slot, color) in draw.colors.iter().enumerate() {
+                    if color.view.same_view(view) {
+                        if color.load != Load::Load {
+                            return false;
+                        }
+                        self.colors[slot] = Some(*value);
+                        matched = true;
+                    }
+                }
+                matched
+            }
+            ModernTransfer::ClearDepth {
+                view,
+                depth,
+                stencil,
+                area,
+            } => {
+                let Some(target) = &draw.depth else {
+                    return false;
+                };
+                if target.read_only || !target.view.same_view(view) {
+                    return false;
+                }
+                let size = view.size();
+                let clear_area = area.unwrap_or(Rect {
+                    x: 0,
+                    y: 0,
+                    w: size.width,
+                    h: size.height,
+                });
+                if clear_area != draw.area {
+                    return false;
+                }
+                if let Some(value) = depth {
+                    if target.depth.0 != Load::Load {
+                        return false;
+                    }
+                    self.depth = Some(*value);
+                }
+                if let Some(value) = stencil {
+                    if target.stencil.0 != Load::Load {
+                        return false;
+                    }
+                    self.stencil = Some(*value);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn modern_draw_batchable(render: &super::modern::Render) -> bool {
+    let draw = &render.draw;
+    render.can_batch()
+        && draw
+            .colors
+            .iter()
+            .all(|c| c.load == Load::Load && c.store == Store::Store)
+        && draw.depth.as_ref().is_none_or(|d| {
+            matches!(
+                d.depth,
+                (Load::Load, Store::Store) | (Load::None, Store::None)
+            ) && matches!(
+                d.stencil,
+                (Load::Load, Store::Store) | (Load::None, Store::None)
+            )
+        })
+}
+
+pub(super) fn modern_draws_compatible(
+    first: &super::modern::Render,
+    first_pipeline: &adv_gpu::RenderPipeline,
+    next: &super::modern::Render,
+    next_pipeline: &adv_gpu::RenderPipeline,
+) -> bool {
+    let draw = &first.draw;
+    let other = &next.draw;
+    first_pipeline.can_share_pass(next_pipeline)
+        && draw.samples == other.samples
+        && draw.area == other.area
+        && draw.color_slots == other.color_slots
+        && draw.colors.len() == other.colors.len()
+        && draw
+            .colors
+            .iter()
+            .zip(&other.colors)
+            .all(|(a, b)| a.load == b.load && a.store == b.store && a.view.same_view(&b.view))
+        && match (&draw.depth, &other.depth) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.read_only == b.read_only
+                    && a.depth == b.depth
+                    && a.stencil == b.stencil
+                    && a.view.same_view(&b.view)
+            }
+            _ => false,
+        }
+        && next.can_batch()
+}
+
 /// Consecutive compact draws can share a pass only when removing the
 /// intervening stores and loads preserves every attachment.
+#[cfg(test)]
 pub(super) fn modern_run(commands: &[super::stream::Command]) -> usize {
     use super::stream::Command::DrawModern;
     let [DrawModern(first, pipeline), DrawModern(..), ..] = commands else {
         return 1;
     };
-    let draw = &first.draw;
-    if !first.can_batch()
-        || draw
-            .colors
-            .iter()
-            .any(|c| c.load != Load::Load || c.store != Store::Store)
-        || draw.depth.as_ref().is_some_and(|d| {
-            !matches!(
-                d.depth,
-                (Load::Load, Store::Store) | (Load::None, Store::None)
-            ) || !matches!(
-                d.stencil,
-                (Load::Load, Store::Store) | (Load::None, Store::None)
-            )
-        })
-    {
+    if !modern_draw_batchable(first) {
         return 1;
     }
     1 + commands[1..]
@@ -274,33 +390,16 @@ pub(super) fn modern_run(commands: &[super::stream::Command]) -> usize {
             let DrawModern(render, next) = cmd else {
                 return false;
             };
-            let other = &render.draw;
-            pipeline.can_share_pass(next)
-                && draw.area == other.area
-                && draw.color_slots == other.color_slots
-                && draw.colors.len() == other.colors.len()
-                && draw.colors.iter().zip(&other.colors).all(|(a, b)| {
-                    a.load == b.load && a.store == b.store && a.view.same_view(&b.view)
-                })
-                && match (&draw.depth, &other.depth) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => {
-                        a.read_only == b.read_only
-                            && a.depth == b.depth
-                            && a.stencil == b.stencil
-                            && a.view.same_view(&b.view)
-                    }
-                    _ => false,
-                }
-                && render.can_batch()
+            modern_draws_compatible(first, pipeline, render, next)
         })
         .count()
 }
 
-pub(super) fn modern_attachments(
-    draw: &super::modern::ModernDraw,
+pub(super) fn modern_attachments<'a>(
+    draw: &'a super::modern::ModernDraw,
     chunk: (bool, bool),
-) -> adv_gpu::encode::RenderPassDesc<'_> {
+    clears: Option<&ModernClears>,
+) -> adv_gpu::encode::RenderPassDesc<'a> {
     use adv_gpu::encode::{ColorAttachment, DepthAttachment, RenderPassDesc};
     fn chunk_access<T: PartialEq>(
         load: Load<T>,
@@ -320,8 +419,12 @@ pub(super) fn modern_attachments(
         colors: draw
             .colors
             .iter()
-            .map(|color| {
-                let (load, store) = chunk_access(color.load, color.store, chunk);
+            .enumerate()
+            .map(|(i, color)| {
+                let load = clears
+                    .and_then(|c| c.colors[i])
+                    .map_or(color.load, Load::Clear);
+                let (load, store) = chunk_access(load, color.store, chunk);
                 ColorAttachment {
                     view: &color.view,
                     load,
@@ -330,11 +433,19 @@ pub(super) fn modern_attachments(
                 }
             })
             .collect(),
-        depth_stencil: draw.depth.as_ref().map(|depth| DepthAttachment {
-            view: &depth.view,
-            depth: chunk_access(depth.depth.0, depth.depth.1, chunk),
-            stencil: chunk_access(depth.stencil.0, depth.stencil.1, chunk),
-            read_only: depth.read_only,
+        depth_stencil: draw.depth.as_ref().map(|depth| {
+            let depth_load = clears
+                .and_then(|c| c.depth)
+                .map_or(depth.depth.0, Load::Clear);
+            let stencil_load = clears
+                .and_then(|c| c.stencil)
+                .map_or(depth.stencil.0, Load::Clear);
+            DepthAttachment {
+                view: &depth.view,
+                depth: chunk_access(depth_load, depth.depth.1, chunk),
+                stencil: chunk_access(stencil_load, depth.stencil.1, chunk),
+                read_only: depth.read_only,
+            }
         }),
         area: draw.area,
         timestamps: None,

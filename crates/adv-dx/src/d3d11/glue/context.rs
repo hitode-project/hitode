@@ -266,6 +266,7 @@ pub(super) fn current_id(env: &ServiceEnv<'_>) -> u32 {
         .get::<State>()
         .current_context
         .expect("D3D11 context operation outside with_context")
+        .0
 }
 
 pub(super) fn groups<'a>(env: &'a ServiceEnv<'_>) -> Result<&'a Snapshot, Error> {
@@ -274,11 +275,31 @@ pub(super) fn groups<'a>(env: &'a ServiceEnv<'_>) -> Result<&'a Snapshot, Error>
 
 #[cfg(feature = "gpu")]
 pub(super) fn owner(env: &ServiceEnv<'_>) -> Result<u32, Error> {
-    bindings::owner(env, current_id(env))
+    let (context, device) = env
+        .ext
+        .get::<State>()
+        .current_context
+        .expect("D3D11 context operation outside with_context");
+    if device != 0 {
+        Ok(device)
+    } else {
+        bindings::owner(env, context)
+    }
 }
 
 pub(super) fn owned<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<&'a Object> {
-    bindings::owned(env, current_id(env), pointer)
+    let (context, device) = env
+        .ext
+        .get::<State>()
+        .current_context
+        .expect("D3D11 context operation outside with_context");
+    let device = if device != 0 {
+        device
+    } else {
+        bindings::owner(env, context).ok()?
+    };
+    let object = table(env).get(&env.services.objects, pointer)?;
+    (object.device() == Some(device)).then_some(object)
 }
 
 /// Whether `context` is one whose calls are recorded.
@@ -673,18 +694,32 @@ fn view_outputs(
 fn set_srvs(env: &mut Env<'_>, stage: Stage) -> Outcome {
     let (first, count, pointers) = (env.arg(1), env.arg(2), env.arg(3));
     on_context(env, |env, context| {
-        let mut binds = [(ViewSlot::DSV, 0u32); SRVS];
         let result = range(first, count, SRVS).and_then(|slots| {
-            read_view_inputs(
-                env,
-                slots,
-                pointers,
-                |index| ViewSlot::srv(stage, index),
-                &mut binds,
-            )
+            let n = slots.len();
+            if n <= 16 {
+                let mut buf = [0u32; 16];
+                array_into(env, pointers, &mut buf[..n])?;
+                Ok(bindings::set_srvs(
+                    env,
+                    context,
+                    stage,
+                    slots.start,
+                    &buf[..n],
+                ))
+            } else {
+                let mut buf = [0u32; SRVS];
+                array_into(env, pointers, &mut buf[..n])?;
+                Ok(bindings::set_srvs(
+                    env,
+                    context,
+                    stage,
+                    slots.start,
+                    &buf[..n],
+                ))
+            }
         });
         match result {
-            Ok(n) => bindings::bind_views(env, context, &binds[..n]),
+            Ok(outcome) => outcome,
             Err(error) => ServiceOutcome::Return(error.hresult()),
         }
     })

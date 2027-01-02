@@ -541,19 +541,28 @@ pub(in crate::d3d11::glue) fn set_srvs(
     settle((|| {
         admit(call, context)?;
         let slots = range(first, count, SRVS)?;
-        let mut binds = [(ViewSlot::DSV, 0u32); SRVS];
-        let n = read_views(
-            call,
-            slots,
-            pointers,
-            |index| ViewSlot::srv(stage, index),
-            &mut binds,
-        )?;
-        Ok(bindings::bind_views(
-            &mut call.env(),
-            context.0,
-            &binds[..n],
-        ))
+        let n = slots.len();
+        if n <= 16 {
+            let mut buf = [0u32; 16];
+            read_interfaces_into(call, pointers, &mut buf[..n])?;
+            Ok(bindings::set_srvs(
+                &mut call.env(),
+                context.0,
+                stage,
+                slots.start,
+                &buf[..n],
+            ))
+        } else {
+            let mut buf = [0u32; SRVS];
+            read_interfaces_into(call, pointers, &mut buf[..n])?;
+            Ok(bindings::set_srvs(
+                &mut call.env(),
+                context.0,
+                stage,
+                slots.start,
+                &buf[..n],
+            ))
+        }
     })())
 }
 

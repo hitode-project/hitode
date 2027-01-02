@@ -130,10 +130,13 @@ struct State {
     chunks: VecDeque<Chunk>,
     cursor: (usize, usize),
     completed: Token,
+    last_submitted: Token,
     uploads: VecDeque<(Token, super::Staged)>,
     pending_uploads: usize,
     #[cfg(test)]
     passes: Vec<PassRecord>,
+    #[cfg(test)]
+    modern_passes: Vec<(usize, bool)>,
 }
 #[cfg(test)]
 struct PassRecord {
@@ -161,23 +164,11 @@ pub(super) fn run(
             super::stream::Next::Woken => {
                 #[cfg(target_vendor = "apple")]
                 objc2::rc::autoreleasepool(|_| -> adv_gpu::Result<()> {
-                    state.close(pass::NextDepth::Keep)?;
-                    // The closed run read consumed chunks; their spans join this submission.
-                    state.recycle(state.cursor.0, &commands);
-                    if state.encoder.is_some() {
-                        state.submit(None)?;
-                    }
                     state.presenter.service(&mut state.queue, Some(&wake));
                     state.poll(&commands)
                 })?;
                 #[cfg(not(target_vendor = "apple"))]
                 {
-                    state.close(pass::NextDepth::Keep)?;
-                    // The closed run read consumed chunks; their spans join this submission.
-                    state.recycle(state.cursor.0, &commands);
-                    if state.encoder.is_some() {
-                        state.submit(None)?;
-                    }
                     state.presenter.service(&mut state.queue, Some(&wake));
                     state.poll(&commands)?;
                 }
@@ -235,10 +226,13 @@ impl State {
             chunks: VecDeque::new(),
             cursor: (0, 0),
             completed: Token(0),
+            last_submitted: Token(0),
             uploads: VecDeque::new(),
             pending_uploads: 0,
             #[cfg(test)]
             passes: Vec::new(),
+            #[cfg(test)]
+            modern_passes: Vec::new(),
         }
     }
     fn encoder(&mut self) -> &mut Encoder {
@@ -373,18 +367,10 @@ impl State {
                 self.close(next)?;
                 self.recycle(chunk, consumer);
             }
-            let (chunk, at) = self.cursor;
-            let count = pass::modern_run(&self.chunks[chunk].commands[at..]);
-            if count > 1 {
-                self.encoder();
-                draw_modern_run(
-                    self.encoder.as_mut().unwrap(),
-                    &self.chunks[chunk].commands[at..at + count],
-                    &mut self.uniforms,
-                );
-                self.cursor.1 += count;
+            if self.try_modern_batch(consumer) {
                 continue;
             }
+            let (chunk, at) = self.cursor;
             let command = std::mem::replace(&mut self.chunks[chunk].commands[at], Command::Submit);
             if matches!(
                 command,
@@ -402,6 +388,117 @@ impl State {
         }
         self.poll(consumer)
     }
+    fn try_modern_batch(&mut self, consumer: &Consumer) -> bool {
+        let (chunk, at) = self.cursor;
+        let is_clear = |cmd: &Command| {
+            matches!(
+                cmd,
+                Command::ModernTransfer(transfer)
+                    if matches!(
+                        &**transfer,
+                        modern::ModernTransfer::ClearColor { .. }
+                            | modern::ModernTransfer::ClearDepth { .. }
+                    )
+            )
+        };
+        let first_cmd = &self.chunks[chunk].commands[at];
+        if !matches!(first_cmd, Command::DrawModern(..)) && !is_clear(first_cmd) {
+            return false;
+        }
+        while let Some(next) = consumer.try_next() {
+            self.chunks.push_back(next);
+        }
+        let step_next = |chunks: &VecDeque<Chunk>, (mut c, mut i): (usize, usize)| {
+            while c < chunks.len() && i >= chunks[c].commands.len() {
+                c += 1;
+                i = 0;
+            }
+            (c, i)
+        };
+        let mut scan = step_next(&self.chunks, self.cursor);
+        let mut clear_locations = smallvec::SmallVec::<[(usize, usize); 8]>::new();
+        while scan.0 < self.chunks.len() {
+            if is_clear(&self.chunks[scan.0].commands[scan.1]) {
+                clear_locations.push(scan);
+                scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
+            } else {
+                break;
+            }
+        }
+        if scan.0 >= self.chunks.len() {
+            return false;
+        }
+        let Command::DrawModern(first, first_pipeline) = &self.chunks[scan.0].commands[scan.1]
+        else {
+            return false;
+        };
+        if !pass::modern_draw_batchable(first) {
+            return false;
+        }
+        let mut clears = pass::ModernClears::default();
+        for &(ci, idx) in &clear_locations {
+            let Command::ModernTransfer(transfer) = &self.chunks[ci].commands[idx] else {
+                unreachable!()
+            };
+            if !clears.try_fuse(&first.draw, transfer) {
+                return false;
+            }
+        }
+        let mut draw_locations = smallvec::SmallVec::<[(usize, usize); 32]>::new();
+        draw_locations.push(scan);
+        scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
+        while scan.0 < self.chunks.len() {
+            let Command::DrawModern(render, next_pipeline) = &self.chunks[scan.0].commands[scan.1]
+            else {
+                break;
+            };
+            if !pass::modern_draws_compatible(first, first_pipeline, render, next_pipeline) {
+                break;
+            }
+            draw_locations.push(scan);
+            scan = step_next(&self.chunks, (scan.0, scan.1 + 1));
+        }
+        if clear_locations.is_empty() && draw_locations.len() <= 1 {
+            return false;
+        }
+        #[cfg(test)]
+        self.modern_passes
+            .push((draw_locations.len(), !clear_locations.is_empty()));
+        self.encoder();
+        let (first_chunk, first_idx) = draw_locations[0];
+        let Command::DrawModern(first, first_pipeline) =
+            &self.chunks[first_chunk].commands[first_idx]
+        else {
+            unreachable!()
+        };
+        let mut pass = begin_modern_pass(
+            self.encoder.as_mut().unwrap(),
+            &first.draw,
+            first_pipeline,
+            (true, true),
+            Some(&clears),
+        );
+        for &(ci, idx) in &draw_locations {
+            let Command::DrawModern(render, pipeline) = &self.chunks[ci].commands[idx] else {
+                unreachable!()
+            };
+            render.retain_uniforms(&mut self.uniforms);
+            encode_modern_draw(
+                &mut pass,
+                (&render.draw, pipeline),
+                (&render.vertex, &render.fragment),
+                &render.draw.arguments,
+                None,
+            );
+        }
+        drop(pass);
+        self.cursor = scan;
+        if self.cursor.0 > 0 {
+            self.recycle(self.cursor.0, consumer);
+        }
+        true
+    }
+
     // Submit assigns the completion token to these pending uploads.
     fn retain_upload(&mut self, staged: super::Staged) {
         self.uploads.push_back((Token(u64::MAX), staged));
@@ -494,6 +591,8 @@ impl State {
                 encoder.fill_buffer(destination.buffer.slice(destination.range), value)
             }
             ClearColor { view, value, area } => {
+                #[cfg(test)]
+                self.modern_passes.push((0, true));
                 let size = view.size();
                 drop(
                     encoder.render_pass(&RenderPassDesc {
@@ -523,6 +622,8 @@ impl State {
                 stencil,
                 area,
             } => {
+                #[cfg(test)]
+                self.modern_passes.push((0, true));
                 let size = view.size();
                 drop(encoder.render_pass(&RenderPassDesc {
                     colors: Default::default(),
@@ -651,9 +752,16 @@ impl State {
 
             Command::ModernTransfer(transfer) => self.transfer(*transfer),
             Command::Complete(completion) => {
-                let token = self.submit(None)?;
-                self.queue
-                    .on_complete(token, Box::new(move || completion.finish()));
+                if self.encoder.is_some() {
+                    let token = self.submit(None)?;
+                    self.queue
+                        .on_complete(token, Box::new(move || completion.finish()));
+                } else if self.last_submitted > Token(0) {
+                    self.queue
+                        .on_complete(self.last_submitted, Box::new(move || completion.finish()));
+                } else {
+                    completion.finish();
+                }
             }
             Command::Timestamp(slot) => self.timestamp(slot)?,
             Command::ReadQuery {
@@ -772,11 +880,17 @@ impl State {
                 self.queue.on_complete(token, done);
             }
             Command::Submit => {
-                let token = self.submit(None)?;
-                // A producer waiting for a software slot may have no more
-                // commands to publish until this boundary retires.
-                self.queue
-                    .on_complete(token, retirement_wake(self.wake.clone()));
+                let token = if self.encoder.is_some() {
+                    self.submit(None)?
+                } else {
+                    self.last_submitted
+                };
+                if token > Token(0) {
+                    // A producer waiting for a software slot may have no more
+                    // commands to publish until this boundary retires.
+                    self.queue
+                        .on_complete(token, retirement_wake(self.wake.clone()));
+                }
             }
             Command::PresentSwap {
                 image,
@@ -858,6 +972,8 @@ impl State {
         render: &modern::Render,
         pipeline: &adv_gpu::RenderPipeline,
     ) -> adv_gpu::Result<()> {
+        #[cfg(test)]
+        self.modern_passes.push((1, false));
         let draw = &render.draw;
         render.retain_uniforms(&mut self.uniforms);
         let predicated = draw
@@ -1009,6 +1125,7 @@ impl State {
         } else {
             self.queue.submit(encoder)?
         };
+        self.last_submitted = token;
         #[cfg(feature = "graphics-counters")]
         self.wake.submitted();
         for (pending, _) in self.uploads.iter_mut().rev().take(self.pending_uploads) {
@@ -1212,37 +1329,14 @@ fn extent(rect: Rect) -> Extent {
         depth_or_layers: 1,
     }
 }
-fn draw_modern_run(
-    encoder: &mut Encoder,
-    commands: &[Command],
-    windows: &mut Vec<super::UniformWindow>,
-) {
-    let Command::DrawModern(first, pipeline) = &commands[0] else {
-        unreachable!()
-    };
-    let mut pass = begin_modern_pass(encoder, &first.draw, pipeline, (true, true));
-    for command in commands {
-        let Command::DrawModern(render, pipeline) = command else {
-            unreachable!()
-        };
-        render.retain_uniforms(windows);
-        encode_modern_draw(
-            &mut pass,
-            (&render.draw, pipeline),
-            (&render.vertex, &render.fragment),
-            &render.draw.arguments,
-            None,
-        );
-    }
-}
-
 fn begin_modern_pass<'a>(
     encoder: &'a mut Encoder,
     draw: &modern::ModernDraw,
     pipeline: &adv_gpu::RenderPipeline,
     chunk: (bool, bool),
+    clears: Option<&pass::ModernClears>,
 ) -> adv_gpu::RenderPass<'a> {
-    let desc = pass::modern_attachments(draw, chunk);
+    let desc = pass::modern_attachments(draw, chunk, clears);
     let slots = draw
         .color_slots
         .unwrap_or_else(|| ((1u16 << desc.colors.len()) - 1) as u8);
@@ -1261,7 +1355,7 @@ pub(super) fn draw_modern_pass(
     for alias in aliases() {
         alias.copy(encoder, false);
     }
-    let mut pass = begin_modern_pass(encoder, draw, pipeline, chunk);
+    let mut pass = begin_modern_pass(encoder, draw, pipeline, chunk, None);
     encode_modern_draw(
         &mut pass,
         (draw, pipeline),
@@ -2360,5 +2454,483 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) color:vec4<f32
             assert_eq!(pass.stencil, Some((Load::Clear(0), Store::DontCare)));
             assert!(pass.transient);
         }
+    }
+
+    #[test]
+    fn empty_submit_and_complete_reuse_last_submission() {
+        let (device, queue) = open();
+        let mut h = Harness::new(device, queue);
+        assert_eq!(h.state.last_submitted, Token(0));
+
+        // Before any real work is submitted, Submit is a no-op and Complete finishes immediately.
+        h.state.command(Command::Submit, 0).unwrap();
+        assert_eq!(h.state.last_submitted, Token(0));
+
+        let (send0, recv0) = mpsc::channel();
+        h.state
+            .command(
+                Command::Complete(super::super::stream::Completion::new(send0, None)),
+                0,
+            )
+            .unwrap();
+        assert_eq!(recv0.try_recv(), Ok(()));
+        assert_eq!(h.state.last_submitted, Token(0));
+
+        // Encode real GPU work and submit once.
+        let target = image(&h.device, 4, 4);
+        h.producer.push(color(&target));
+        h.producer
+            .push(clear(rect(0, 0, 4, 4), [0.25, 0.5, 0.75, 1.0]));
+        h.producer.push(Command::Submit);
+        h.drain();
+        let first_token = h.state.last_submitted;
+        assert!(first_token > Token(0));
+        assert!(h.state.encoder.is_none());
+
+        // Subsequent empty Submit and Complete reuse last_submitted without submitting a new buffer.
+        h.state.command(Command::Submit, 0).unwrap();
+        assert_eq!(h.state.last_submitted, first_token);
+
+        let (send1, recv1) = mpsc::channel();
+        h.state
+            .command(
+                Command::Complete(super::super::stream::Completion::new(send1, None)),
+                0,
+            )
+            .unwrap();
+        assert_eq!(h.state.last_submitted, first_token);
+        recv1.recv_timeout(TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn poke_mid_frame_does_not_close_or_submit_in_progress_work() {
+        struct InspectPresenter {
+            observed: mpsc::Sender<u64>,
+        }
+        impl Presenter for InspectPresenter {
+            fn presentable(&self, _: u32, _: u32) -> bool {
+                false
+            }
+            fn present(&mut self, _: &mut Queue, _: Frame) {}
+            fn service(&mut self, queue: &mut Queue, wake: Option<&crate::frame::Waker>) {
+                for reply in wake.map_or_else(Vec::new, |w| w.captures()) {
+                    queue.wait_idle().unwrap();
+                    let completed = queue.poll().unwrap().0;
+                    self.observed.send(completed).unwrap();
+                    reply.send(Err("inspected".into())).unwrap();
+                }
+            }
+        }
+
+        let (device, queue) = open();
+        let (mut producer, consumer) = super::super::stream::channel(device.ring(1 << 20).unwrap());
+        let wake = consumer.waker();
+        let (tx, observed) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            run(
+                queue,
+                consumer,
+                Box::new(InspectPresenter { observed: tx }),
+                None,
+            )
+        });
+
+        let buffer = device
+            .create_buffer(&BufferDesc {
+                size: 4,
+                usage: BufferUsage::COPY_DST,
+                memory: Memory::Readback,
+                label: "poke test readback",
+            })
+            .unwrap();
+        unsafe { buffer.mapped().unwrap().as_mut() }.fill(0);
+
+        // Encode work that opens the encoder without submitting, then hand off the chunk.
+        producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::FillBuffer {
+                destination: modern::BufferRange {
+                    buffer: buffer.clone(),
+                    range: 0..4,
+                },
+                value: 0x1234_5678,
+            },
+        )));
+        producer.flush_chunk();
+
+        // Trigger Next::Woken mid-frame: it must service and poll without submitting in-progress work.
+        let _ = wake.capture().recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), 0);
+
+        // Now explicitly complete and verify the encoded work finishes intact.
+        let (done_tx, done_rx) = mpsc::channel();
+        producer.push(Command::Complete(super::super::stream::Completion::new(
+            done_tx, None,
+        )));
+        done_rx.recv_timeout(TIMEOUT).unwrap();
+        let words: &[u32] = bytemuck::cast_slice(unsafe { buffer.mapped().unwrap().as_ref() });
+        assert_eq!(words[0], 0x1234_5678);
+
+        drop(producer);
+        owner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn modern_batch_fuses_clears_and_batches_cross_chunk_indirect_msaa_and_readonly_depth() {
+        let (device, queue) = open();
+        let mut h = Harness::new(device, queue);
+
+        let vs = Arc::new(
+            modern::ModernShader::wgsl(
+                0x501,
+                r#"
+@vertex fn main(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
+    let xy = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4<f32>(xy[n], 0.5, 1.0);
+}
+"#,
+                "main",
+                Stage::Vertex,
+            )
+            .unwrap(),
+        );
+        let fs_green = Arc::new(
+            modern::ModernShader::wgsl(
+                0x502,
+                "@fragment fn main() -> @location(0) vec4<f32> { return vec4(0.0, 1.0, 0.0, 1.0); }",
+                "main",
+                Stage::Fragment,
+            )
+            .unwrap(),
+        );
+        let fs_blue = Arc::new(
+            modern::ModernShader::wgsl(
+                0x503,
+                "@fragment fn main() -> @location(0) vec4<f32> { return vec4(0.0, 0.0, 1.0, 1.0); }",
+                "main",
+                Stage::Fragment,
+            )
+            .unwrap(),
+        );
+        let fs_sample_depth = Arc::new(
+            modern::ModernShader::wgsl(
+                0x504,
+                r#"
+@group(1) @binding(0) var depth_tex: texture_depth_2d;
+@fragment fn main() -> @location(0) vec4<f32> {
+    let d = textureLoad(depth_tex, vec2<i32>(0, 0), 0);
+    return vec4(d, 0.0, 0.0, 1.0);
+}
+"#,
+                "main",
+                Stage::Fragment,
+            )
+            .unwrap(),
+        );
+
+        let make_pipeline = |device: &Device,
+                             fs: &Arc<modern::ModernShader>,
+                             format: Format,
+                             depth_format: Option<Format>,
+                             depth_write: bool,
+                             samples: u32| {
+            let bindings: Vec<_> = vs.layout().chain(fs.layout()).collect();
+            device
+                .create_render_pipeline(
+                    &p::RenderPipelineDesc {
+                        vertex: vs.entry(device).unwrap(),
+                        fragment: Some(fs.entry(device).unwrap()),
+                        bindings,
+                        primitive: p::Primitive {
+                            topology: p::Topology::Triangles,
+                            cull: p::Cull::None,
+                            front_ccw: true,
+                            wireframe: false,
+                            unclipped_depth: false,
+                        },
+                        colors: [p::ColorTarget {
+                            format,
+                            blend: None,
+                            write_mask: 15,
+                        }]
+                        .into_iter()
+                        .collect(),
+                        depth_stencil: depth_format.map(|format| p::DepthStencil {
+                            format,
+                            depth_compare: p::Compare::LessEqual,
+                            depth_write,
+                            stencil: None,
+                            stencil_read_mask: 0,
+                            stencil_write_mask: 0,
+                            depth_bias: false,
+                        }),
+                        samples,
+                        sample_mask: u32::MAX,
+                        alpha_to_coverage: false,
+                        label: "modern batch test",
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+
+        let make_draw = |fs: &Arc<modern::ModernShader>,
+                         color_view: adv_gpu::ImageView,
+                         depth: Option<modern::ModernDepth>,
+                         samples: u32,
+                         scissor: Rect,
+                         arguments: modern::DrawArguments| {
+            modern::ModernDraw {
+                state_ids: [0; 4],
+                vertex: vs.clone(),
+                fragment: Some(fs.clone()),
+                colors: [modern::ModernColor {
+                    view: color_view,
+                    blend: None,
+                    write_mask: 15,
+                    load: Load::Load,
+                    store: Store::Store,
+                }]
+                .into_iter()
+                .collect(),
+                color_slots: Some(1),
+                depth,
+                samples,
+                sample_mask: u32::MAX,
+                inexact_sample_mask: false,
+                alpha_to_coverage: false,
+                primitive: p::Primitive {
+                    topology: p::Topology::Triangles,
+                    cull: p::Cull::None,
+                    front_ccw: true,
+                    wireframe: false,
+                    unclipped_depth: false,
+                },
+                area: rect(0, 0, 4, 4),
+                viewport: [0.0, 0.0, 4.0, 4.0, 0.0, 1.0],
+                scissor,
+                stencil_reference: 0,
+                blend_constant: [0.0; 4],
+                depth_bias: [0.0; 3],
+                arguments,
+                index: None,
+                occlusion: None,
+                predicate: None,
+            }
+        };
+
+        // 1) Fuse leading ClearColor + ClearDepth and batch a direct draw (chunk 0)
+        //    with an indirect draw (chunk 1) into one render pass.
+        let target_img = h
+            .device
+            .create_image(&backing::image_desc(
+                (4, 4),
+                Format::Bgra8Unorm,
+                Usage::COLOR | Usage::COPY_SRC | Usage::COPY_DST | Usage::SAMPLED,
+            ))
+            .unwrap();
+        let depth_img = h
+            .device
+            .create_image(&adv_gpu::resource::ImageDesc {
+                dimension: adv_gpu::resource::Dimension::D2,
+                size: Extent {
+                    width: 4,
+                    height: 4,
+                    depth_or_layers: 1,
+                },
+                format: Format::Depth32Float,
+                mips: 1,
+                samples: 1,
+                usage: Usage::DEPTH_STENCIL | Usage::SAMPLED,
+                view_formats: &[],
+                label: "modern batch depth",
+            })
+            .unwrap();
+        let depth_attachment = |read_only: bool| modern::ModernDepth {
+            view: depth_img.view().clone(),
+            state: p::DepthStencil {
+                format: Format::Depth32Float,
+                depth_compare: p::Compare::LessEqual,
+                depth_write: !read_only,
+                stencil: None,
+                stencil_read_mask: 0,
+                stencil_write_mask: 0,
+                depth_bias: false,
+            },
+            depth: (Load::Load, Store::Store),
+            stencil: (Load::None, Store::None),
+            read_only,
+        };
+
+        let indirect_buf = h
+            .device
+            .create_buffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::INDIRECT,
+                memory: Memory::Upload,
+                label: "indirect draw args",
+            })
+            .unwrap();
+        unsafe { indirect_buf.mapped().unwrap().as_mut() }
+            .copy_from_slice(bytemuck::cast_slice(&[3u32, 1, 0, 0]));
+
+        let p_green = make_pipeline(
+            &h.device,
+            &fs_green,
+            Format::Bgra8Unorm,
+            Some(Format::Depth32Float),
+            true,
+            1,
+        );
+        let p_blue = make_pipeline(
+            &h.device,
+            &fs_blue,
+            Format::Bgra8Unorm,
+            Some(Format::Depth32Float),
+            true,
+            1,
+        );
+        let draw_direct = Box::new(modern::Render {
+            draw: make_draw(
+                &fs_green,
+                target_img.view().clone(),
+                Some(depth_attachment(false)),
+                1,
+                rect(0, 0, 2, 4),
+                modern::DrawArguments::Direct {
+                    vertices: 0..3,
+                    instances: 0..1,
+                    base_vertex: 0,
+                },
+            ),
+            statistics: None,
+            vertex: Default::default(),
+            fragment: Default::default(),
+        });
+        let draw_indirect = Box::new(modern::Render {
+            draw: make_draw(
+                &fs_blue,
+                target_img.view().clone(),
+                Some(depth_attachment(false)),
+                1,
+                rect(2, 0, 1, 4),
+                modern::DrawArguments::Indirect(modern::BufferRange {
+                    buffer: indirect_buf,
+                    range: 0..16,
+                }),
+            ),
+            statistics: None,
+            vertex: Default::default(),
+            fragment: Default::default(),
+        });
+
+        h.producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::ClearColor {
+                view: target_img.view().clone(),
+                value: [1.0, 0.0, 0.0, 1.0],
+                area: None,
+            },
+        )));
+        h.producer.push(Command::ModernTransfer(Box::new(
+            modern::ModernTransfer::ClearDepth {
+                view: depth_img.view().clone(),
+                depth: Some(1.0),
+                stencil: None,
+                area: None,
+            },
+        )));
+        h.producer.push(Command::DrawModern(draw_direct, p_green));
+        h.producer.flush_chunk();
+        h.producer.push(Command::DrawModern(draw_indirect, p_blue));
+        h.producer.flush_chunk();
+        h.drain();
+
+        assert_eq!(h.state.modern_passes, vec![(2, true)]);
+        let pixels = h.read(&fixed(target_img.clone()));
+        // x=0..2 green, x=2 blue, x=3 cleared red (BGRA byte order).
+        assert_eq!(&pixels[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&pixels[8..12], &[255, 0, 0, 255]);
+        assert_eq!(&pixels[12..16], &[0, 0, 255, 255]);
+
+        // 2) MSAA draws batch across chunks into a single pass.
+        let msaa_img = h
+            .device
+            .create_image(&adv_gpu::resource::ImageDesc {
+                dimension: adv_gpu::resource::Dimension::D2,
+                size: Extent {
+                    width: 4,
+                    height: 4,
+                    depth_or_layers: 1,
+                },
+                format: Format::Rgba8Unorm,
+                mips: 1,
+                samples: 4,
+                usage: Usage::COLOR,
+                view_formats: &[],
+                label: "modern batch msaa",
+            })
+            .unwrap();
+        let p_msaa = make_pipeline(&h.device, &fs_green, Format::Rgba8Unorm, None, false, 4);
+        for x in [0, 2] {
+            let render = Box::new(modern::Render {
+                draw: make_draw(
+                    &fs_green,
+                    msaa_img.view().clone(),
+                    None,
+                    4,
+                    rect(x, 0, 2, 4),
+                    modern::DrawArguments::Direct {
+                        vertices: 0..3,
+                        instances: 0..1,
+                        base_vertex: 0,
+                    },
+                ),
+                statistics: None,
+                vertex: Default::default(),
+                fragment: Default::default(),
+            });
+            h.producer.push(Command::DrawModern(render, p_msaa.clone()));
+            h.producer.flush_chunk();
+        }
+        h.drain();
+        assert_eq!(h.state.modern_passes, vec![(2, true), (2, false)]);
+
+        // 3) Read-only depth sampled as SRV batches into a single pass.
+        let p_ro = make_pipeline(
+            &h.device,
+            &fs_sample_depth,
+            Format::Bgra8Unorm,
+            Some(Format::Depth32Float),
+            false,
+            1,
+        );
+        let mut frag_slots = modern::SlotBindings::default();
+        frag_slots.images.set(0, depth_img.view().clone());
+        for x in [0, 2] {
+            let render = Box::new(modern::Render {
+                draw: make_draw(
+                    &fs_sample_depth,
+                    target_img.view().clone(),
+                    Some(depth_attachment(true)),
+                    1,
+                    rect(x, 0, 2, 4),
+                    modern::DrawArguments::Direct {
+                        vertices: 0..3,
+                        instances: 0..1,
+                        base_vertex: 0,
+                    },
+                ),
+                statistics: None,
+                vertex: Default::default(),
+                fragment: fs_sample_depth.compact(&frag_slots).unwrap(),
+            });
+            assert!(render.can_batch());
+            h.producer.push(Command::DrawModern(render, p_ro.clone()));
+        }
+        h.producer.flush_chunk();
+        h.drain();
+        assert_eq!(
+            h.state.modern_passes,
+            vec![(2, true), (2, false), (2, false)]
+        );
     }
 }

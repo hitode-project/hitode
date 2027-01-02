@@ -27,6 +27,12 @@ pub fn groups<'a>(env: &'a ServiceEnv<'_>, context: u32) -> Result<&'a Snapshot,
 
 /// The device a context belongs to.
 pub fn owner(env: &ServiceEnv<'_>, context: u32) -> Result<u32, Error> {
+    if let Some((current, device)) = env.ext.get::<State>().current_context
+        && current == context
+        && device != 0
+    {
+        return Ok(device);
+    }
     ops::object(env, table(env), context)?
         .device()
         .ok_or(Error::InvalidArgument)
@@ -586,6 +592,84 @@ fn as_view_with(
         allocation: table.allocation_key(objects, resource)?,
         desc: desc.clone(),
     })
+}
+
+/// Bind shader resource views for `stage` starting at `first`.
+pub fn set_srvs(
+    env: &mut ServiceEnv<'_>,
+    context: u32,
+    stage: Stage,
+    first: usize,
+    pointers: &[u32],
+) -> ServiceOutcome {
+    settle((|| {
+        if pointers.is_empty() {
+            state(env, context)?;
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let table = table(env);
+        let mut pending = smallvec::SmallVec::<[(ViewSlot, Option<BoundView>); 16]>::new();
+        {
+            let objects = &env.services.objects;
+            let ctx = table.get(objects, context).ok_or(Error::InvalidArgument)?;
+            let device = ctx.device().ok_or(Error::InvalidArgument)?;
+            let current_srvs = &ctx.context().ok_or(Error::InvalidArgument)?.groups().stages
+                [stage as usize]
+                .srvs()[first..first + pointers.len()];
+            for (offset, (&pointer, current)) in
+                pointers.iter().zip(current_srvs.iter()).enumerate()
+            {
+                let slot = ViewSlot::srv(stage, first + offset).unwrap();
+                if pointer == 0 {
+                    if current.is_some() {
+                        pending.push((slot, None));
+                    }
+                    continue;
+                }
+                if let Some(cur) = current
+                    && cur.pointer == pointer
+                {
+                    continue;
+                }
+                let view = as_view_with(objects, table, device, pointer);
+                match view {
+                    None => {
+                        if current.is_some() {
+                            pending.push((slot, None));
+                        }
+                    }
+                    Some(view) if view.desc.kind() != ViewKind::ShaderResource => {}
+                    Some(view) => {
+                        if current
+                            .as_ref()
+                            .is_none_or(|cur| cur.pointer != view.pointer)
+                        {
+                            pending.push((slot, Some(view)));
+                        }
+                    }
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        let mut changes = smallvec::SmallVec::<[(u32, u32); 8]>::new();
+        {
+            let state = table
+                .get_mut(&mut env.services.objects, context)
+                .and_then(Object::context_mut)
+                .ok_or(Error::InvalidArgument)?;
+            for (slot, view) in pending {
+                state.bind_view(slot, view, |_, old, now| {
+                    changes.push((old.map_or(0, |view| view.pointer), now.unwrap_or(0)));
+                });
+            }
+        }
+        if changes.is_empty() {
+            return Ok(ServiceOutcome::Return(0));
+        }
+        Ok(replace(env, context, changes, |_| ()))
+    })())
 }
 
 /// Bind views in order, each unbinding whatever conflicts with it.

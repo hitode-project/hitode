@@ -668,19 +668,29 @@ fn slots_for(
     let table = table(env);
     let ctx_id = context::current_id(env);
     use Register::*;
+    let needs_om = stage != Stage::Compute
+        && (!counters.is_empty()
+            || locations
+                .iter()
+                .any(|location| location.register == UnorderedAccessView));
+    let (stage_state, om_state) = {
+        let groups = table
+            .get(&env.services.objects, ctx_id)
+            .unwrap()
+            .context()
+            .unwrap()
+            .groups();
+        (
+            Arc::clone(&groups.stages[stage as usize]),
+            needs_om.then(|| Arc::clone(&groups.om)),
+        )
+    };
     for location in locations {
         let index = location.slot as usize;
         let binding = location.binding as usize;
         match location.register {
             ConstantBuffer => {
-                let constant = table
-                    .get(&env.services.objects, ctx_id)
-                    .unwrap()
-                    .context()
-                    .unwrap()
-                    .groups()
-                    .stages[stage as usize]
-                    .constants[index];
+                let constant = stage_state.constants[index];
                 let length = reflection
                     .bindings
                     .iter()
@@ -758,14 +768,7 @@ fn slots_for(
                 slots.uniforms.set(binding, BufferWindow::Uniform(window));
             }
             Sampler => {
-                let sampler_ptr = table
-                    .get(&env.services.objects, ctx_id)
-                    .unwrap()
-                    .context()
-                    .unwrap()
-                    .groups()
-                    .stages[stage as usize]
-                    .samplers[index];
+                let sampler_ptr = stage_state.samplers[index];
                 let mut desc = sampler_description(env, sampler_ptr);
                 let gpu_caps = caps(env.ext).ok_or(Error::Device)?;
                 let shader_bias = location.point_sampler || needs_shader_bias(gpu_caps, desc);
@@ -790,37 +793,28 @@ fn slots_for(
                         .unwrap()
                         .kind
                 };
-                let sampler = execution(env.ext)?.gpu.device().sampler(&sampler_desc(
-                    desc,
-                    mode,
-                    shader_bias,
-                ))?;
+                let sampler = execution(env.ext)?.sampler(sampler_desc(desc, mode, shader_bias))?;
                 slots.samplers.set(binding, sampler);
             }
             Resource | UnorderedAccessView => {
-                let view_slot = match (location.register, stage) {
-                    (Resource, stage) => ViewSlot::srv(stage, index),
-                    (UnorderedAccessView, Stage::Compute) => ViewSlot::cs_uav(index),
-                    (UnorderedAccessView, _) => ViewSlot::om_uav(index),
+                let bound = match (location.register, stage) {
+                    (Resource, _) => stage_state.srvs().get(index).and_then(Option::as_ref),
+                    (UnorderedAccessView, Stage::Compute) => {
+                        stage_state.uavs().get(index).and_then(Option::as_ref)
+                    }
+                    (UnorderedAccessView, _) => om_state
+                        .as_deref()
+                        .and_then(|om| om.uavs().get(index))
+                        .and_then(Option::as_ref),
                     _ => unreachable!(),
                 }
                 .ok_or(Error::InvalidArgument)?;
-                let (view_resource, view_format, view_mip_start, view_elements) = {
-                    let view = table
-                        .get(&env.services.objects, ctx_id)
-                        .unwrap()
-                        .context()
-                        .unwrap()
-                        .groups()
-                        .view(view_slot)
-                        .ok_or(Error::InvalidArgument)?;
-                    (
-                        view.resource,
-                        view.desc.format(),
-                        view.desc.subresources().mips.start,
-                        view.desc.elements(),
-                    )
-                };
+                let view_pointer = bound.pointer;
+                let view_resource = bound.resource;
+                let view_desc = &bound.desc;
+                let view_format = view_desc.format();
+                let view_mip_start = view_desc.subresources().mips.start;
+                let view_elements = view_desc.elements();
                 let desc = description(env, view_resource)?;
                 let resource = key(env, view_resource, view_mip_start);
                 reads.push(resource);
@@ -880,15 +874,6 @@ fn slots_for(
                                     .contains(&(location.register, location.slot)),
                             ) =>
                     {
-                        let view_desc = &table
-                            .get(&env.services.objects, ctx_id)
-                            .unwrap()
-                            .context()
-                            .unwrap()
-                            .groups()
-                            .view(view_slot)
-                            .unwrap()
-                            .desc;
                         let range = view_desc.subresources();
                         let identity = table
                             .allocation_key(&env.services.objects, view_resource)
@@ -911,19 +896,11 @@ fn slots_for(
                             .set(binding, StorageBinding::ImageAlias(alias));
                     }
                     (backing @ (Backing::Image(_) | Backing::Blocks(_)), _) => {
-                        let view_desc = &table
-                            .get(&env.services.objects, ctx_id)
-                            .unwrap()
-                            .context()
-                            .unwrap()
-                            .groups()
-                            .view(view_slot)
-                            .unwrap()
-                            .desc;
                         let view = stage_backing_view_with(
                             env.ext,
                             table,
-                            &env.services.objects,
+                            &mut env.services.objects,
+                            view_pointer,
                             view_resource,
                             &backing,
                             view_desc,
@@ -942,19 +919,16 @@ fn slots_for(
     }
     for &(slot, binding) in counters {
         let view_pointer = match stage {
-            Stage::Compute => ViewSlot::cs_uav(slot as usize),
-            _ => ViewSlot::om_uav(slot as usize),
+            Stage::Compute => stage_state
+                .uavs()
+                .get(slot as usize)
+                .and_then(Option::as_ref),
+            _ => om_state
+                .as_deref()
+                .and_then(|om| om.uavs().get(slot as usize))
+                .and_then(Option::as_ref),
         }
-        .and_then(|slot| {
-            table
-                .get(&env.services.objects, ctx_id)
-                .unwrap()
-                .context()
-                .unwrap()
-                .groups()
-                .view(slot)
-                .map(|view| view.pointer)
-        })
+        .map(|view| view.pointer)
         .ok_or(Error::InvalidArgument)?;
         let counter = counter_buffer(env, view_pointer)?;
         writes.push((key(env, view_pointer, 0), false));
@@ -995,20 +969,20 @@ fn sampler_description(env: &ServiceEnv<'_>, pointer: u32) -> D3D11_SAMPLER_DESC
 #[derive(Default)]
 struct ShaderViews {
     options: ViewOptions,
-    writable: Vec<(u32, u32)>,
+    writable: smallvec::SmallVec<[(u32, u32); 4]>,
 }
 
 #[derive(Default, PartialEq, Eq, Hash)]
 struct ViewOptions {
-    storage_formats: Vec<(u32, naga::StorageFormat)>,
-    storage_extents: Vec<(u32, [u32; 4])>,
-    storage_slices: Vec<(u32, std::ops::Range<u32>)>,
+    storage_formats: smallvec::SmallVec<[(u32, naga::StorageFormat); 2]>,
+    storage_extents: smallvec::SmallVec<[(u32, [u32; 4]); 1]>,
+    storage_slices: smallvec::SmallVec<[(u32, std::ops::Range<u32>); 1]>,
     alpha_uavs: u32,
     unbound_srvs: u128,
     unbound_uavs: u64,
-    buffer_formats: Vec<(u32, naga::StorageFormat)>,
-    rgb_buffers: Vec<u32>,
-    buffer_elements: Vec<(Register, u32, u32)>,
+    buffer_formats: smallvec::SmallVec<[(u32, naga::StorageFormat); 2]>,
+    rgb_buffers: smallvec::SmallVec<[u32; 1]>,
+    buffer_elements: smallvec::SmallVec<[(Register, u32, u32); 2]>,
 }
 
 impl ShaderViews {
@@ -1129,16 +1103,16 @@ impl ViewOptions {
 
 #[derive(Default, PartialEq, Eq, Hash)]
 struct Sampling {
-    lods: Vec<TextureLod>,
-    samplers: Vec<(u32, LodSampler)>,
-    border_samplers: Vec<BorderSampler>,
-    border_textures: Vec<BorderTexture>,
-    depths: Vec<u32>,
-    depths24: Vec<u32>,
-    color_comparison: Vec<u32>,
-    unorm: Vec<(u32, [u8; 4])>,
-    manual_filter: Vec<u32>,
-    manual_samplers: Vec<BorderSampler>,
+    lods: smallvec::SmallVec<[TextureLod; 1]>,
+    samplers: smallvec::SmallVec<[(u32, LodSampler); 4]>,
+    border_samplers: smallvec::SmallVec<[BorderSampler; 2]>,
+    border_textures: smallvec::SmallVec<[BorderTexture; 2]>,
+    depths: smallvec::SmallVec<[u32; 2]>,
+    depths24: smallvec::SmallVec<[u32; 1]>,
+    color_comparison: smallvec::SmallVec<[u32; 1]>,
+    unorm: smallvec::SmallVec<[(u32, [u8; 4]); 8]>,
+    manual_filter: smallvec::SmallVec<[u32; 1]>,
+    manual_samplers: smallvec::SmallVec<[BorderSampler; 1]>,
 }
 
 impl Sampling {
@@ -1149,6 +1123,13 @@ impl Sampling {
         reflection: &Reflection,
     ) -> Self {
         use crate::dxgi::formats::{Channel, Interpretation};
+        if !reflection
+            .bindings
+            .iter()
+            .any(|b| matches!(b.register, Register::Sampler | Register::Resource))
+        {
+            return Self::default();
+        }
         let gpu_caps = caps(env.ext).unwrap();
         let mut state = Self::default();
         let mut candidate_samplers = smallvec::SmallVec::<[BorderSampler; SAMPLERS]>::new();
@@ -1222,7 +1203,7 @@ impl Sampling {
             if color_comparison {
                 state.color_comparison.push(binding.slot);
             }
-            if resource::unfilterable_view(caps(env.ext).unwrap(), view.desc.format(), depth) {
+            if resource::unfilterable_view(gpu_caps, view.desc.format(), depth) {
                 state.manual_filter.push(binding.slot);
             }
             if depth {

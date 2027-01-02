@@ -683,11 +683,9 @@ impl Render {
     /// A shared pass has no inter-draw barrier or per-draw preparation.
     pub(super) fn can_batch(&self) -> bool {
         let draw = &self.draw;
-        draw.samples == 1
-            && draw.predicate.is_none()
+        draw.predicate.is_none()
             && draw.occlusion.is_none()
             && self.statistics.is_none()
-            && matches!(draw.arguments, DrawArguments::Direct { .. })
             && draw.vertex.writes.is_empty()
             && draw
                 .fragment
@@ -705,7 +703,7 @@ impl Render {
                             && draw
                                 .depth
                                 .as_ref()
-                                .is_none_or(|d| d.view.image().id() != id)
+                                .is_none_or(|d| d.read_only || d.view.image().id() != id)
                     }
                     _ => true,
                 })

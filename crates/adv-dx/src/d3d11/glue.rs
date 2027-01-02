@@ -114,7 +114,7 @@ pub(super) struct State {
     #[cfg(feature = "gpu")]
     last_shared: u32,
     vtables: BTreeMap<&'static str, u32>,
-    current_context: Option<u32>,
+    current_context: Option<(u32, u32)>,
     shadow_sizes: BTreeMap<u64, u32>,
     shadow_pool: Vec<(u64, u32)>,
     shadow_pool_bytes: u64,
@@ -247,7 +247,15 @@ pub(super) fn with_context<R>(
     context: u32,
     body: impl FnOnce(&mut ServiceEnv<'_>) -> R,
 ) -> R {
-    let previous = env.ext.get_mut::<State>().current_context.replace(context);
+    let device = table(env)
+        .get(&env.services.objects, context)
+        .and_then(Object::device)
+        .unwrap_or(0);
+    let previous = env
+        .ext
+        .get_mut::<State>()
+        .current_context
+        .replace((context, device));
     let result = body(env);
     env.ext.get_mut::<State>().current_context = previous;
     result
